@@ -1,5 +1,5 @@
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
-import { CheckCircle2, ChevronLeft, ExternalLink, Play, Plus, Sparkles, Square, Trash2 } from "lucide-react";
+import { CheckCircle2, ChevronLeft, ExternalLink, Play, Plus, Sparkles, Square, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -14,9 +14,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   deleteAnalysis,
   getAnalysis,
+  getFeedback,
   isRunLive,
   listAnalyses,
   resumeAnalysis,
+  setFeedback,
   shrinkAnalysis,
   stopAnalysis,
   type AnalysisMatch,
@@ -60,6 +62,8 @@ function AnalysisQueryPage() {
   const [page, setPage] = useState(0);
   const [shrinkTo, setShrinkTo] = useState("");
   const [stopAt, setStopAt] = useState("");
+  const [labels, setLabels] = useState<Record<string, "yes" | "no">>({});
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     void listAgentSources(agentUrl, accountId).then((r) => r.ok && setSources(r.value.sources));
@@ -97,6 +101,12 @@ function AnalysisQueryPage() {
     return () => window.clearInterval(t);
   }, [load, live]);
 
+  const criteriaText = anchor?.criteria ?? "";
+  useEffect(() => {
+    if (!criteriaText) return;
+    void getFeedback(agentUrl, accountId, criteriaText).then((r) => r.ok && setLabels(r.value.labels));
+  }, [agentUrl, accountId, criteriaText]);
+
   const sourceName = (id: string) => sources.find((s) => s.id === id)?.name ?? "(deleted source)";
   const settings = { provider, model: model.trim(), geminiKey, ollamaUrl: state.settings.ollamaUrl, excludeUrls: state.leads.map((l) => l.profileUrl) };
   const focusRun = focus ? full[focus.id] : undefined;
@@ -116,12 +126,30 @@ function AnalysisQueryPage() {
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attemptKey, full, sort]);
+  const decide = async (m: AnalysisMatch, label: "yes" | "no" | "") => {
+    const r = await setFeedback(agentUrl, { accountId, criteria: criteriaText, personKey: m.personKey, label });
+    if (!r.ok) {
+      toast.error(r.error);
+      return;
+    }
+    setLabels((cur) => {
+      const next = { ...cur };
+      if (label) next[m.personKey] = label;
+      else delete next[m.personKey];
+      return next;
+    });
+    if (label === "no") {
+      setHidden((cur) => new Set(cur).add(m.personKey));
+      toast.success("Marked as not a lead. This person will not come back for this query.");
+    } else if (label === "yes") toast.success("Saved. The next runs will look for people like this.");
+  };
   const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
-  const notInLeads = ranked.filter((m) => !inLeads(m));
+  const notInLeads = ranked.filter((m) => !inLeads(m) && labels[m.personKey] !== "no");
   // "today's candidates": people first found in the last 24 hours
   const isNew = (m: AnalysisMatch) => !!m.foundAt && Date.now() - Date.parse(m.foundAt) < 86_400_000;
   const newCount = ranked.filter(isNew).length;
-  const shown = onlyNew ? ranked.filter(isNew) : ranked;
+  const visible = ranked.filter((m) => !hidden.has(m.personKey) && labels[m.personKey] !== "no");
+  const shown = onlyNew ? visible.filter(isNew) : visible;
   const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const safePage = Math.min(page, pages - 1);
   const pageItems = shown.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
@@ -290,8 +318,8 @@ function AnalysisQueryPage() {
         <div className="mt-6 space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="mr-2 text-lg font-bold text-foreground">Results</h2>
-            <Badge variant="success"><Sparkles className="size-3" /> {ranked.length} people</Badge>
-            <Badge variant="neutral">{ranked.length - notInLeads.length} in Leads</Badge>
+            <Badge variant="success"><Sparkles className="size-3" /> {visible.length} people</Badge>
+            <Badge variant="neutral">{visible.filter(inLeads).length} in Leads</Badge>
             <Button size="sm" variant={onlyNew ? "default" : "outline"} onClick={() => { setOnlyNew(!onlyNew); setPage(0); }}>
               New today ({newCount})
             </Button>
@@ -364,11 +392,20 @@ function AnalysisQueryPage() {
                           </a>
                         )}
                       </div>
-                      {added ? (
-                        <Badge variant="success" className="shrink-0"><CheckCircle2 className="size-3" /> In Leads</Badge>
-                      ) : (
-                        <Button size="sm" onClick={() => addOne(m)} className="shrink-0"><Plus /> Add to Leads</Button>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button size="sm" variant={labels[m.personKey] === "yes" ? "default" : "outline"} aria-label="Good lead"
+                          onClick={() => void decide(m, labels[m.personKey] === "yes" ? "" : "yes")}>
+                          <ThumbsUp /> Good
+                        </Button>
+                        <Button size="sm" variant="outline" aria-label="Not a lead" onClick={() => void decide(m, "no")}>
+                          <ThumbsDown /> Not a lead
+                        </Button>
+                        {added ? (
+                          <Badge variant="success"><CheckCircle2 className="size-3" /> In Leads</Badge>
+                        ) : (
+                          <Button size="sm" onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> Add to Leads</Button>
+                        )}
+                      </div>
                     </div>
                   </CardContent>
                 </Card>

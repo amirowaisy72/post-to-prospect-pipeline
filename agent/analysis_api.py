@@ -69,6 +69,31 @@ def build_router(db) -> APIRouter:
             "categories": saved["categories"],
         }
 
+    @r.get("/analysis/feedback")
+    def get_feedback(accountId: str = "", criteria: str = ""):
+        import analysis_feedback as F
+
+        return {"labels": F.get(db, accountId, criteria)["labels"]}
+
+    @r.post("/analysis/feedback")
+    async def set_feedback(request: Request):
+        """The user's decision on one person for one query: yes / no / '' (forget)."""
+        import analysis_feedback as F
+
+        b = await _body(request)
+        criteria = (b.get("criteria") or "").strip()
+        key = (b.get("personKey") or "").strip()
+        label = (b.get("label") or "").strip()
+        if not criteria or not key:
+            return _err("criteria and personKey are required")
+        account = b.get("accountId") or ""
+        ok = await asyncio.to_thread(F.set_label, db, account, criteria, key, label)
+        if not ok:
+            return _err("label must be yes, no or empty")
+        if label == "no":
+            await asyncio.to_thread(F.drop_from_runs, db, account, criteria, key)
+        return {"ok": True}
+
     @r.post("/analysis/clarify-questions")
     async def clarify_questions(request: Request):
         b = await _body(request)

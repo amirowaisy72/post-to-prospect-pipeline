@@ -272,3 +272,16 @@ export const chatAnalysis = (
     messages: { role: "user" | "assistant"; text: string }[];
   },
 ) => call<ChatAnalysisResult>(url, "/analysis/chat", post(body), 120000);
+export type FeedbackLabel = "yes" | "no" | "";
+
+/** The user's good / not-a-lead decisions for one query (personKey -> label). */
+export const getFeedback = (url: string, accountId: string, criteria: string) =>
+  call<{ labels: Record<string, "yes" | "no"> }>(
+    url,
+    `/analysis/feedback?accountId=${encodeURIComponent(accountId)}&criteria=${encodeURIComponent(criteria)}`,
+  );
+
+export const setFeedback = (
+  url: string,
+  body: { accountId: string; criteria: string; personKey: string; label: FeedbackLabel },
+) => call<{ ok: boolean }>(url, "/analysis/feedback", post(body));

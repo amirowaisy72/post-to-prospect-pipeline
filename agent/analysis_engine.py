@@ -48,9 +48,30 @@ CAND_MAX = 3000  # bigger data: only the best full-text hits become candidates
 REL_FLOOR = 0.0  # meaning-similarity below this = unrelated, the AI judge skips it
 
 
-# feedback (Phase 3) - filled in below; empty means "no feedback yet"
+# feedback (Phase 3): the user's good / not-a-lead decisions per query
 def feedback_for(db, account_id, criteria) -> dict:
-    return {"labels": {}}
+    import analysis_feedback as F
+
+    return F.get(db, account_id, criteria)
+
+
+def feedback_vectors(db, cfg, fb):
+    import analysis_feedback as F
+
+    return F.vectors(db, cfg, fb)
+
+
+JUDGE_EXAMPLES = False  # measured on the gold set: examples in the judge prompt did not help
+
+
+def feedback_examples(fb, people) -> str:
+    """Judge-prompt examples from the user's decisions (off: ranking + rejection
+    already use the feedback, and examples lowered recall on the gold set)."""
+    if not JUDGE_EXAMPLES:
+        return ""
+    import analysis_feedback as F
+
+    return F.examples(fb)
 
 
 def feedback_vectors(db, cfg, fb):
