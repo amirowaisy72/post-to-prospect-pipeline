@@ -1,13 +1,8 @@
-import { useEffect, useRef } from "react";
-import { toast } from "sonner";
-
 import { Badge } from "@/components/ui/badge";
-import { getAnalysis, isRunLive, listAnalyses, type AnalysisMatch, type AnalysisSummary } from "@/lib/analysis-client";
-import { useStore } from "@/lib/store";
+import type { AnalysisMatch, AnalysisSummary } from "@/lib/analysis-client";
 import type { Lead } from "@/lib/types";
 
 export const CRIT_KEY = "leadhunter:analysis-criteria";
-const SAVED_KEY = "leadhunter:analysis-saved";
 
 export const readLS = (k: string, d: string) => {
   try {
@@ -63,49 +58,6 @@ export function RunStatusBadge({ run }: { run: Pick<AnalysisSummary, "status" | 
 /** True when the record has unfinished work the user can continue. */
 export const canResume = (run: Pick<AnalysisSummary, "status" | "progress">) =>
   run.status === "stopped" || run.status === "failed" || (run.status === "done" && !!run.progress.partial);
-
-/**
- * Mounted once by the Analysis layout (so it keeps working on every
- * analysis page): when an analysis that ran in this session ends, its
- * best N people are added to Leads once (people already there are skipped).
- */
-export function useAutoSaveFinished() {
-  const { state, saveLeads } = useStore();
-  const accountId = state.activeAccountId;
-  const agentUrl = state.settings.agentUrl;
-  const liveSeen = useRef<Set<string>>(new Set());
-  const saved = useRef<Set<string>>(new Set(JSON.parse(readLS(SAVED_KEY, "[]")) as string[]));
-
-  useEffect(() => {
-    if (!accountId) return;
-    let off = false;
-    const tick = async () => {
-      const r = await listAnalyses(agentUrl, accountId);
-      if (off || !r.ok) return;
-      for (const run of r.value.runs) {
-        if (isRunLive(run)) {
-          liveSeen.current.add(run.id);
-          continue;
-        }
-        if (!liveSeen.current.has(run.id) || saved.current.has(run.id)) continue;
-        saved.current.add(run.id);
-        writeLS(SAVED_KEY, JSON.stringify([...saved.current].slice(-80)));
-        const g = await getAnalysis(agentUrl, run.id);
-        if (off || !g.ok) continue;
-        const top = [...g.value.run.matches].sort((a, b) => b.combined - a.combined).slice(0, g.value.run.quantity);
-        if (top.length === 0) continue;
-        saveLeads(top.map((m) => toLead(m, g.value.run.accountId)), g.value.run.progress.posts ?? 0);
-        toast.success(`${top.length} people saved to the Leads page`);
-      }
-    };
-    void tick();
-    const t = window.setInterval(() => void tick(), 4000);
-    return () => {
-      off = true;
-      window.clearInterval(t);
-    };
-  }, [agentUrl, accountId, saveLeads]);
-}
 
 /** Same wording (ignoring case, spaces, trailing punctuation) = the same query. */
 export const critKeyOf = (s: string) =>

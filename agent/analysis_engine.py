@@ -5,13 +5,17 @@ Goal: take ALL the scraped data the user selected and find the people
 with as little wasted AI work as possible.
 
 How it works (code decides what is read, the AI only judges text):
-  1. build_people   - every post/comment/reply is grouped by PERSON
-                      (one Facebook profile = one entry, all their
-                      activity together). Nothing is skipped.
-  2. screen (stage 1) - many people per AI call, tiny answer (a score).
-  3. judge  (stage 2) - one AI call per promising person with their full
-                      activity: score, reason, real quote.
-  4. rank   - score + a bonus for recent activity.
+  1. index (analysis_index.py) - every post/comment/reply is grouped by
+                      PERSON once, at the first run after it arrives
+                      (only NEW rows are indexed later; no AI).
+  2. search  - the AI writes search words once per query; SQLite FTS5
+                      finds candidates (all people when data is small).
+  3. rank    - meaning vectors (nomic-embed-text, cached per person)
+                      order candidates by closeness to the query.
+  4. judge   - one small AI call per person, best first, until the
+                      target is reached: who/fit/evidence + real quote.
+  5. results - score + a bonus for recent activity. Nothing goes to
+                      Leads automatically: the user adds people.
 
 Memory: judgements are stored per (criteria, person, activity
 fingerprint). A new run on the same criteria only sends people who are
@@ -24,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -38,6 +43,22 @@ GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 SCREEN_MIN = 45  # stage-1 score needed to reach stage 2
 MATCH_MIN = 65  # stage-2 score needed to count as a match
 MAX_FAILS_IN_ROW = 4  # AI errors in a row before the run is stopped
+SMALL_SCOPE = 3000  # up to this many people: every one gets a meaning check
+CAND_MAX = 3000  # bigger data: only the best full-text hits become candidates
+REL_FLOOR = 0.0  # meaning-similarity below this = unrelated, the AI judge skips it
+
+
+# feedback (Phase 3) - filled in below; empty means "no feedback yet"
+def feedback_for(db, account_id, criteria) -> dict:
+    return {"labels": {}}
+
+
+def feedback_vectors(db, cfg, fb):
+    return [], []
+
+
+def feedback_examples(fb, people) -> str:
+    return ""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS analysis_runs (
@@ -104,12 +125,18 @@ def _parse(ts):
 
 
 PROMPT_VERSION = (
-    "v2"  # bump when the prompts change: old saved verdicts are then re-checked
+    "v5"  # bump when the prompts change: old saved verdicts are then re-checked
 )
+VERDICT_VERSION = "r2"  # bump when the match RULES change (saved verdicts are re-checked)
 
 
 def crit_hash(criteria: str) -> str:
-    norm = re.sub(r"\s+", " ", (criteria or "").strip().lower()) + "|" + PROMPT_VERSION
+    norm = (
+        re.sub(r"\s+", " ", (criteria or "").strip().lower())
+        + "|"
+        + PROMPT_VERSION
+        + VERDICT_VERSION
+    )
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
@@ -383,25 +410,30 @@ def build_people(db, source_ids, own_name=""):
                 )
 
     for p in people.values():
-        p["items"] = [i for i in p["items"] if (i["text"] or "").strip()]
-        p["items"].sort(
-            key=lambda i: (
-                _parse(i["time"]) or datetime.min.replace(tzinfo=timezone.utc)
-            ),
-            reverse=True,
-        )
-        times = [t for t in (_parse(i["time"]) for i in p["items"]) if t]
-        p["last"] = _iso(max(times)) if times else None
-        sig = "\n".join(sorted(f"{i['kind']}:{i['text']}" for i in p["items"]))
-        p["fp"] = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:16]
-        p["has_post"] = any(i["kind"] == "post" for i in p["items"])
-        p["posts_by_id"] = {
-            pid: by_id[pid]
-            for pid in {i["post_id"] for i in p["items"]}
-            if pid in by_id
-        }
+        finish_person(p, by_id)
     people = {k: v for k, v in people.items() if v["items"]}
     return people, stats
+
+
+def finish_person(p, by_id) -> None:
+    """Sort items, add last-active time, fingerprint and the posts they touch."""
+    p["items"] = [i for i in p["items"] if (i["text"] or "").strip()]
+    p["items"].sort(
+        key=lambda i: (
+            _parse(i["time"]) or datetime.min.replace(tzinfo=timezone.utc)
+        ),
+        reverse=True,
+    )
+    times = [t for t in (_parse(i["time"]) for i in p["items"]) if t]
+    p["last"] = _iso(max(times)) if times else None
+    sig = "\n".join(sorted(f"{i['kind']}:{i['text']}" for i in p["items"]))
+    p["fp"] = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:16]
+    p["has_post"] = any(i["kind"] == "post" for i in p["items"])
+    p["posts_by_id"] = {
+        pid: by_id[pid]
+        for pid in {i["post_id"] for i in p["items"]}
+        if pid in by_id
+    }
 
 
 def _is_trivial(p) -> bool:
@@ -454,8 +486,38 @@ def _tell(cfg, msg: str) -> None:
             pass
 
 
-def _llm(cfg, prompt: str):
-    """(text, error). JSON mode, low temperature, big context for Ollama."""
+def _cpu_threads() -> int:
+    """Leave one CPU core free for Windows/the browser, so the PC does not hang."""
+    return max(1, (os.cpu_count() or 2) - 1)
+
+
+_LOWERED: set = set()
+
+
+def _lower_ollama_priority() -> None:
+    """Run Ollama's model process at 'below normal' priority: it still uses idle
+    CPU at full speed, but the user's clicks and typing always come first."""
+    try:
+        import psutil  # optional: without it nothing changes
+    except Exception:
+        return
+    try:
+        low = getattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS", 10)
+        for pr in psutil.process_iter(["name"]):
+            name = (pr.info.get("name") or "").lower()
+            if "ollama" in name and pr.pid not in _LOWERED:
+                try:
+                    pr.nice(low)
+                    _LOWERED.add(pr.pid)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _llm(cfg, prompt: str, max_tokens=None):
+    """(text, error). JSON mode, low temperature. Ollama runs CPU-friendly:
+    one core left free, low process priority, model kept loaded."""
     if cfg["provider"] == "ollama":
         try:
             r = httpx.post(
@@ -466,10 +528,17 @@ def _llm(cfg, prompt: str):
                     "prompt": prompt,
                     "stream": False,
                     "format": "json",
-                    "options": {"temperature": 0.1, "num_ctx": 8192},
+                    "keep_alive": "30m",
+                    "options": {
+                        "temperature": 0.1,
+                        "num_ctx": cfg.get("num_ctx", 4096),
+                        "num_thread": cfg.get("num_thread") or _cpu_threads(),
+                        **({"num_predict": max_tokens} if max_tokens else {}),
+                    },
                 },
                 timeout=cfg.get("timeout", 600),
             )
+            _lower_ollama_priority()
             if r.status_code != 200:
                 return "", f"Ollama HTTP {r.status_code}: {r.text[:150]}"
             return (r.json().get("response") or "").strip(), ""
@@ -606,30 +675,38 @@ def _screen_prompt(criteria: str, batch, training=None) -> str:
     )
 
 
-def _judge_prompt(criteria: str, p, training=None) -> str:
+def _judge_prompt(criteria: str, p, training=None, examples="") -> str:
+    """Everything that is the same for every person comes FIRST and the person's
+    text LAST: Ollama then reuses the already-read beginning (prompt cache), so
+    each person costs only their own text. The answer is one short JSON line."""
     tb = training_block(training)
+    cats = (training or {}).get("categories") or []
     return (
-        "You decide whether ONE Facebook person matches what the user is looking for.\n\n"
-        f"WHAT THE USER IS LOOKING FOR:\n{criteria}\n\n{_RULES}\n\n"
+        "Decide if ONE Facebook person is a lead for the request below.\n\n"
+        f"REQUEST:\n{criteria}\n\n{_RULES}\n\n"
         + (tb + "\n\n" if tb else "")
-        + f"EVERYTHING THIS PERSON WROTE:\n{dossier(p, 3000, 600)}\n\n"
-        "A match ONLY when the person wants to buy the SAME thing as the query describes. "
-        "Wanting a different thing, giving advice, selling or promoting, or a bare reply "
-        "('Yes', 'Me', 'Inbox price' with no clear buying intent) is NOT a match, "
-        "however high the score would otherwise be.\n"
-        "Scoring: 90-100 = their own words clearly state the need; 70-89 = strongly implied; "
-        "40-69 = weak or unclear; 0-39 = no match. Do not give every person the same score.\n"
-        'Return ONLY JSON: {"wants_to_buy":true or false,'
-        '"wants_query_thing":true or false,'
-        '"wanted_thing":"what the person wants, in a few words",'
-        '"gives_advice":true or false,"sells_or_promotes":true or false,'
-        '"bare_reply":true or false,'
-        '"evidence":"explicit" or "implied" or "none","promo":true or false,'
-        '"score":0-100,"match":true or false,"role":"poster" or "commenter",'
-        '"category":"one of the training categories, or \\"other\\"",'
-        '"reason":"1-2 short sentences why, in the same language as the user description",'
-        '"quote":"exact words copied from the person text above that show the buying intent (max 200 chars); empty if none"}'
+        + (examples + "\n\n" if examples else "")
+        + "who: seeker = the person themselves asks for / needs / wants something (this includes help, guidance, "
+        "a tool, a service, a channel); promoter = sells or promotes their own page/channel/service; "
+        "advisor = only gives tips to others; bare = only 'Yes', 'Me', thanks, likes; other = anything else.\n"
+        "fit: strong = what they want is what the REQUEST describes; maybe = partly; no = something else.\n"
+        "evidence: explicit = their own words say it; implied = only suggested; none.\n"
+        "score: 90-100 explicit and strong, 70-89 implied and strong, 40-69 maybe, 0-39 otherwise.\n"
+        "Return ONLY compact JSON on one line: "
+        '{"who":"seeker|promoter|advisor|bare|other","fit":"strong|maybe|no",'
+        '"evidence":"explicit|implied|none","score":0-100,"need":"what they want, 3-6 words",'
+        + ('"category":"one training category or other",' if cats else "")
+        + '"quote":"exact words copied from THIS PERSON\'S WORDS that show the need (max 120 chars), empty if none"}\n\n'
+        f"THIS PERSON'S WORDS:\n{dossier(p, 1600, 400)}\n"
     )
+
+
+_WHO_TEXT = {
+    "seeker": "Asks for",
+    "promoter": "Promotes",
+    "advisor": "Gives advice about",
+    "bare": "Short reply about",
+}
 
 
 def _screen(cfg, criteria, batch, training=None):
@@ -659,6 +736,31 @@ def _screen(cfg, criteria, batch, training=None):
     return out, "" if out else "Could not understand the AI's reply"
 
 
+QUOTE_MIN = 0.6  # share of the quote's words that must be in the person's own text
+
+
+def _words(t: str):
+    return [w for w in re.findall(r"\w+", (t or "").lower()) if len(w) > 1]
+
+
+def _find_quote(quote, items):
+    """-> (item that holds the quote, share 0..1 of quote words found in it)."""
+    nq = _norm(quote)
+    qw = _words(quote)
+    if not nq:
+        return None, 0.0
+    best, best_share = None, 0.0
+    for it in items:
+        if nq[:30] in _norm(it["text"]):
+            return it, 1.0
+        if qw:
+            iw = set(_words(it["text"]))
+            share = sum(1 for w in qw if w in iw) / len(qw)
+            if share > best_share:
+                best, best_share = it, share
+    return best, best_share
+
+
 def _reference(p, where):
     """The full reference behind a verdict: the evidence item + its post."""
     post = p["posts_by_id"].get(where["post_id"]) or {}
@@ -673,10 +775,15 @@ def _reference(p, where):
     }
 
 
-def _judge(cfg, criteria, p, training=None):
-    text, err = _llm(cfg, _judge_prompt(criteria, p, training))
+def _judge(cfg, criteria, p, training=None, examples=""):
+    text, err = _llm(cfg, _judge_prompt(criteria, p, training, examples), 160)
     if err:
         return None, err
+    return _verdict(text, p, training)
+
+
+def _verdict(text, p, training=None):
+    """Raw judge reply -> (verdict, error). No AI call, so it can be re-run offline."""
     d = _json_of(text)
     if isinstance(d, list) and d:
         d = d[0]
@@ -684,36 +791,53 @@ def _judge(cfg, criteria, p, training=None):
         return None, "Could not understand the AI's reply"
     try:
         score = int(float(d.get("score")))
-    except Exception:
-        return None, "score missing"
+    except Exception:  # small models sometimes skip the number: derive it
+        score = {"strong": 85, "maybe": 50}.get(str(d.get("fit") or "").lower(), 10)
     quote = _clip(str(d.get("quote") or ""), 220)
-    # keep only quotes that really exist in the person's text; else use the best real text
-    where = None
-    nq = _norm(quote)
-    if nq:
+    # small models rarely copy the quote exactly: accept it when most of its
+    # words are in one of the person's own texts; else use the best real text
+    where, share = _find_quote(quote, p["items"])
+    quote_verified = where is not None and share >= QUOTE_MIN
+    quote_in_context = False
+    if not quote_verified:
+        where = None
+        # a short reply ("Yes") to a post that states the need: the quote may come
+        # from the post they answered. Still real text, so accept it - but weaker.
         for it in p["items"]:
-            if nq[:40] in _norm(it["text"]):
-                where = it
-                break
-    quote_verified = where is not None
+            post_text = (p["posts_by_id"].get(it["post_id"]) or {}).get("text") or ""
+            if it["kind"] != "post" and post_text:
+                _, sh = _find_quote(quote, [{"text": post_text}])
+                if sh >= QUOTE_MIN:
+                    where, quote_verified, quote_in_context = it, True, True
+                    break
     if where is None:
         where = next((i for i in p["items"] if i["kind"] == "post"), None) or max(
             p["items"], key=lambda i: len(i["text"])
         )
         quote = _clip(where["text"], 220)
     evidence = str(d.get("evidence") or "").lower()
-    # strict checklist: a reply missing these keys is treated as "no" on every
-    # check, so an old-style model answer can never pass as a match.
-    wants_to_buy = bool(d.get("wants_to_buy"))
-    wants_query_thing = bool(d.get("wants_query_thing"))
-    wanted_thing = _clip(str(d.get("wanted_thing") or ""), 200)
-    gives_advice = bool(d.get("gives_advice"))
-    sells_or_promotes = bool(d.get("sells_or_promotes"))
-    bare_reply = bool(d.get("bare_reply"))
-    promo = bool(d.get("promo")) or sells_or_promotes
-    if evidence == "implied":
-        score = min(score, 78)
-    if promo or evidence == "none":
+    who = str(d.get("who") or "").lower()
+    fit = str(d.get("fit") or "").lower()
+    wanted_thing = _clip(str(d.get("need") or d.get("wanted_thing") or ""), 200)
+    # a reply missing who/fit is treated as "no" on every check, so a
+    # confused model answer can never pass as a match.
+    seeker = who == "seeker"
+    gives_advice = who == "advisor"
+    sells_or_promotes = who == "promoter"
+    bare_reply = who == "bare"
+    promo = sells_or_promotes
+    # Small models give unreliable numbers; "who" and a real quote are what they
+    # get right. So the score is built from those signals, not taken from the model.
+    if quote_verified and evidence == "none" and seeker and fit != "no":
+        evidence = "implied"  # a real quote of the need IS the evidence
+    if seeker and fit != "no" and evidence != "none":
+        score = (
+            60
+            + (15 if fit == "strong" else 0)
+            + (10 if evidence == "explicit" else 0)
+            + (0 if quote_in_context else 5)
+        )
+    else:
         score = min(score, 30)
     role = "poster" if where["kind"] == "post" else "commenter"
     post = p["posts_by_id"].get(where["post_id"]) or {}
@@ -724,11 +848,8 @@ def _judge(cfg, criteria, p, training=None):
     elif not category:
         category = "other"
     match = (
-        wants_to_buy
-        and wants_query_thing
-        and not gives_advice
-        and not sells_or_promotes
-        and not bare_reply
+        seeker
+        and fit in ("strong", "maybe")
         and evidence in ("explicit", "implied")
         and score >= MATCH_MIN
         and quote_verified
@@ -739,20 +860,27 @@ def _judge(cfg, criteria, p, training=None):
         "evidence": evidence,
         "promo": promo,
         "role": role,
-        "reason": _clip(str(d.get("reason") or ""), 300),
+        "reason": _clip(
+            str(d.get("reason") or "")
+            or (f"{_WHO_TEXT.get(who, 'About')}: {wanted_thing}" if wanted_thing else ""),
+            300,
+        ),
         "quote": quote,
         "where": where["kind"],
         "postId": where["post_id"],
         "postUrl": post.get("post_url") or "",
         "postTitle": post.get("title") or "",
-        "wants_to_buy": wants_to_buy,
-        "wants_query_thing": wants_query_thing,
+        "who": who,
+        "fit": fit,
+        "wants_to_buy": seeker,
+        "wants_query_thing": fit in ("strong", "maybe"),
         "wanted_thing": wanted_thing,
         "gives_advice": gives_advice,
         "sells_or_promotes": sells_or_promotes,
         "bare_reply": bare_reply,
         "category": category,
         "quote_verified": quote_verified,
+        "quote_in_context": quote_in_context,
         "reference": _reference(p, where),
     }, ""
 

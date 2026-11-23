@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { AiChat } from "@/components/ai-chat";
-import { groupRuns, RunStatusBadge, useAutoSaveFinished } from "@/components/analysis-bits";
+import { groupRuns, RunStatusBadge } from "@/components/analysis-bits";
 import { SourceAnalysisSheet } from "@/components/source-analysis-sheet";
 import { EmptyState, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -46,7 +46,6 @@ export const Route = createFileRoute("/analysis")({
 
 
 function AnalysisLayout() {
-  useAutoSaveFinished();
   const childMatches = useChildMatches();
   // One query opens on its own page and replaces this one.
   if (childMatches.length > 0) return <Outlet />;

@@ -35,3 +35,10 @@ dist-ssr
 agent/*.db
 agent/.chrome-profile/
 agent/profiles/
+
+# Gold-set data: real people's names/texts from Facebook (local only)
+agent/gold_label.html
+agent/gold_labels.json
+agent/gold_eval_cache.json
+agent/gold_eval_result.txt
+agent/tests/__pycache__/

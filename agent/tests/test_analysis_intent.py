@@ -67,7 +67,7 @@ def _post(pid, text, title="Post"):
 
 
 def _judge_with_stub(monkeypatch, person, stub_reply, training=None):
-    def fake_llm(cfg, prompt):
+    def fake_llm(cfg, prompt, *args):
         return json.dumps(stub_reply), ""
 
     monkeypatch.setattr(eng, "_llm", fake_llm)
@@ -94,17 +94,11 @@ def test_mahdi_wrong_thing_rejected(monkeypatch):
         monkeypatch,
         p,
         {
-            "wants_to_buy": True,
-            "wants_query_thing": False,
-            "wanted_thing": "monetized YouTube channel",
-            "gives_advice": False,
-            "sells_or_promotes": False,
-            "bare_reply": False,
+            "who": "seeker",
+            "fit": "no",
+            "need": "monetized YouTube channel",
             "evidence": "explicit",
-            "promo": False,
             "score": 90,
-            "match": True,
-            "role": "commenter",
             "category": "other",
             "reason": "He wants to buy a channel.",
             "quote": "Inbox price",
@@ -114,6 +108,7 @@ def test_mahdi_wrong_thing_rejected(monkeypatch):
     assert err == ""
     assert v["match"] is False
     assert v["wanted_thing"] == "monetized YouTube channel"
+    assert v["fit"] == "no"
     assert v["quote_verified"] is True
 
 
@@ -137,17 +132,11 @@ def test_oman_tip_giver_rejected(monkeypatch):
         monkeypatch,
         p,
         {
-            "wants_to_buy": False,
-            "wants_query_thing": False,
-            "wanted_thing": "",
-            "gives_advice": True,
-            "sells_or_promotes": False,
-            "bare_reply": False,
+            "who": "advisor",
+            "fit": "strong",
+            "need": "",
             "evidence": "explicit",
-            "promo": False,
             "score": 90,
-            "match": True,
-            "role": "commenter",
             "category": "other",
             "reason": "He talks about YouTube videos.",
             "quote": tip,
@@ -180,17 +169,11 @@ def test_true_buyer_matches_with_category_and_reference(monkeypatch):
         monkeypatch,
         p,
         {
-            "wants_to_buy": True,
-            "wants_query_thing": True,
-            "wanted_thing": "tool for making YouTube videos",
-            "gives_advice": False,
-            "sells_or_promotes": False,
-            "bare_reply": False,
+            "who": "seeker",
+            "fit": "strong",
+            "need": "tool for making YouTube videos",
             "evidence": "explicit",
-            "promo": False,
             "score": 92,
-            "match": True,
-            "role": "commenter",
             "category": "beginner",
             "reason": "She wants to buy a tool for making YouTube videos.",
             "quote": "I want to buy an easy tool for making YouTube videos",
@@ -231,7 +214,6 @@ def test_old_style_reply_without_checklist_rejected(monkeypatch):
             "match": True,
             "score": 90,
             "evidence": "explicit",
-            "promo": False,
             "reason": "Looks like a match.",
             "quote": "I want to buy an easy tool for making YouTube videos",
         },
@@ -262,17 +244,11 @@ def test_fabricated_quote_rejected(monkeypatch):
         monkeypatch,
         p,
         {
-            "wants_to_buy": True,
-            "wants_query_thing": True,
-            "wanted_thing": "tool for making YouTube videos",
-            "gives_advice": False,
-            "sells_or_promotes": False,
-            "bare_reply": False,
+            "who": "seeker",
+            "fit": "strong",
+            "need": "tool for making YouTube videos",
             "evidence": "explicit",
-            "promo": False,
             "score": 92,
-            "match": True,
-            "role": "commenter",
             "category": "beginner",
             "reason": "He wants the tool.",
             "quote": "I really want to buy this amazing tool today",
@@ -282,6 +258,54 @@ def test_fabricated_quote_rejected(monkeypatch):
     assert err == ""
     assert v["match"] is False
     assert v["quote_verified"] is False
+
+
+# (e2) Paraphrased quote: small models change a few words -> still verified.
+def test_paraphrased_quote_accepted(monkeypatch):
+    p = _person(
+        "Paraphrase Case",
+        [
+            {
+                "kind": "comment",
+                "text": "Bhai mujhe apna YouTube channel grow karna hai, koi guide kar de please",
+                "time": "2026-11-23T05:00:00Z",
+                "post_id": "556",
+                "parent": "",
+            }
+        ],
+        _post("556", "YouTube growth tips"),
+    )
+    v, err = _judge_with_stub(
+        monkeypatch,
+        p,
+        {
+            "who": "seeker",
+            "fit": "strong",
+            "need": "grow YouTube channel",
+            "evidence": "explicit",
+            "score": 90,
+            "category": "beginner",
+            "reason": "Wants help growing his channel.",
+            "quote": "mujhe YouTube channel grow karna hai, guide kar do",
+        },
+        TRAINING,
+    )
+    assert err == ""
+    assert v["quote_verified"] is True
+    assert v["match"] is True
+    assert v["reference"]["itemText"].startswith("Bhai mujhe")
+
+
+def test_find_quote_share():
+    items = [
+        {"text": "Nice video thanks"},
+        {"text": "I need help to monetize my channel fast"},
+    ]
+    it, share = eng._find_quote("need help to monetise my channel", items)
+    assert it is items[1] and share >= eng.QUOTE_MIN
+    it, share = eng._find_quote("I really want to buy this amazing tool today", items)
+    assert share < eng.QUOTE_MIN
+    assert eng._find_quote("", items) == (None, 0.0)
 
 
 # (f) Prompt text: judge prompt has the checklist + training block; screen has the guard.
@@ -300,7 +324,7 @@ def test_prompt_text():
         _post("666", "Some post"),
     )
     jp = eng._judge_prompt(QUERY, p)
-    for key in ("wants_to_buy", "wants_query_thing", "gives_advice"):
+    for key in ("who", "fit", "evidence", "seeker"):
         assert key in jp
     assert "TRAINING FROM THE USER" not in jp
     jp_trained = eng._judge_prompt(QUERY, p, TRAINING)
@@ -368,3 +392,52 @@ def test_match_row_category_and_reference():
     assert row["reference"]["itemText"] == "I want to buy an easy tool"
     assert row["score"] == 92
     assert row["name"] == "Row Case"
+
+
+# (h) NEW: a person asking for help/guidance (not buying anything) is a match
+# when the request is about help - the old "wants to buy" gate rejected these.
+def test_help_seeker_matches_help_query(monkeypatch):
+    p = _person(
+        "Sidra Mushtaq",
+        [
+            {
+                "kind": "post",
+                "text": "Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de",
+                "time": "2026-11-23T05:00:00Z",
+                "post_id": "777",
+                "parent": "",
+            }
+        ],
+        _post("777", "Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de"),
+    )
+
+    def fake_llm(cfg, prompt, *args):
+        return json.dumps(
+            {
+                "who": "seeker",
+                "fit": "strong",
+                "evidence": "explicit",
+                "score": 88,
+                "need": "guidance to make videos viral",
+                "category": "other",
+                "quote": "please guide kar de",
+                "reason": "She asks for guidance.",
+            }
+        ), ""
+
+    monkeypatch.setattr(eng, "_llm", fake_llm)
+    v, err = eng._judge(CFG, "People who need help or guidance with YouTube", p, None)
+    assert err == "" and v["match"] is True and v["score"] == 90  # built from who/fit/evidence/quote
+
+
+def test_promoter_never_matches(monkeypatch):
+    p = _person(
+        "Sub4Sub Guy",
+        [{"kind": "comment", "text": "Subscribe to my channel sub4sub", "time": "2026-11-23T05:00:00Z", "post_id": "888", "parent": ""}],
+        _post("888", "Grow your channel"),
+    )
+    v, err = _judge_with_stub(
+        monkeypatch, p,
+        {"who": "promoter", "fit": "strong", "evidence": "explicit", "score": 95, "quote": "Subscribe to my channel sub4sub", "reason": "x"},
+    )
+    assert v["match"] is False and v["score"] <= 30 and v["sells_or_promotes"] is True
