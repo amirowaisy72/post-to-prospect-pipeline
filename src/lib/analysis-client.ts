@@ -21,6 +21,13 @@ export interface AnalysisProgress {
   backlogDone?: number;
   screened?: number;
   candidates?: number;
+  /** Phase 2 (indexed search): people the full-text search found. */
+  searchHits?: number;
+  /** People the AI judge will check (best first) / has checked. */
+  toCheck?: number;
+  checked?: number;
+  /** People whose meaning is far from the query: skipped without AI. */
+  unrelated?: number;
   judged?: number;
   matches?: number;
   failed?: number;
@@ -57,6 +64,8 @@ export interface AnalysisMatch {
   category?: string;
   /** Full reference behind this match, so the pick can be verified. */
   reference?: AnalysisMatchReference;
+  /** When this person was first found as a match (ISO). */
+  foundAt?: string;
 }
 
 export type RunStatus = "running" | "stop-requested" | "done" | "stopped" | "failed";

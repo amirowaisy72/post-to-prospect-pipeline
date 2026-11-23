@@ -1072,7 +1072,26 @@ def delete_run(db, run_id) -> bool:
     return True
 
 
+def _counts(db, source_ids) -> dict:
+    """posts / comments / replies in these sources (plain SQL counts)."""
+    q = ",".join("?" * len(source_ids))
+    with db._connect() as conn:
+        posts = conn.execute(f"SELECT COUNT(*) FROM posts WHERE source_id IN ({q})", source_ids).fetchone()[0]
+        comments = conn.execute(
+            f"SELECT COUNT(*) FROM comments c JOIN posts p ON p.id = c.post_id WHERE p.source_id IN ({q})",
+            source_ids,
+        ).fetchone()[0]
+        replies = conn.execute(
+            "SELECT COUNT(*) FROM replies r JOIN comments c ON c.id = r.comment_id "
+            f"JOIN posts p ON p.id = c.post_id WHERE p.source_id IN ({q})",
+            source_ids,
+        ).fetchone()[0]
+    return {"posts": posts, "comments": comments, "replies": replies}
+
+
 def _worker(db, run_id, params):
+    import analysis_index as X
+
     st = _ACTIVE[run_id]
     prog = {
         "stage": "loading",
@@ -1081,11 +1100,11 @@ def _worker(db, run_id, params):
         "trivial": 0,
         "excluded": 0,
         "reused": 0,
-        "toScreen": 0,
-        "backlog": 0,
-        "backlogDone": 0,
-        "screened": 0,
+        "searchHits": 0,
         "candidates": 0,
+        "toCheck": 0,
+        "checked": 0,
+        "unrelated": 0,
         "judged": 0,
         "matches": 0,
         "failed": 0,
@@ -1108,31 +1127,16 @@ def _worker(db, run_id, params):
         }
         criteria = params["criteria"].strip()
         ch = crit_hash(criteria)
-        training = params.get("training") or get_training(
-            db, params.get("accountId") or "", criteria
-        )
+        account = params.get("accountId") or ""
+        training = params.get("training") or get_training(db, account, criteria)
         prog["training"] = {
             "rules": len((training or {}).get("rules") or []),
             "categories": (training or {}).get("categories") or [],
         }
         rescan = bool(params.get("rescan"))
         excl = exclude_keys(params.get("excludeUrls"))
-        with db._connect() as conn:
-            row = conn.execute(
-                "SELECT facebook_name FROM accounts WHERE id=?",
-                (params.get("accountId") or "",),
-            ).fetchone()
-            own = (row["facebook_name"] if row else "") or ""
-        people, stats = build_people(db, params["sourceIds"], own)
-        prog.update(
-            posts=stats["posts"],
-            comments=stats["comments"],
-            replies=stats["replies"],
-            people=len(people),
-        )
-        kept = {k: v for k, v in people.items() if k not in excl}
-        prog["excluded"] = len(people) - len(kept)
-        people = kept
+        sources = params["sourceIds"]
+        own = _own_name(db, account)
 
         def push(msg=None):
             if msg:
@@ -1147,6 +1151,15 @@ def _worker(db, run_id, params):
 
         cfg["note"] = lambda m: (prog.__setitem__("message", m), push())
 
+        # 1) index only the rows added since last time (no AI, cost = new data only)
+        push("Indexing new data…")
+        X.refresh(db)
+        all_keys = X.scope_keys(db, sources)
+        prog.update(_counts(db, sources))
+        prog["people"] = len(all_keys)
+        keys = [k for k in all_keys if k not in excl]
+        prog["excluded"] = len(all_keys) - len(keys)
+
         # quick check: is the chosen model alive at all? (fails fast with a clear reason)
         push("Checking the model…")
         t0 = time.time()
@@ -1159,6 +1172,18 @@ def _worker(db, run_id, params):
             )
         print(f"analysis: model check ok in {time.time() - t0:.0f}s", flush=True)
 
+        # 2) search words (AI once per query) -> full-text search -> candidates
+        push("Preparing search words…")
+        terms = X.query_terms(db, cfg, criteria, training)
+        kw = X.fts_search(db, terms, sources, CAND_MAX)
+        prog["searchHits"] = len(kw)
+        if len(keys) <= SMALL_SCOPE:
+            cand = keys  # small data: every person gets a meaning check
+        else:
+            cand = [k for k in kw if k not in excl]
+        people = X.load_people(db, cand, sources, own)
+        prog["candidates"] = len(people)
+
         known = {}
         if not rescan:
             with db._connect() as conn:
@@ -1168,54 +1193,71 @@ def _worker(db, run_id, params):
                     (ch,),
                 ).fetchall():
                     known[r["person_key"]] = dict(r)
+        fb = feedback_for(db, account, criteria)
+        found_at = {m["personKey"]: m.get("foundAt") for m in matches.values()}
 
-        backlog, todo_screen = (
-            [],
-            [],
-        )  # backlog: (stage1 score, person) already screened earlier
+        def add_match(p, v):
+            row = _match_row(p, v)
+            row["foundAt"] = found_at.get(p["key"]) or v.get("at") or _iso()
+            matches[p["key"]] = row
+
+        todo = {}
         for key, p in people.items():
             if _is_trivial(p):
                 prog["trivial"] += 1
                 continue
+            if fb["labels"].get(key) == "no":  # the user rejected this person
+                matches.pop(key, None)
+                prog["reused"] += 1
+                continue
             k = known.get(key)
-            if k and k["fingerprint"] == p["fp"]:
-                if k["stage2"]:
-                    v = json.loads(k["stage2"])
-                    prog["reused"] += 1
-                    if v.get("match"):
-                        matches[key] = _match_row(p, v)
-                    else:
-                        matches.pop(key, None)
-                    continue
-                if k["stage1"] is not None and k["stage1"] < SCREEN_MIN:
-                    prog["reused"] += 1
+            if k and k["fingerprint"] == p["fp"] and k["stage2"]:
+                v = json.loads(k["stage2"])
+                prog["reused"] += 1
+                if v.get("match"):
+                    add_match(p, v)
+                else:
                     matches.pop(key, None)
-                    continue
-                if k["stage1"] is not None:
-                    backlog.append((k["stage1"], p))
-                    continue
-            todo_screen.append(p)
+                continue
+            todo[key] = p
 
-        backlog.sort(key=lambda t: -t[0])
-        todo_screen.sort(key=lambda p: p["last"] or "", reverse=True)
-        prog.update(
-            stage="working",
-            toScreen=len(todo_screen),
-            backlog=len(backlog),
-            candidates=len(backlog),
-        )
+        # 3) meaning vectors (cached forever) -> rank -> judge the best first
+        order, have_vecs = [], False
+        if todo:
+            try:
+                push(f"Reading the meaning of {len(todo)} people…")
+                vecs = X.vectors(
+                    db, cfg, todo,
+                    progress=lambda d, n: push(f"Reading the meaning of people: {d} / {n}"),
+                )
+                qv = X.query_vector(cfg, criteria)
+                good, bad = feedback_vectors(db, cfg, fb)
+                needs = {k: X.needs_signal(p) for k, p in todo.items()}
+                order = X.rank(qv, vecs, kw, good, bad, needs)
+                have_vecs = True
+            except Exception as e:  # noqa: BLE001 - embeddings missing: keyword order
+                print(f"analysis: embeddings unavailable ({e}); keyword order", flush=True)
+                order = sorted(
+                    ((k, kw.get(k, 0.0)) for k in todo),
+                    key=lambda t: (-t[1], todo[t[0]]["last"] or ""),
+                )
+        to_check = [(k, s) for k, s in order if not have_vecs or s >= REL_FLOOR]
+        prog["unrelated"] = len(order) - len(to_check)
+        prog.update(stage="working", toCheck=len(to_check))
+        examples = feedback_examples(fb, people)
         push(
-            f"{len(todo_screen)} new/changed people will be screened, {len(backlog)} are ready for a detail check."
+            f"{len(to_check)} people will be checked by the AI, best first "
+            f"({prog['unrelated']} look unrelated, {prog['reused']} already checked)."
         )
 
-        def upsert(p, s1=None, s2=None):
+        def upsert(p, s2=None):
             with db._connect() as conn:
                 conn.execute(
                     "INSERT INTO analysis_people (crit_hash, person_key, fingerprint, stage1, stage2, "
                     "updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(crit_hash, person_key) DO UPDATE SET "
-                    "fingerprint=excluded.fingerprint, stage1=COALESCE(excluded.stage1, stage1), "
+                    "fingerprint=excluded.fingerprint, stage1=excluded.stage1, "
                     "stage2=excluded.stage2, updated_at=excluded.updated_at",
-                    (ch, p["key"], p["fp"], s1, json.dumps(s2) if s2 else None, _iso()),
+                    (ch, p["key"], p["fp"], None, json.dumps(s2) if s2 else None, _iso()),
                 )
 
         def should_end() -> bool:
@@ -1224,88 +1266,35 @@ def _worker(db, run_id, params):
                 st["finish"] = True
             return bool(st["stop"] or st["finish"] or ctl["failed"])
 
-        def judge_one(s1, p) -> bool:
-            """True = keep going."""
+        for key, rel in to_check:
+            if should_end():
+                break
+            p = todo[key]
             t1 = time.time()
-            v, err = _judge(cfg, criteria, p, training)
+            v, err = _judge(cfg, criteria, p, training, examples)
             print(
-                f"analysis: judged {p['name'][:30]} in {time.time() - t1:.0f}s err={err[:80]}",
+                f"analysis: judged {p['name'][:30]} rel={rel:.2f} in {time.time() - t1:.0f}s err={err[:80]}",
                 flush=True,
             )
+            prog["checked"] += 1
             if v is None:
                 ctl["fails"] += 1
                 prog["failed"] += 1
                 prog["lastError"] = err
                 if ctl["fails"] >= MAX_FAILS_IN_ROW:
                     ctl["failed"] = f"AI kept failing: {err}"
-                    return False
-                return True
-            ctl["fails"] = 0
-            upsert(p, s1=s1, s2=v)
-            prog["judged"] += 1
-            if v["match"]:
-                matches[p["key"]] = _match_row(p, v)
-            else:
-                matches.pop(p["key"], None)
-            push(
-                f"Detail check: {prog['judged']} / {prog['candidates']} · matches {len(matches)}"
-            )
-            return True
-
-        # 1) people screened in an earlier run but never judged
-        for s1, p in backlog:
-            if should_end():
-                break
-            if not judge_one(s1, p):
-                break
-            prog["backlogDone"] += 1
-
-        # 2) screen the rest in batches; judge each batch's promising people right away,
-        #    so matches show up early and the target can be reached sooner.
-        bsize = 6 if cfg["provider"] == "ollama" else 12
-        for i in range(0, len(todo_screen), bsize):
-            if should_end():
-                break
-            batch = todo_screen[i : i + bsize]
-            t0 = time.time()
-            print(
-                f"analysis: screening batch {i // bsize + 1}/{math.ceil(len(todo_screen) / bsize)} ({len(batch)} people)",
-                flush=True,
-            )
-            scores, err = _screen(cfg, criteria, batch, training)
-            if len(scores) < len(batch) / 2 and not err:
-                scores, err = _screen(cfg, criteria, batch, training)  # one retry
-            print(
-                f"analysis: batch done in {time.time() - t0:.0f}s, got {len(scores)} scores, err={err[:80]}",
-                flush=True,
-            )
-            if err and not scores:
-                ctl["fails"] += 1
-                prog["failed"] += len(batch)
-                prog["lastError"] = err
-                if ctl["fails"] >= MAX_FAILS_IN_ROW:
-                    ctl["failed"] = f"AI kept failing: {err}"
                     break
-                push()
                 continue
             ctl["fails"] = 0
-            promising = []
-            for n, p in enumerate(batch, 1):
-                if n in scores:
-                    upsert(p, s1=scores[n])
-                    prog["screened"] += 1
-                    if scores[n] >= SCREEN_MIN:
-                        promising.append((scores[n], p))
-                else:
-                    prog["failed"] += 1
-            promising.sort(key=lambda t: -t[0])
-            prog["candidates"] += len(promising)
-            push(f"Screening: {prog['screened']} / {prog['toScreen']} people")
-            for s1, p in promising:
-                if should_end():
-                    break
-                if not judge_one(s1, p):
-                    break
+            v["relevance"] = round(rel, 3)
+            v["at"] = _iso()
+            upsert(p, s2=v)
+            prog["judged"] += 1
+            if v["match"]:
+                add_match(p, v)
+            else:
+                matches.pop(key, None)
+            push(f"AI check: {prog['checked']} / {prog['toCheck']} · matches {len(matches)}")
 
         should_end()
         if ctl["failed"]:

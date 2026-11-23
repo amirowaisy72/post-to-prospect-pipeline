@@ -55,7 +55,8 @@ function AnalysisQueryPage() {
   const [all, setAll] = useState<AnalysisSummary[] | null>(null);
   const [full, setFull] = useState<Record<string, AnalysisRun>>({});
   const [sources, setSources] = useState<AgentSource[]>([]);
-  const [sort, setSort] = useState<"best" | "recent">("best");
+  const [sort, setSort] = useState<"best" | "recent" | "new">("best");
+  const [onlyNew, setOnlyNew] = useState(false);
   const [page, setPage] = useState(0);
   const [shrinkTo, setShrinkTo] = useState("");
   const [stopAt, setStopAt] = useState("");
@@ -109,16 +110,21 @@ function AnalysisQueryPage() {
         if (!cur || m.combined > cur.combined) best.set(m.personKey, m);
       }
     const list = [...best.values()];
-    if (sort === "recent") list.sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? "") || b.combined - a.combined);
+    if (sort === "new") list.sort((a, b) => (b.foundAt ?? "").localeCompare(a.foundAt ?? "") || b.combined - a.combined);
+    else if (sort === "recent") list.sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? "") || b.combined - a.combined);
     else list.sort((a, b) => b.combined - a.combined);
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attemptKey, full, sort]);
   const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
   const notInLeads = ranked.filter((m) => !inLeads(m));
-  const pages = Math.max(1, Math.ceil(ranked.length / PAGE_SIZE));
+  // "today's candidates": people first found in the last 24 hours
+  const isNew = (m: AnalysisMatch) => !!m.foundAt && Date.now() - Date.parse(m.foundAt) < 86_400_000;
+  const newCount = ranked.filter(isNew).length;
+  const shown = onlyNew ? ranked.filter(isNew) : ranked;
+  const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const safePage = Math.min(page, pages - 1);
-  const pageItems = ranked.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
+  const pageItems = shown.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
 
   const stop = async (id: string) => {
     const r = await stopAnalysis(agentUrl, id);
@@ -193,8 +199,9 @@ function AnalysisQueryPage() {
   const p = focus.progress;
   const percent = (() => {
     if (focus.status === "done") return 100;
-    const total = (p.toScreen ?? 0) + (p.backlog ?? 0);
-    const done = (p.screened ?? 0) + (p.backlogDone ?? 0);
+    const indexed = p.toCheck !== undefined;
+    const total = indexed ? (p.toCheck ?? 0) : (p.toScreen ?? 0) + (p.backlog ?? 0);
+    const done = indexed ? (p.checked ?? 0) : (p.screened ?? 0) + (p.backlogDone ?? 0);
     return Math.min(99, Math.round((done / Math.max(1, total)) * 100));
   })();
   const srcIds = [...new Set(attempts.flatMap((r) => r.sourceIds))];
@@ -246,8 +253,12 @@ function AnalysisQueryPage() {
             <span>{p.excluded ?? 0} already in Leads (skipped)</span>
             <span>{p.reused ?? 0} already checked</span>
             <span>{p.trivial ?? 0} empty comments</span>
-            <span>{p.screened ?? 0} screened</span>
-            <span>{p.judged ?? 0} detail-checked</span>
+            {p.toCheck !== undefined ? (
+              <span>{p.unrelated ?? 0} unrelated (skipped)</span>
+            ) : (
+              <span>{p.screened ?? 0} screened</span>
+            )}
+            <span>{p.judged ?? 0} checked by AI</span>
           </div>
           {(p.failed ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.failed} AI errors{p.lastError ? ` · last: ${p.lastError}` : ""}</p>}
           {focus.status === "failed" && focus.error && <p className="text-sm text-destructive">{focus.error}</p>}
@@ -281,12 +292,16 @@ function AnalysisQueryPage() {
             <h2 className="mr-2 text-lg font-bold text-foreground">Results</h2>
             <Badge variant="success"><Sparkles className="size-3" /> {ranked.length} people</Badge>
             <Badge variant="neutral">{ranked.length - notInLeads.length} in Leads</Badge>
+            <Button size="sm" variant={onlyNew ? "default" : "outline"} onClick={() => { setOnlyNew(!onlyNew); setPage(0); }}>
+              New today ({newCount})
+            </Button>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Select value={sort} onValueChange={(v) => { setSort(v as typeof sort); setPage(0); }}>
                 <SelectTrigger className="w-[160px]" aria-label="Sort results"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="best">Best match</SelectItem>
                   <SelectItem value="recent">Most recent</SelectItem>
+                  <SelectItem value="new">Newest found</SelectItem>
                 </SelectContent>
               </Select>
               {notInLeads.length > 0 && <Button variant="outline" size="sm" onClick={addAll}>Add the remaining {notInLeads.length} to Leads too</Button>}
@@ -304,6 +319,7 @@ function AnalysisQueryPage() {
                         {m.name} <ExternalLink className="size-3" />
                       </a>
                       <div className="flex shrink-0 gap-1.5">
+                        {isNew(m) && <Badge variant="success">New</Badge>}
                         {m.category && <Badge variant="info">{m.category}</Badge>}
                         <Badge variant="outline">{m.role === "poster" ? "Posted" : "Commented"}</Badge>
                         <Badge variant="accent" className="tabular">{m.score}%</Badge>
@@ -359,7 +375,7 @@ function AnalysisQueryPage() {
               );
             })}
           </div>
-          {ranked.length > PAGE_SIZE && (
+          {shown.length > PAGE_SIZE && (
             <div className="flex items-center justify-between text-sm text-muted-foreground">
               <span>Page {safePage + 1} / {pages}</span>
               <div className="flex gap-2">
