@@ -86,8 +86,10 @@ describe("Leads page", () => {
     expect(items).toHaveLength(2);
     expect(items.map((i) => i.firstMessage).sort()).toEqual(["Hi Person 1! I read your comment.", "Hi Person 2! I read your comment."]);
     expect(items[0]!.dailyCap).toBe(45); // the account's real daily limit travels along
-    // both leads now show "In Inbox" and nothing is left to initiate
-    await waitFor(() => expect(screen.getAllByText("In Inbox")).toHaveLength(2));
+    // both leads left the main list (tab counts 0) and sit under "In Inbox (2)"
+    await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/ })).toBeInTheDocument());
+    expect(screen.getByRole("tab", { name: /^Leads \(0\)/ })).toBeInTheDocument();
+    expect(screen.queryByText("Person 1")).toBeNull();
     expect(screen.getByRole("button", { name: /Select All To Initiate Chat/ })).toBeDisabled();
     const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!) as AppState;
     expect(saved.threads).toHaveLength(2);
@@ -127,7 +129,9 @@ describe("Leads page", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();
     fireEvent.click(await screen.findByRole("button", { name: /Select All To Initiate Chat/ }));
-    await waitFor(() => expect(screen.getAllByText("In Inbox")).toHaveLength(2));
-    expect(screen.getByRole("button", { name: "Remove Person 1" })).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/ })).toBeInTheDocument());
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /In Inbox/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /In Inbox/ }));
+    expect(await screen.findByRole("button", { name: "Remove Person 1" })).toBeDisabled();
   });
 });

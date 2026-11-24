@@ -1,9 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Check, ExternalLink, MessageSquarePlus, Search, Trash2, X } from "lucide-react";
+import { ExternalLink, MessageSquarePlus, Search, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
-import { LeadStatusBadge, PriorityBadge } from "@/components/badges";
+import { PriorityBadge } from "@/components/badges";
 import { LeadDetailSheet } from "@/components/lead-detail-sheet";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState, PageHeader } from "@/components/page-header";
@@ -13,18 +13,20 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { leadHasChat, planLeadChats } from "@/lib/leadhunter-service";
+import { useT } from "@/lib/i18n";
+import { inboxLeads, isOpenLead, planLeadChats } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
-import type { LeadPriority, LeadStatus } from "@/lib/types";
+import type { LeadPriority } from "@/lib/types";
 
 export const Route = createFileRoute("/leads")({
   head: () => ({
     meta: [
       { title: "Leads — LeadHunter" },
-      { name: "description", content: "Review leads found by AI analysis, filter by priority and status, then shortlist or reject." },
+      { name: "description", content: "Review the people you added from AI analysis and start chats with them." },
       { property: "og:title", content: "Leads — LeadHunter" },
-      { property: "og:description", content: "Review leads found by AI analysis, filter by priority and status, then shortlist or reject." },
+      { property: "og:description", content: "Review the people you added from AI analysis and start chats with them." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -33,7 +35,8 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, setLeadStatus, initiateLeadChats, removeLead, updateChatDefaults } = useStore();
+  const { state, initiateLeadChats, removeLead, updateChatDefaults } = useStore();
+  const t = useT();
   const [defTopic, setDefTopic] = useState(state.chatDefaults?.topic ?? "");
   const [defGoal, setDefGoal] = useState(state.chatDefaults?.endGoal ?? "");
   useEffect(() => {
@@ -46,28 +49,33 @@ function LeadsPage() {
   const [starting, setStarting] = useState(false);
   const plan = useMemo(() => planLeadChats(state, accountId), [state, accountId]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
-  const [status, setStatus] = useState<"all" | LeadStatus>("all");
+  const [tab, setTab] = useState<"open" | "inbox">("open");
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
 
+  // Leads whose chat already started are hidden from the main list (all
+  // their data is kept) and live under "In Inbox".
+  const openLeads = useMemo(() => leads.filter((l) => isOpenLead(state, l)), [leads, state]);
+  const inInbox = useMemo(() => inboxLeads(state, accountId), [state, accountId]);
+  const pool = tab === "open" ? openLeads : inInbox;
   const rows = useMemo(() => {
     const term = q.trim().toLowerCase();
-    return leads.filter(
+    return pool.filter(
       (l) =>
         (priority === "all" || l.priority === priority) &&
-        (status === "all" || l.status === status) &&
         (!term || `${l.name} ${l.reason} ${l.quotedComment}`.toLowerCase().includes(term)),
     );
-  }, [leads, priority, status, q]);
+  }, [pool, priority, q]);
 
   const initiate = async () => {
     if (starting || plan.eligible.length === 0) return;
+    const n = plan.eligible.length;
     const ok = window.confirm(
-      `Start a chat with ${plan.eligible.length} lead${plan.eligible.length === 1 ? "" : "s"}?
-
-` +
-        "The opening messages go out one by one with human pauses, and never past this account's daily limit. " +
-        "You can press Stop all chatting in the Inbox at any time.",
+      t("Start a chat with {n} lead(s)?", { n }) +
+        "\n\n" +
+        t(
+          "The opening messages go out one by one with human pauses, and never past this account's daily limit. You can press Stop all chatting in the Inbox at any time.",
+        ),
     );
     if (!ok) return;
     setStarting(true);
@@ -75,12 +83,12 @@ function LeadsPage() {
       const r = await initiateLeadChats();
       if (r.error) toast.error(r.error);
       else if (r.queued > 0)
-        toast.success(`${r.queued} chat${r.queued === 1 ? "" : "s"} queued — see the Inbox. Messages go out one by one.`);
+        toast.success(t("{n} chat(s) queued — see the Inbox. Messages go out one by one.", { n: r.queued }));
       const notes: string[] = [];
-      if (r.waitingForMessage) notes.push(`${r.waitingForMessage} still waiting for their opening message`);
-      if (r.alreadyChatted) notes.push(`${r.alreadyChatted} already had a chat`);
-      if (r.badLink) notes.push(`${r.badLink} without a usable profile link`);
-      if (notes.length) toast(`Skipped: ${notes.join(", ")}.`);
+      if (r.waitingForMessage) notes.push(t("{n} still waiting for their opening message", { n: r.waitingForMessage }));
+      if (r.alreadyChatted) notes.push(t("{n} already had a chat", { n: r.alreadyChatted }));
+      if (r.badLink) notes.push(t("{n} without a usable profile link", { n: r.badLink }));
+      if (notes.length) toast(t("Skipped: {list}.", { list: notes.join(", ") }));
     } finally {
       setStarting(false);
     }
@@ -96,11 +104,13 @@ function LeadsPage() {
   return (
     <>
       <PageHeader
-        title="Leads"
-        description="Everyone the analysis flagged for this account. Each person appears only once across all accounts."
+        title={t("Leads")}
+        description={t(
+          "People you added from AI Analysis. Once a chat starts, the person moves to the Inbox. Each person appears only once across all accounts.",
+        )}
         actions={
           <Button onClick={() => void initiate()} disabled={starting || plan.eligible.length === 0}>
-            <MessageSquarePlus /> {starting ? "Starting…" : "Select All To Initiate Chat"}
+            <MessageSquarePlus /> {starting ? t("Starting…") : t("Select All To Initiate Chat")}
             {plan.eligible.length > 0 && !starting ? ` (${plan.eligible.length})` : ""}
           </Button>
         }
@@ -108,33 +118,37 @@ function LeadsPage() {
 
       <Card className="mb-4 shadow-card">
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Chat settings</CardTitle>
+          <CardTitle className="text-base">{t("Chat settings")}</CardTitle>
           <CardDescription>
-            Optional. These become the default instructions for every NEW chat you push from Leads to the
-            Inbox. A lead&apos;s own instructions (in its detail) win over these. Chats already in the Inbox
-            are not changed.
+            {t(
+              "Optional. Write your full chatting script here (introduction, tone, steps, rules). The AI follows it in the first message and in every reply of every NEW chat. A lead's own instructions (in its detail) win over this. Chats already in the Inbox are not changed. Safety rules (no money or passwords, no guaranteed returns, never pretending to be human, stop when the person says no) always apply and cannot be changed here.",
+            )}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-3 lg:grid-cols-[2fr_1fr]">
             <div className="space-y-1.5">
-              <Label htmlFor="default-topic">What to talk about</Label>
+              <Label htmlFor="default-topic">{t("What to talk about")}</Label>
               <Textarea
                 id="default-topic"
-                rows={2}
+                rows={9}
+                maxLength={1500}
                 value={defTopic}
                 onChange={(e) => setDefTopic(e.target.value)}
-                placeholder="e.g. Only the free YouTube starter guide"
+                placeholder={t(
+                  "e.g.\nIntro: I'm Sam, I help creators grow on YouTube.\nTone: warm, short messages, no emojis.\nStep 1: ask what kind of videos they make.\nStep 2: share the free starter guide.\nStep 3: invite them to my WhatsApp group.\nRule: never talk about prices.",
+                )}
               />
+              <p className="text-right text-xs text-muted-foreground">{defTopic.length}/1500</p>
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="default-goal">End goal</Label>
+              <Label htmlFor="default-goal">{t("End goal")}</Label>
               <Textarea
                 id="default-goal"
-                rows={2}
+                rows={5}
                 value={defGoal}
                 onChange={(e) => setDefGoal(e.target.value)}
-                placeholder="e.g. The person joins my WhatsApp group"
+                placeholder={t("e.g. The person joins my WhatsApp group")}
               />
             </div>
           </div>
@@ -143,10 +157,10 @@ function LeadsPage() {
             disabled={!defaultsChanged}
             onClick={() => {
               updateChatDefaults({ topic: defTopic, endGoal: defGoal });
-              toast.success("Chat settings saved — they apply to new chats from now on");
+              toast.success(t("Chat settings saved — they apply to new chats from now on"));
             }}
           >
-            Save chat settings
+            {t("Save chat settings")}
           </Button>
         </CardContent>
       </Card>
@@ -154,53 +168,75 @@ function LeadsPage() {
       <Card className="shadow-card">
         <CardContent className="p-0">
           <div className="flex flex-col gap-2 border-b p-4 md:flex-row md:items-center">
+            <Tabs value={tab} onValueChange={(v) => setTab(v as "open" | "inbox")}>
+              <TabsList>
+                <TabsTrigger value="open">
+                  {t("Leads")} ({openLeads.length})
+                </TabsTrigger>
+                <TabsTrigger value="inbox">
+                  {t("In Inbox")} ({inInbox.length})
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
             <div className="relative flex-1">
               <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search name, reason or comment…" className="pl-8" aria-label="Search leads" />
+              <Input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder={t("Search name, reason or comment…")}
+                className="pl-8"
+                aria-label={t("Search leads")}
+              />
             </div>
             <Select value={priority} onValueChange={(v) => setPriority(v as typeof priority)}>
-              <SelectTrigger className="md:w-[190px]" aria-label="Filter by priority"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="md:w-[190px]" aria-label={t("Filter by priority")}>
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All priorities</SelectItem>
+                <SelectItem value="all">{t("All priorities")}</SelectItem>
                 <SelectItem value="rich-beginner">Rich Beginner</SelectItem>
                 <SelectItem value="rich-experienced">Rich Experienced</SelectItem>
-                <SelectItem value="other">Other</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={status} onValueChange={(v) => setStatus(v as typeof status)}>
-              <SelectTrigger className="md:w-[160px]" aria-label="Filter by status"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All statuses</SelectItem>
-                <SelectItem value="new">New</SelectItem>
-                <SelectItem value="shortlisted">Shortlisted</SelectItem>
-                <SelectItem value="rejected">Rejected</SelectItem>
-                <SelectItem value="completed">Completed</SelectItem>
+                <SelectItem value="other">{t("Other")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
           {rows.length === 0 ? (
             <div className="p-6">
-              <EmptyState title={leads.length ? "No leads match these filters" : "No leads yet for this account"}>
-                {leads.length ? "Try clearing the search or filters." : "Run an AI Analysis on collected posts to find leads."}
+              <EmptyState
+                title={
+                  pool.length
+                    ? t("No leads match these filters")
+                    : tab === "inbox"
+                      ? t("No chats started yet")
+                      : t("No leads yet for this account")
+                }
+              >
+                {pool.length
+                  ? t("Try clearing the search or filters.")
+                  : tab === "inbox"
+                    ? t("Leads you start a chat with move here and into the Inbox.")
+                    : t("Run an AI Analysis on collected posts to find leads.")}
               </EmptyState>
             </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="pl-6">Name</TableHead>
-                  <TableHead>Priority</TableHead>
-                  <TableHead>Reason</TableHead>
-                  <TableHead>Source post</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Chat</TableHead>
-                  <TableHead className="pr-6 text-right">Actions</TableHead>
+                  <TableHead className="pl-6">{t("Name")}</TableHead>
+                  <TableHead>{t("Priority")}</TableHead>
+                  <TableHead>{t("Reason")}</TableHead>
+                  <TableHead>{t("Source post")}</TableHead>
+                  <TableHead>{t("Chat")}</TableHead>
+                  <TableHead className="pr-6 text-right">{t("Actions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {rows.map((l) => {
-                  const post = l.sourcePostUrl ? { title: l.sourcePostTitle || "Post", url: l.sourcePostUrl } : postLabel(l.sourcePostId);
+                  const post = l.sourcePostUrl
+                    ? { title: l.sourcePostTitle || t("Post"), url: l.sourcePostUrl }
+                    : postLabel(l.sourcePostId);
+                  const inbox = tab === "inbox";
                   return (
                     <TableRow key={l.id} className="cursor-pointer" onClick={() => setOpenId(l.id)}>
                       <TableCell className="pl-6">
@@ -214,44 +250,53 @@ function LeadsPage() {
                           {l.name} <ExternalLink className="size-3" />
                         </a>
                       </TableCell>
-                      <TableCell><PriorityBadge priority={l.priority} /></TableCell>
-                      <TableCell className="max-w-xs"><p className="line-clamp-2 text-sm text-muted-foreground">{l.reason}</p></TableCell>
+                      <TableCell>
+                        <PriorityBadge priority={l.priority} />
+                      </TableCell>
+                      <TableCell className="max-w-xs">
+                        <p className="line-clamp-2 text-sm text-muted-foreground">{l.reason}</p>
+                      </TableCell>
                       <TableCell className="max-w-[200px] text-sm">
                         {post.url ? (
-                          <a href={post.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} className="line-clamp-2 hover:text-primary">
+                          <a
+                            href={post.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="line-clamp-2 hover:text-primary"
+                          >
                             {post.title}
                           </a>
-                        ) : post.title}
-                      </TableCell>
-                      <TableCell><LeadStatusBadge status={l.status} /></TableCell>
-                      <TableCell>
-                        {leadHasChat(state, l) ? (
-                          <Badge variant="info">In Inbox</Badge>
-                        ) : l.firstMessageState === "pending" ? (
-                          <span className="text-xs text-muted-foreground">Writing message…</span>
                         ) : (
-                          <span className="text-xs text-muted-foreground">Not started</span>
+                          post.title
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {inbox ? (
+                          <Badge variant="info">{t("In Inbox")}</Badge>
+                        ) : l.firstMessageState === "pending" ? (
+                          <span className="text-xs text-muted-foreground">{t("Writing message…")}</span>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">{t("Not started")}</span>
                         )}
                       </TableCell>
                       <TableCell className="pr-6" onClick={(e) => e.stopPropagation()}>
                         <div className="flex justify-end gap-1.5">
-                          <Button size="sm" variant={l.status === "shortlisted" ? "secondary" : "default"} disabled={l.status === "shortlisted"} onClick={() => setLeadStatus(l.id, "shortlisted")} aria-label={`Shortlist ${l.name}`}>
-                            <Check /> <span className="hidden xl:inline">Shortlist</span>
-                          </Button>
-                          <Button size="sm" variant="outline" disabled={l.status === "rejected"} onClick={() => setLeadStatus(l.id, "rejected")} aria-label={`Reject ${l.name}`}>
-                            <X /> <span className="hidden xl:inline">Reject</span>
-                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
-                            disabled={leadHasChat(state, l)}
-                            title={leadHasChat(state, l) ? "A chat already started — manage it in the Inbox" : "Remove this lead from the list"}
+                            disabled={inbox}
+                            title={
+                              inbox
+                                ? t("A chat already started — manage it in the Inbox")
+                                : t("Remove this lead from the list")
+                            }
                             onClick={() => {
-                              if (removeLead(l.id)) toast.success(`${l.name} removed from Leads`);
+                              if (removeLead(l.id)) toast.success(t("{name} removed from Leads", { name: l.name }));
                             }}
-                            aria-label={`Remove ${l.name}`}
+                            aria-label={`${t("Remove")} ${l.name}`}
                           >
-                            <Trash2 /> <span className="hidden xl:inline">Remove</span>
+                            <Trash2 /> <span className="hidden xl:inline">{t("Remove")}</span>
                           </Button>
                         </div>
                       </TableCell>
@@ -263,7 +308,7 @@ function LeadsPage() {
           )}
         </CardContent>
       </Card>
-      <p className="mt-2 text-xs text-muted-foreground">Click a row to see the full reason and quoted comment.</p>
+      <p className="mt-2 text-xs text-muted-foreground">{t("Click a row to see the full reason and quoted comment.")}</p>
 
       <LeadDetailSheet leadId={openId} onClose={() => setOpenId(null)} />
     </>

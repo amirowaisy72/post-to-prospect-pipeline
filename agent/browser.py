@@ -35,15 +35,27 @@ the context loses nothing.
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable
 
-__all__ = ["BrowserManager", "BROWSER", "profile_dir", "run_with_page",
+__all__ = ["BrowserManager", "BROWSER", "PRIORITY_CHAT", "PRIORITY_NORMAL", "PRIORITY_BACKGROUND",
+           "PriorityExecutor", "profile_dir", "run_with_page",
            "open_for_signin", "close", "shutdown", "ProfileInUseError",
            "PROFILE_IN_USE_MESSAGE", "DEFAULT_ACCOUNT"]
+
+# Browser work priorities (lower number runs first). The Inbox (send a
+# reply, first message, read replies) always beats everything else;
+# anything the owner starts by hand comes next; long scraping jobs
+# (Sync All, Scrape, Sync) run in the background and step aside at
+# their next safe point (between two posts) for higher priorities.
+PRIORITY_CHAT = 0
+PRIORITY_NORMAL = 5
+PRIORITY_BACKGROUND = 10
 
 _AGENT_DIR = Path(__file__).resolve().parent
 DEFAULT_ACCOUNT = "default"
@@ -113,6 +125,96 @@ def _is_profile_in_use_error(exc: BaseException) -> bool:
             or ("profile" in msg and "in use" in msg))
 
 
+class PriorityExecutor:
+    """ONE worker thread running submitted callables by priority
+    (lower first, FIFO inside a priority). Same submit / shutdown
+    surface as a one-worker ThreadPoolExecutor, plus run_pending():
+    called FROM the worker thread (by a long background task at a safe
+    point) to run every queued task whose priority is below a limit
+    right now, inline, so a chat job never waits for a whole scraping job.
+    """
+
+    def __init__(self, name: str = "leadhunter-browser") -> None:
+        self._heap: list = []
+        self._seq = itertools.count()
+        self._cv = threading.Condition()
+        self._closed = False
+        self._current_priority: int | None = None
+        self._inline_depth = 0
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def on_worker_thread(self) -> bool:
+        return threading.current_thread() is self._thread
+
+    @property
+    def running_inline(self) -> bool:
+        return self._inline_depth > 0
+
+    def submit(self, fn: Callable[[], Any], priority: int = PRIORITY_NORMAL) -> Future:
+        fut: Future = Future()
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("BrowserManager is shut down")
+            heapq.heappush(self._heap, (priority, next(self._seq), fn, fut))
+            self._cv.notify()
+        return fut
+
+    def pending(self, below: int | None = None) -> int:
+        with self._cv:
+            return sum(1 for h in self._heap if below is None or h[0] < below)
+
+    def _execute(self, priority: int, fn, fut: Future) -> None:
+        if not fut.set_running_or_notify_cancel():
+            return
+        previous = self._current_priority
+        self._current_priority = priority
+        try:
+            fut.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - delivered to the caller
+            fut.set_exception(exc)
+        finally:
+            self._current_priority = previous
+
+    def _loop(self) -> None:
+        while True:
+            with self._cv:
+                while not self._heap and not self._closed:
+                    self._cv.wait()
+                if not self._heap and self._closed:
+                    return
+                priority, _seq, fn, fut = heapq.heappop(self._heap)
+            self._execute(priority, fn, fut)
+
+    def run_pending(self, below: int | None = None) -> int:
+        """Run queued tasks with priority < below (default: the running
+        task's own priority) inline. Worker thread only."""
+        if not self.on_worker_thread():
+            return 0
+        limit = self._current_priority if below is None else below
+        if limit is None:
+            return 0
+        ran = 0
+        while True:
+            with self._cv:
+                if not self._heap or self._heap[0][0] >= limit:
+                    return ran
+                priority, _seq, fn, fut = heapq.heappop(self._heap)
+            self._inline_depth += 1
+            try:
+                self._execute(priority, fn, fut)
+            finally:
+                self._inline_depth -= 1
+            ran += 1
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        if wait and not self.on_worker_thread():
+            self._thread.join(timeout=30)
+
+
 class BrowserManager:
     """Owns one persistent Chromium context per account.
 
@@ -122,9 +224,7 @@ class BrowserManager:
     """
 
     def __init__(self) -> None:
-        self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="leadhunter-browser"
-        )
+        self._executor = PriorityExecutor("leadhunter-browser")
         self._lock = threading.Lock()
         # Browser-thread-only state (never touched outside the executor):
         #   account_name -> {"context", "page", "headed", "alive"}
@@ -287,8 +387,23 @@ class BrowserManager:
     # ------------------------------------------------------------------
     # Public API — callable from any thread.
     # ------------------------------------------------------------------
+    def yield_to_priority(self, below: int = PRIORITY_BACKGROUND) -> int:
+        """A long background task calls this at a SAFE point (between two
+        posts): queued higher-priority browser work (Inbox sends, replies,
+        owner clicks) runs right now, then the task resumes where it
+        stopped. Returns how many tasks ran. No-op off the browser thread."""
+        try:
+            return self._executor.run_pending(below)
+        except Exception as exc:  # noqa: BLE001 - never break the scrape
+            _log(f"yield failed: {exc}")
+            return 0
+
+    def pending_priority_work(self, below: int = PRIORITY_BACKGROUND) -> int:
+        return self._executor.pending(below)
+
     def run_with_page(self, account_name: str, headed: bool,
-                      fn: Callable[[Any], Any], fresh: bool = False) -> Any:
+                      fn: Callable[[Any], Any], fresh: bool = False,
+                      priority: int = PRIORITY_NORMAL) -> Any:
         """Run ``fn(page)`` on the browser thread and return fn's result.
 
         ``fn`` receives the account's live, persistent Page. It must return
@@ -301,7 +416,9 @@ class BrowserManager:
             raise RuntimeError("BrowserManager is shut down")
 
         def _run() -> Any:
-            if fresh:
+            # Inline (a chat job run at a scrape safe point): never swap
+            # the scrape tab away - reuse the live page instead.
+            if fresh and not self._executor.running_inline:
                 # Ensure the session exists, then swap to a clean tab.
                 self._get_page(account_name, headed)
                 page = self._fresh_tab(account_name)
@@ -309,7 +426,11 @@ class BrowserManager:
                 page = self._get_page(account_name, headed)
             return fn(page)
 
-        future = self._executor.submit(_run)
+        if self._executor.on_worker_thread():
+            # Called from a task already on the browser thread: run it now
+            # (waiting on our own queue would deadlock).
+            return _run()
+        future = self._executor.submit(_run, priority)
         return future.result()
 
     def open_for_signin(self, account_name: str, login_url: str) -> None:
@@ -414,9 +535,10 @@ BROWSER = BrowserManager()
 
 
 def run_with_page(account_name: str, headed: bool,
-                  fn: Callable[[Any], Any], fresh: bool = False) -> Any:
+                  fn: Callable[[Any], Any], fresh: bool = False,
+                  priority: int = PRIORITY_NORMAL) -> Any:
     """Run ``fn(page)`` on the browser thread; see BrowserManager."""
-    return BROWSER.run_with_page(account_name, headed, fn, fresh=fresh)
+    return BROWSER.run_with_page(account_name, headed, fn, fresh=fresh, priority=priority)
 
 
 def open_for_signin(account_name: str, login_url: str) -> None:

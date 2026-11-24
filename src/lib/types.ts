@@ -96,6 +96,11 @@ export interface Lead {
    * the AI or edited by you; fallback = the AI was unavailable and a
    * plain template was used (you can regenerate). */
   firstMessageState?: "pending" | "ready" | "fallback";
+  /** Prompt version the AI used for firstMessage. A different (older)
+   * version means the message is regenerated just before the chat starts. */
+  firstMessageVersion?: string;
+  /** You edited the message by hand: it is never regenerated or overwritten. */
+  firstMessageEdited?: boolean;
 }
 
 export type AiProvider = "ollama" | "gemini";

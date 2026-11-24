@@ -41,8 +41,10 @@ def _fake_post(answers, seen=None):
 
 def test_detect_language():
     assert fm.detect_language("I have 1000 subscribers but my channel is not growing, can someone guide me?") == "english"
-    assert fm.detect_language("mujhe youtube se paisa kamana hai lekin start kaise karun") == "roman-urdu"
-    assert fm.detect_language("Mera channel grow nahi ho raha") == "roman-urdu"
+    # Roman Urdu is NOT a reply language: it gets English.
+    assert fm.detect_language("mujhe youtube se paisa kamana hai lekin start kaise karun") == "english"
+    assert fm.detect_language("Mera channel grow nahi ho raha") == "english"
+    assert fm.detect_language("我的频道没有增长，谁能帮帮我？") == "chinese"
     assert fm.detect_language("") == "english"
 
 
@@ -53,7 +55,9 @@ def test_prompt_uses_their_words_and_language():
     assert "Best stocks?" in p
     assert "English" in p
     pu = fm.build_prompt("Ali", "post", "mera channel grow nahi ho raha", SCRIPT)
-    assert "Roman Urdu" in pu
+    assert "Chinese" not in pu and "in English" in pu  # Roman Urdu -> English
+    pc = fm.build_prompt("Li", "post", "我的频道没有增长，谁能帮帮我？", SCRIPT)
+    assert "Chinese" in pc
 
 
 def test_generate_uses_local_model_only():
@@ -74,7 +78,7 @@ def test_generate_uses_local_model_only():
 def test_generate_retries_urdu_script_then_accepts():
     r = fm.generate(
         "Ali", "post", "mera channel grow nahi ho raha", SCRIPT,
-        post=_fake_post(["السلام علیکم علی آپ کیسے ہیں میں آپ کی مدد", "Salam Ali! Maine aapka post dekha jis mein channel grow karne ki baat thi. Main madad kar sakta hoon. Aap kis topic ki videos banate hain?"]),
+        post=_fake_post(["السلام علیکم علی آپ کیسے ہیں میں آپ کی مدد", "Hi Ali! I saw your post about your channel not growing. I can help you with that. What topic are your videos about?"]),
     )
     assert r["source"] == "ai"
     assert not fm._NON_LATIN.search(r["text"])
@@ -131,7 +135,6 @@ def test_asking_the_person_for_advice_is_rejected():
     for bad in (
         BAD_EXAMPLE,
         "Hi Ashik! What do you think are the reasons? Any tips?",
-        "Hi Ali! I saw your post. Aap ka mashwara kya hai is par?",
     ):
         assert fm.seeks_advice(bad)
         assert not fm.acceptable(bad)
@@ -140,7 +143,8 @@ def test_asking_the_person_for_advice_is_rejected():
 def test_a_message_without_an_offer_of_help_is_rejected():
     assert not fm.acceptable("Hi Sana! I saw your comment about keywords. What videos do you make?")
     assert fm.acceptable("Hi Sana! I saw your comment about keywords. I can help you with that. What videos do you make?")
-    assert fm.acceptable("Salam Ali! Maine aapka comment dekha. Main madad kar sakta hoon. Aap kis topic ki videos banate hain?")
+    assert fm.acceptable("你好小明！我看到了你的评论，我可以帮你。你做什么类型的视频？", "chinese")
+    assert not fm.acceptable("Hi there, I can help you with that, what do you need?", "chinese")  # wrong language
 
 
 def test_prompt_makes_the_writer_the_helper():
@@ -151,7 +155,7 @@ def test_prompt_makes_the_writer_the_helper():
         p = fm.build_prompt("Ashik Ali", "comment", quote, SCRIPT)
         assert "OFFER HELP" in p and "NEVER ask them for advice" in p
         assert "ONE small question" in p
-        assert ("Roman Urdu" in p) == (kind == "roman-urdu")
+        assert "in English" in p
 
 
 def test_bad_model_answer_is_retried_then_replaced_by_a_safe_template():
@@ -164,18 +168,21 @@ def test_bad_model_answer_is_retried_then_replaced_by_a_safe_template():
 def test_three_kinds_of_leads_get_help_offers_in_their_language():
     answers = {
         "help": ("Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de",
-                 "Hey Ashik! Maine aapka comment dekha jis mein aap ne video viral na hone ka pucha tha. Main is mein madad kar sakta hoon. Aap kis type ke videos banate hain?"),
+                 "Hey Ashik! I saw your comment about your video not going viral. I can help you with that. What kind of videos do you make?"),
         "tool": ("Does anyone know a good tool to find trending keywords for YouTube?",
                  "Hi Sana! I saw your comment about finding trending keywords. I can help you with that. What kind of videos do you make?"),
         "urdu": ("mujhe youtube se paisa kamana hai lekin start kaise karun samajh nahi aa raha",
-                 "Salam Hina! Maine aapki post dekhi, aap YouTube se kamai shuru karna chahti hain. Main madad kar sakta hoon. Aap abhi kis topic par kaam karti hain?"),
+                 "Hi Hina! I saw your post about starting to earn from YouTube. I can help you with that. What topic are you working on now?"),
+        "zh": ("我想通过YouTube赚钱，但是不知道怎么开始，有人能帮我吗",
+               "你好小红！我看到了你想通过YouTube赚钱的帖子。我可以帮你开始。你现在想做什么类型的视频？"),
     }
     for quote, reply in answers.values():
         r = fm.generate("Person One", "comment", quote, SCRIPT, post=_fake_post([reply]))
         assert r["source"] == "ai"
         assert fm.offers_help(r["text"]) and not fm.seeks_advice(r["text"])
         assert r["language"] == fm.detect_language(quote)
-    assert fm.detect_language(answers["help"][0]) == "roman-urdu"
+    assert fm.detect_language(answers["help"][0]) == "english"
+    assert fm.detect_language(answers["zh"][0]) == "chinese"
     assert fm.detect_language(answers["tool"][0]) == "english"
 
 
@@ -183,10 +190,28 @@ def test_default_instructions_shape_the_opener_without_pushing_them():
     p = fm.build_prompt("Ali", "comment", "need help growing", SCRIPT,
                         topic="the free starter guide", end_goal="joins my WhatsApp group")
     assert "the free starter guide" in p and "joins my WhatsApp group" in p
-    assert "do NOT mention" in p
-    assert "OFFER HELP" in p  # the help-offer format still comes first
+    assert "OFFER HELP" in p  # the default format is still described
     plain = fm.build_prompt("Ali", "comment", "need help growing", SCRIPT)
-    assert "Owner's plan" not in plain  # empty default = exactly as before
+    assert "CHATTING SCRIPT" not in plain  # empty default = no script block
+
+
+def test_full_owner_script_is_followed_and_safety_rules_stay():
+    script = "Intro: I am Amir.\nTone: casual.\nStep 1: ask what they sell.\nRule: never use emojis."
+    p = fm.build_prompt("Ali", "comment", "need help growing", SCRIPT, topic=script)
+    assert "Step 1: ask what they sell." in p and "CHATTING SCRIPT" in p
+    assert "Never ask for money" in p and "Never say you are a human" in p
+    # a script-driven opener need not contain the default "offer help" wording
+    assert fm.acceptable("Hi Ali, I am Amir. What do you sell at the moment?", "english", has_script=True)
+    assert not fm.acceptable("Hi Ali, I am Amir. What do you sell at the moment?", "english", has_script=False)
+    # ...but can never break a safety rule
+    assert not fm.acceptable("Hi Ali, send me 50 dollars payment fee and I can help you.", "english", has_script=True)
+    assert not fm.acceptable("Hi Ali, I can help you. I am a real human by the way.", "english", has_script=True)
+    assert not fm.acceptable("Hi Ali, I can help. Guaranteed profit of 20% every month.", "english", has_script=True)
+
+
+def test_generate_reports_prompt_version():
+    r = fm.generate("Sana", "comment", "where do I start?", SCRIPT, post=_fake_post(["boom"]))
+    assert r["promptVersion"] == fm.PROMPT_VERSION
 
 
 def test_endpoint_passes_instructions(monkeypatch):

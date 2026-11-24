@@ -862,6 +862,54 @@ export function leadHasChat(state: AppState, lead: Lead): boolean {
   );
 }
 
+/** Current opening-message prompt version (must equal
+ * first_message.PROMPT_VERSION in the agent; a test checks it). */
+export const FIRST_MESSAGE_VERSION = "fm3";
+
+/** A lead that is still to be worked: no chat yet and not set aside
+ * by an older Reject. Leads with a chat live in "In Inbox". */
+export function isOpenLead(state: AppState, lead: Lead): boolean {
+  return lead.status !== "rejected" && lead.status !== "completed" && !leadHasChat(state, lead);
+}
+
+/** Leads (of this account) whose chat already started: kept with all
+ * their data but hidden from the main Leads list. */
+export function inboxLeads(state: AppState, accountId: string): Lead[] {
+  return state.leads.filter((l) => l.accountId === accountId && leadHasChat(state, l));
+}
+
+// Old (v1) opening messages that asked the PERSON for advice.
+const OLD_BAD_OPENER =
+  /(what do you think|your (thoughts|opinion|advice|tips|ideas)|any (tips|advice|ideas|suggestions)|wondering (what|if|how)|what are some|can you (share|suggest|recommend))/i;
+
+/** Does this lead's stored opening message come from an older prompt
+ * and need rewriting? Never when you edited it by hand. A message
+ * saved before versions existed is rewritten only when it was a plain
+ * template or is known-bad (asks the person for advice), because an
+ * old hand edit cannot be told apart from an AI message. */
+export function firstMessageIsStale(lead: Lead): boolean {
+  if (lead.firstMessageEdited) return false;
+  if (lead.firstMessageState === "pending") return false;
+  if (!lead.firstMessage?.trim()) return false;
+  if (lead.firstMessageVersion) return lead.firstMessageVersion !== FIRST_MESSAGE_VERSION;
+  return lead.firstMessageState === "fallback" || OLD_BAD_OPENER.test(lead.firstMessage);
+}
+
+/** Mark every stale opening message of this account's open leads as
+ * "pending" so the local AI rewrites it with the current prompt. */
+export function markStaleFirstMessages(state: AppState, accountId: string): { state: AppState; count: number } {
+  const ids = new Set(
+    state.leads
+      .filter((l) => l.accountId === accountId && isOpenLead(state, l) && firstMessageIsStale(l))
+      .map((l) => l.id),
+  );
+  if (ids.size === 0) return { state, count: 0 };
+  return {
+    state: { ...state, leads: state.leads.map((l) => (ids.has(l.id) ? { ...l, firstMessageState: "pending" } : l)) },
+    count: ids.size,
+  };
+}
+
 export interface LeadChatPlan {
   /** Leads that can start a chat right now. */
   eligible: Lead[];
@@ -966,18 +1014,34 @@ export function setLeadFirstMessage(
   text: string,
   firstMessageState: "ready" | "fallback",
   onlyIfPending = false,
+  meta: { version?: string; edited?: boolean } = {},
 ): AppState {
   const lead = state.leads.find((l) => l.id === leadId);
   if (!lead) return state;
   if (onlyIfPending && lead.firstMessageState !== "pending") return state;
   const clean = text.trim();
   if (!clean) return state;
-  if (lead.firstMessage === clean && lead.firstMessageState === firstMessageState) return state;
+  if (
+    lead.firstMessage === clean &&
+    lead.firstMessageState === firstMessageState &&
+    !meta.edited &&
+    !meta.version
+  )
+    return state;
   return {
     ...state,
-    leads: state.leads.map((l) =>
-      l.id === leadId ? { ...l, firstMessage: clean, firstMessageState } : l,
-    ),
+    leads: state.leads.map((l) => {
+      if (l.id !== leadId) return l;
+      const { firstMessageVersion: _v, ...rest } = l;
+      return {
+        ...rest,
+        firstMessage: clean,
+        firstMessageState,
+        ...(meta.version ? { firstMessageVersion: meta.version } : {}),
+        // a hand edit sticks; an AI rewrite keeps whatever flag was there
+        ...(meta.edited ? { firstMessageEdited: true } : l.firstMessageEdited ? { firstMessageEdited: true } : {}),
+      };
+    }),
   };
 }
 
@@ -986,7 +1050,12 @@ export function requestLeadFirstMessage(state: AppState, leadId: string): AppSta
   if (!state.leads.some((l) => l.id === leadId)) return state;
   return {
     ...state,
-    leads: state.leads.map((l) => (l.id === leadId ? { ...l, firstMessageState: "pending" } : l)),
+    // "Write with AI" is an explicit request: the message is no longer "hand edited".
+    leads: state.leads.map((l) => {
+      if (l.id !== leadId) return l;
+      const { firstMessageEdited: _e, ...rest } = l;
+      return { ...rest, firstMessageState: "pending" };
+    }),
   };
 }
 

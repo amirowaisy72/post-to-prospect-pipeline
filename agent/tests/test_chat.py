@@ -1016,7 +1016,7 @@ class _FakeBrowserManager:
         self.run_error = run_error
         self.signin_calls = []
 
-    def run_with_page(self, account, headed, fn, fresh=False):
+    def run_with_page(self, account, headed, fn, fresh=False, priority=5):
         if self.run_error is not None:
             raise self.run_error
         return fn(self._page)

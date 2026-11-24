@@ -7,7 +7,6 @@ import {
   Inbox,
   LayoutDashboard,
   Settings,
-  Star,
   Users,
   UserSearch,
 } from "lucide-react";
@@ -25,7 +24,9 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
-import { useActiveAccountData } from "@/lib/store";
+import { useT } from "@/lib/i18n";
+import { isOpenLead } from "@/lib/leadhunter-service";
+import { useActiveAccountData, useStore } from "@/lib/store";
 
 const workflow = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
@@ -35,14 +36,15 @@ const workflow = [
   { title: "Inbox", url: "/inbox", icon: Inbox },
   { title: "Agent Control", url: "/agent-control", icon: Bot },
   { title: "Leads", url: "/leads", icon: UserSearch },
-  { title: "Shortlisted", url: "/shortlisted", icon: Star },
 ] as const;
 
 export function AppSidebar() {
   const pathname = useRouterState({ select: (r) => r.location.pathname });
+  const t = useT();
+  const { state } = useStore();
   const { leads, threads } = useActiveAccountData();
-  const newLeads = leads.filter((l) => l.status === "new").length;
-  const shortlisted = leads.filter((l) => l.status === "shortlisted").length;
+  // Only leads whose chat has not started yet.
+  const newLeads = leads.filter((l) => isOpenLead(state, l)).length;
   const activeChats = threads.filter((t) => t.status === "active").length;
 
   return (
@@ -56,21 +58,21 @@ export function AppSidebar() {
             <span className="text-sm font-extrabold tracking-tight text-sidebar-accent-foreground">
               LeadHunter
             </span>
-            <span className="text-[11px] text-sidebar-muted">Source · Analyse · Shortlist</span>
+            <span className="text-[11px] text-sidebar-muted">{t("Source · Analyse · Chat")}</span>
           </span>
         </Link>
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>
-          <SidebarGroupLabel className="text-sidebar-muted">Workflow</SidebarGroupLabel>
+          <SidebarGroupLabel className="text-sidebar-muted">{t("Workflow")}</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
               {workflow.map((item) => (
                 <SidebarMenuItem key={item.url}>
-                  <SidebarMenuButton asChild isActive={pathname === item.url} tooltip={item.title}>
+                  <SidebarMenuButton asChild isActive={pathname === item.url} tooltip={t(item.title)}>
                     <Link to={item.url}>
                       <item.icon />
-                      <span>{item.title}</span>
+                      <span>{t(item.title)}</span>
                     </Link>
                   </SidebarMenuButton>
                   {item.url === "/leads" && newLeads > 0 && (
@@ -78,9 +80,6 @@ export function AppSidebar() {
                   )}
                   {item.url === "/inbox" && activeChats > 0 && (
                     <SidebarMenuBadge>{activeChats}</SidebarMenuBadge>
-                  )}
-                  {item.url === "/shortlisted" && shortlisted > 0 && (
-                    <SidebarMenuBadge>{shortlisted}</SidebarMenuBadge>
                   )}
                 </SidebarMenuItem>
               ))}
@@ -94,11 +93,11 @@ export function AppSidebar() {
             <SidebarMenuButton
               asChild
               isActive={pathname === "/configurations"}
-              tooltip="Configurations"
+              tooltip={t("Configurations")}
             >
               <Link to="/configurations">
                 <Settings />
-                <span>Configurations</span>
+                <span>{t("Configurations")}</span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>

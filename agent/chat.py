@@ -60,6 +60,7 @@ import first_message
 import followups
 import local_llm
 import questions
+import safety
 
 import chat_open
 import db
@@ -153,6 +154,9 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
 
 
+_SCRIPT_LIMIT = 1500
+
+
 def build_draft_prompt(
     script: dict,
     profile_name: str,
@@ -195,12 +199,18 @@ def build_draft_prompt(
     if (topic or "").strip() or (end_goal or "").strip():
         lines += [
             "",
-            "The owner's instructions for THIS chat. Stay strictly inside them:",
-            f"What to talk about: {_short(topic, 400) or '(not set - follow the goal above)'}",
+            "THE OWNER'S CHATTING SCRIPT for THIS chat (introduction, tone, steps, rules). "
+            "Follow it step by step; the opener was step 1, so continue from where the conversation is:",
+            "<<<",
+            (topic or "").strip()[:_SCRIPT_LIMIT] or "(not set - follow the goal above)",
+            ">>>",
             f"End goal of this chat: {_short(end_goal, 400) or '(not set)'}",
             "Never talk about anything outside this. If the person asks about something "
             "outside it, or you are unsure, reply with exactly: ASK_USER: <one-line question for the owner>",
         ]
+    # Hard safety rules + reply language live in code: no script can switch them off.
+    last_person = next((m.get("text", "") for m in reversed(history) if m.get("role") == "candidate"), "")
+    lines += ["", safety.language_rule(safety.reply_language(last_person, source_text)), safety.SAFETY_RULES]
     lines += [
         "",
         f"The person ({profile_name}) was shortlisted from this "
@@ -268,19 +278,28 @@ def draft_reply(
     prompt += "\nCurrent local time: " + time.strftime("%Y-%m-%d %H:%M, %A")
     model = local_llm.resolve_model("ollama", model)
     print("chat: drafting locally with", model)
-    text, err = local_llm.generate(
-        prompt,
-        model,
-        ollama_url,
-        num_ctx=2048,
-        num_predict=140,
-        temperature=0.5,
-        post=post,
-    )
-    if err:
-        print("chat: local draft failed:", err)
-        return None
-    return _clean_draft(text) or None
+    num_ctx = 3072 if len(topic or "") > 600 else 2048
+    for attempt in range(2):
+        text, err = local_llm.generate(
+            prompt,
+            model,
+            ollama_url,
+            num_ctx=num_ctx,
+            num_predict=140,
+            temperature=0.5 if attempt == 0 else 0.2,
+            post=post,
+        )
+        if err:
+            print("chat: local draft failed:", err)
+            return None
+        draft = _clean_draft(text)
+        if not draft:
+            return None
+        if not safety.violates_safety(draft):
+            return draft
+        print("chat: draft broke a hard safety rule - retrying" if attempt == 0 else "chat: draft rejected")
+    # Never send it: hand the decision to the owner instead.
+    return "ASK_USER: The AI wrote a reply that breaks a safety rule (money / passwords / guarantees / claiming to be human). Please write this reply yourself."
 
 
 def goal_reached(

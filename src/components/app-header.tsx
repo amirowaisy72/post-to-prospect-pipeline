@@ -6,10 +6,13 @@ import { AgentStatusBadge } from "@/components/agent-status-badge";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { LanguageSwitch } from "@/components/language-switch";
+import { useT } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
 
 export function AppHeader() {
   const { state, activeAccount, setActiveAccount } = useStore();
+  const t = useT();
 
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-card/90 px-3 backdrop-blur sm:px-5">
@@ -17,11 +20,11 @@ export function AppHeader() {
       <div className="h-5 w-px bg-border" />
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <span className="hidden text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:inline">
-          Working as
+          {t("Working as")}
         </span>
         <Select value={state.activeAccountId} onValueChange={setActiveAccount}>
-          <SelectTrigger className="h-9 w-[210px] min-w-0 max-w-full bg-card font-semibold" aria-label="Active account">
-            <SelectValue placeholder="Pick account" />
+          <SelectTrigger className="h-9 w-[210px] min-w-0 max-w-full bg-card font-semibold" aria-label={t("Active account")}>
+            <SelectValue placeholder={t("Pick account")} />
           </SelectTrigger>
           <SelectContent>
             {state.accounts.map((a) => (
@@ -37,14 +40,15 @@ export function AppHeader() {
         {activeAccount && (
           <span className="hidden items-center gap-2 2xl:flex">
             <AccountStatusBadge status={activeAccount.status} />
-            <span className="text-xs text-muted-foreground">as {activeAccount.facebookName}</span>
+            <span className="text-xs text-muted-foreground">{t("as {name}", { name: activeAccount.facebookName })}</span>
           </span>
         )}
       </div>
       <AgentStatusBadge />
       <Link to="/accounts" className="hidden text-xs font-semibold text-primary hover:underline md:inline">
-        Manage accounts
+        {t("Manage accounts")}
       </Link>
+      <LanguageSwitch />
       <ThemeToggle />
     </header>
   );

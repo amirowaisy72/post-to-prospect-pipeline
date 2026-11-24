@@ -189,8 +189,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // "pending" until its message arrives; if the agent is down the
   // loop stops and picks up again on the next save / reload.
   const writingFirst = useRef(false);
-  const writeFirstMessages = useCallback(async (isRecheck = false) => {
-    if (writingFirst.current) return;
+  const writeFirstMessages = useCallback(async (isRecheck = false): Promise<void> => {
+    if (writingFirst.current) {
+      // Already running: callers that need the result wait for it.
+      while (writingFirst.current) await new Promise((res) => window.setTimeout(res, 300));
+      return;
+    }
     writingFirst.current = true;
     let agentDown = false;
     const tried = new Set<string>(); // each lead once per run: never loops forever
@@ -225,6 +229,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             r.value.text,
             r.value.source === "ai" ? "ready" : "fallback",
             true,
+            r.value.source === "ai" && r.value.promptVersion ? { version: r.value.promptVersion } : {},
           ),
         );
       }
@@ -485,7 +490,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const account = s.accounts.find((a) => a.id === accountId);
         const empty = { queued: 0, waitingForMessage: 0, alreadyChatted: 0, badLink: 0 };
         if (!account) return { ...empty, error: "Create an account first." };
-        const plan = svc.planLeadChats(s, accountId);
+        // Opening messages written by an older prompt (and not edited by
+        // you) are rewritten NOW, with the current prompt, before anything goes out.
+        const stale = svc.markStaleFirstMessages(s, accountId);
+        if (stale.count > 0) {
+          toast(`Refreshing ${stale.count} opening message${stale.count === 1 ? "" : "s"} with the latest prompt…`);
+          stateRef.current = stale.state;
+          setState(stale.state);
+          await writeFirstMessages();
+        }
+        const fresh = stateRef.current;
+        const plan = svc.planLeadChats(fresh, accountId);
         const counts = {
           waitingForMessage: plan.waitingForMessage,
           alreadyChatted: plan.alreadyChatted,
@@ -500,7 +515,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             error: "This account is too new to send messages yet (daily limit is 0).",
           };
         }
-        const made = svc.createLeadChats(s, accountId, plan.eligible, newId, nowIso());
+        const made = svc.createLeadChats(fresh, accountId, plan.eligible, newId, nowIso());
         if (made.started.length === 0) return { queued: 0, ...counts };
         setState(made.state);
         const r = await chatStartBatch(
@@ -566,7 +581,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       replyQueue,
       editLeadFirstMessage: (leadId, text) =>
-        setState((s) => svc.setLeadFirstMessage(s, leadId, text, "ready")),
+        setState((s) => svc.setLeadFirstMessage(s, leadId, text, "ready", false, { edited: true })),
       regenerateLeadFirstMessage: (leadId) => {
         setState((s) => svc.requestLeadFirstMessage(s, leadId));
         window.setTimeout(() => void writeFirstMessages(), 0);

@@ -1059,6 +1059,19 @@ def extract_post(page, url, note=None):
 # ----------------------------------------------------------------------
 # jobs (same signature the agent's job thread already calls)
 # ----------------------------------------------------------------------
+def _safe_point(job):
+    """A SAFE point (between two posts, nothing half-done): let queued
+    higher-priority browser work (Inbox send / reply / read) run now.
+    The agent puts a callable in job["yield_fn"]; without one this does
+    nothing (tests, direct runs)."""
+    fn = (job or {}).get("yield_fn")
+    if callable(fn):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 - never break a scrape over a yield
+            pass
+
+
 def _note_fn(note):
     return note if callable(note) else (lambda *_a, **_k: None)
 
@@ -1436,6 +1449,7 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
         problems = []
         stopped = False
         for link in links:
+            _safe_point(job)
             # Stop is checked only BETWEEN posts: the post in progress
             # is always finished and saved first.
             if should_stop():
@@ -1494,6 +1508,7 @@ def run_sync(worker, page, db, job, should_stop, note=None):
         stopped = False
         notes = []
         for old in posts:
+            _safe_point(job)
             if should_stop():
                 stopped = True
                 break

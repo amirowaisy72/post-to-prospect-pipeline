@@ -53,7 +53,7 @@ import followups
 import help_requests
 import jobs
 import sourcing_engine
-from browser import BROWSER, profile_dir
+from browser import BROWSER, PRIORITY_BACKGROUND, PRIORITY_CHAT, profile_dir
 from fastapi import Body, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -93,6 +93,10 @@ app.add_middleware(
 _lock = threading.Lock()
 _running_job_id: str | None = None
 _stop_flags: dict[str, bool] = {}
+# Jobs the owner started while another one runs: they wait here (status
+# "queued") and start one by one. Chat work never waits for them - the
+# running job steps aside for chat at its next safe point.
+_job_queue: list = []
 _page = None
 _context = None
 _playwright = None
@@ -227,6 +231,8 @@ def _run_job_thread(job_id, kind, payload):
             worker = FacebookWorker()
             job_row = db.get_job(job_id) or {}
             job_row.update(payload)
+            # Between two posts the job lets queued Inbox work run first.
+            job_row["yield_fn"] = BROWSER.yield_to_priority
             should_stop = lambda: _stop_flags.get(job_id, False)  # noqa: E731
             note = agent_log
             if kind == "scrape":
@@ -242,7 +248,9 @@ def _run_job_thread(job_id, kind, payload):
                     worker, page, db, job_row, should_stop, note=note
                 )
 
-        BROWSER.run_with_page(account_id, False, _run, fresh=True)
+        BROWSER.run_with_page(
+            account_id, False, _run, fresh=True, priority=PRIORITY_BACKGROUND
+        )
     except Exception as exc:  # noqa: BLE001 - job failure, not a crash
         try:
             from datetime import datetime, timezone
@@ -256,20 +264,38 @@ def _run_job_thread(job_id, kind, payload):
         except Exception:
             pass
     finally:
+        next_job = None
         with _lock:
             if _running_job_id == job_id:
                 _running_job_id = None
+            # Start the next queued job (skip ones stopped while waiting).
+            while _job_queue and _running_job_id is None:
+                qid, qkind, qpayload = _job_queue.pop(0)
+                if _stop_flags.get(qid):
+                    db.update_job(
+                        qid,
+                        status="stopped",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                        message="stopped before it started",
+                    )
+                    continue
+                _running_job_id = qid
+                db.update_job(qid, status="running")
+                next_job = (qid, qkind, qpayload)
+        if next_job:
+            threading.Thread(
+                target=_run_job_thread, args=next_job, daemon=True
+            ).start()
 
 
 def _start_job(kind, payload, job_row):
-    """Create the job row and start its thread. Returns (job_id, 409?)
-    — (None, True) when another job is already running."""
+    """Create the job row and start its thread (or queue it when another
+    job runs). Returns (job_id, False); the second value is kept for the
+    old "busy" 409 path and is always False now."""
     global _running_job_id
     from datetime import datetime, timezone
 
     with _lock:
-        if _running_job_id is not None:
-            return None, True
         job_id = db.create_job(
             kind,
             source_id=job_row.get("source_id"),
@@ -277,8 +303,12 @@ def _start_job(kind, payload, job_row):
             account_id=job_row.get("account_id") or "",
             started_at=datetime.now(timezone.utc).isoformat(),
         )
-        _running_job_id = job_id
         _stop_flags[job_id] = False
+        if _running_job_id is not None:
+            db.update_job(job_id, status="queued")
+            _job_queue.append((job_id, kind, payload))
+            return job_id, False
+        _running_job_id = job_id
     thread = threading.Thread(
         target=_run_job_thread, args=(job_id, kind, payload), daemon=True
     )
@@ -325,7 +355,7 @@ def _chat_watch_loop():
                 worker = FacebookWorker()
                 chat.watch_once(worker, page, note=agent_log)
 
-            BROWSER.run_with_page(account, False, _pass)
+            BROWSER.run_with_page(account, False, _pass, priority=PRIORITY_CHAT)
         except Exception as exc:  # noqa: BLE001 - pass failed, loop retries
             agent_log(f"chat watch pass failed: {exc}")
         for _ in range(chat.WATCH_POLL_SECONDS):
@@ -390,7 +420,9 @@ def _start_queue_loop():
         got = False
         while not chat.stop_requested() and not chat.thread_forgotten(thread_id):
             with _lock:
-                if _running_job_id is None and not _chat_start_busy:
+                # Chat never waits for a scraping job: the job steps aside
+                # at its next safe point (priority browser queue).
+                if not _chat_start_busy:
                     _chat_start_busy = True
                     _chat_start_thread_id = thread_id
                     got = True
@@ -466,7 +498,9 @@ def _run_chat_start(payload):
             finally:
                 help_requests.set_current_payload(None)
 
-        BROWSER.run_with_page(account, False, _start, fresh=True)
+        BROWSER.run_with_page(
+            account, False, _start, fresh=True, priority=PRIORITY_CHAT
+        )
     except Exception as exc:  # noqa: BLE001 - start failure, not a crash
         chat.set_send_stage(message_id, "failed", str(exc))
         try:
@@ -484,6 +518,7 @@ def _run_chat_start(payload):
 # Endpoints
 # ----------------------------------------------------------------------
 import analysis_api  # noqa: E402
+import dashboard_api  # noqa: E402
 import sourcing_api  # noqa: E402
 
 app.include_router(
@@ -497,6 +532,7 @@ app.include_router(
 
 
 app.include_router(analysis_api.build_router(db))
+app.include_router(dashboard_api.build_router(db))
 
 
 @app.get("/health")
@@ -668,6 +704,165 @@ async def sync(request: Request):
     return JSONResponse(status_code=202, content={"jobId": job_id})
 
 
+# ----------------------------------------------------------------------
+# Sync All: scrape every joined source, one after the other
+# ----------------------------------------------------------------------
+_sync_all_lock = threading.Lock()
+_sync_all: dict = {
+    "running": False,
+    "stopRequested": False,
+    "startedAt": None,
+    "finishedAt": None,
+    "total": 0,
+    "index": 0,
+    "sources": [],
+}
+
+
+def _sync_all_view() -> dict:
+    with _sync_all_lock:
+        view = {k: v for k, v in _sync_all.items()}
+        view["sources"] = [dict(x) for x in _sync_all["sources"]]
+    done = sum(1 for x in view["sources"] if x["status"] in ("done", "failed", "skipped", "stopped"))
+    view["completed"] = done
+    return view
+
+
+def _sync_all_worker(limit: int):
+    """One source at a time. Each source is a normal background scrape job:
+    it steps aside for Inbox work between two posts, and other jobs the
+    owner starts meanwhile simply queue up."""
+    try:
+        for i, item in enumerate(list(_sync_all["sources"])):
+            with _sync_all_lock:
+                if _sync_all["stopRequested"]:
+                    for rest in _sync_all["sources"][i:]:
+                        if rest["status"] == "pending":
+                            rest["status"] = "skipped"
+                            rest["message"] = "stopped"
+                    break
+                _sync_all["index"] = i + 1
+                item_live = _sync_all["sources"][i]
+                item_live["status"] = "running"
+            job_id, _ = _start_job(
+                "scrape",
+                {
+                    "source_url": item["url"],
+                    "source_name": item["name"],
+                    "source_type": item["type"],
+                    "limit": limit,
+                },
+                {"source_id": item["id"], "account_id": item["accountId"]},
+            )
+            item_live["jobId"] = job_id
+            stopped_sent = False
+            while True:
+                time.sleep(1.0)
+                row = db.get_job(job_id) or {}
+                status = row.get("status")
+                if _sync_all["stopRequested"] and not stopped_sent:
+                    _stop_flags[job_id] = True
+                    stopped_sent = True
+                    if status == "queued":
+                        with _lock:
+                            _job_queue[:] = [q for q in _job_queue if q[0] != job_id]
+                        db.update_job(
+                            job_id,
+                            status="stopped",
+                            finished_at=datetime.now(timezone.utc).isoformat(),
+                            message="stopped before it started",
+                        )
+                        status = "stopped"
+                if status in ("queued", "running", "stop-requested"):
+                    item_live["message"] = {
+                        "queued": "waiting in the queue",
+                        "running": f"{row.get('posts_processed') or 0} posts so far",
+                        "stop-requested": "stopping…",
+                    }.get(status, "")
+                    continue
+                with _sync_all_lock:
+                    item_live["status"] = (
+                        "done" if status in ("done", "incomplete")
+                        else "stopped" if status == "stopped"
+                        else "failed"
+                    )
+                    item_live["newPosts"] = int(row.get("new_posts") or 0)
+                    item_live["message"] = row.get("message") or row.get("error") or ""
+                break
+    except Exception as exc:  # noqa: BLE001 - never leave "running" stuck
+        agent_log(f"sync all failed: {exc}")
+    finally:
+        with _sync_all_lock:
+            for rest in _sync_all["sources"]:
+                if rest["status"] in ("pending", "running"):
+                    rest["status"] = "skipped"
+            _sync_all["running"] = False
+            _sync_all["finishedAt"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.post("/sync-all")
+async def sync_all_start(request: Request):
+    """Scrape every joined source one by one. Body: {accountId, limit}.
+    409 while a Sync All already runs."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    if not isinstance(body, dict):
+        body = {}
+    account_id = (body.get("accountId") or "").strip()
+    try:
+        limit = max(1, min(int(body.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    with db._connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM sources ORDER BY rowid").fetchall()]
+    sources = [
+        {
+            "id": r["id"],
+            "name": r.get("name") or "",
+            "type": r.get("type") or "group",
+            "url": r.get("url") or "",
+            "accountId": r.get("joined_by_account_id") or account_id,
+            "status": "pending",
+            "message": "",
+            "newPosts": 0,
+            "jobId": None,
+        }
+        for r in rows
+        if (r.get("status") or "joined") == "joined"
+        and _valid_facebook_url(r.get("url"))
+        and (not account_id or not r.get("joined_by_account_id") or r.get("joined_by_account_id") == account_id)
+    ]
+    if not sources:
+        return JSONResponse(status_code=400, content={"detail": "no joined sources to sync"})
+    with _sync_all_lock:
+        if _sync_all["running"]:
+            return JSONResponse(status_code=409, content={"detail": "Sync All is already running"})
+        _sync_all.update(
+            running=True,
+            stopRequested=False,
+            startedAt=datetime.now(timezone.utc).isoformat(),
+            finishedAt=None,
+            total=len(sources),
+            index=0,
+            sources=sources,
+        )
+    threading.Thread(target=_sync_all_worker, args=(limit,), daemon=True).start()
+    return JSONResponse(status_code=202, content=_sync_all_view())
+
+
+@app.get("/sync-all")
+def sync_all_status():
+    return _sync_all_view()
+
+
+@app.post("/sync-all/stop")
+def sync_all_stop():
+    with _sync_all_lock:
+        if not _sync_all["running"]:
+            return _sync_all_view() | {"running": False}
+        _sync_all["stopRequested"] = True
+    return _sync_all_view()
+
+
 @app.post("/stop")
 async def stop(request: Request):
     body = await request.json() if request.headers.get("content-length") else {}
@@ -680,6 +875,16 @@ async def stop(request: Request):
     _stop_flags[job_id] = True
     if row.get("status") == "running":
         db.update_job(job_id, status="stop-requested")
+    elif row.get("status") == "queued":
+        with _lock:
+            _job_queue[:] = [q for q in _job_queue if q[0] != job_id]
+        db.update_job(
+            job_id,
+            status="stopped",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            message="stopped before it started",
+        )
+        return {"jobId": job_id, "status": "stopped"}
     return {"jobId": job_id, "status": "stop-requested"}
 
 
@@ -690,6 +895,9 @@ def list_jobs_endpoint():
             if (
                 stale["status"] in ("running", "stop-requested")
                 and stale["id"] != _running_job_id
+            ) or (
+                stale["status"] == "queued"
+                and not any(q[0] == stale["id"] for q in _job_queue)
             ):
                 db.update_job(
                     stale["id"],
@@ -747,10 +955,6 @@ async def chat_start_endpoint(request: Request):
             content={"detail": "profileUrl is not a valid Facebook URL"},
         )
     with _lock:
-        if _running_job_id is not None:
-            return JSONResponse(
-                status_code=409, content={"detail": "another job is already running"}
-            )
         if _chat_start_busy:
             return JSONResponse(
                 status_code=409, content={"detail": "a chat start is already running"}
@@ -1015,15 +1219,56 @@ def _message_stage_fields(message_id: str) -> dict:
     }
 
 
+def _message_view(m):
+    return {
+        "id": m["id"],
+        "role": m.get("role"),
+        "text": m.get("text") or "",
+        "delivery": m.get("delivery"),
+        "sentAt": m.get("sent_at"),
+        "createdAt": m.get("created_at"),
+        # Send-stage trail for this message (first-message send
+        # only): current stage + when it entered it + the plain
+        # failure reason. Null until the send starts.
+        **_message_stage_fields(m["id"]),
+    }
+
+
+@app.get("/chat/messages")
+def chat_messages_endpoint(threadId: str = "", before: str = "", limit: int = 40):
+    """One page of a chat's messages, newest page first: the `limit`
+    messages right before message id `before` (empty = the newest).
+    Lets the Inbox open a chat fast and load older messages on demand."""
+    limit = max(1, min(int(limit or 40), 200))
+    messages = db.list_chat_messages(threadId) if threadId else []
+    if before:
+        idx = next((i for i, m in enumerate(messages) if m["id"] == before), None)
+        if idx is not None:
+            messages = messages[:idx]
+    page = messages[-limit:]
+    return {
+        "threadId": threadId,
+        "messages": [_message_view(m) for m in page],
+        "hasMore": len(messages) > len(page),
+    }
+
+
 @app.get("/chat/threads")
-def chat_threads_endpoint():
+def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
     """Live chat state for the app to poll: every thread with its
     messages (delivery per message id, so the app can match the
-    first message it composed) and whether the watcher runs."""
+    first message it composed) and whether the watcher runs.
+
+    Light mode (recent > 0): only the newest `recent` messages per
+    thread, and the newest `openLimit` for the chat that is open. A
+    quiet poll then stays small however many chats and messages exist."""
     out = []
     replies = {r["thread_id"]: r for r in db.list_replies()}
     for row in db.list_chat_threads():
         messages = db.list_chat_messages(row["id"])
+        if recent > 0:
+            keep = max(1, openLimit) if row["id"] == open else recent
+            messages = messages[-keep:]
         out.append(
             {
                 "threadId": row["id"],
@@ -1038,20 +1283,7 @@ def chat_threads_endpoint():
                 # Reply queue: pending / drafting / ready (null = nothing waiting)
                 "replyState": (replies.get(row["id"]) or {}).get("state"),
                 "waitingSince": (replies.get(row["id"]) or {}).get("waiting_since"),
-                "messages": [
-                    {
-                        "id": m["id"],
-                        "role": m.get("role"),
-                        "text": m.get("text") or "",
-                        "delivery": m.get("delivery"),
-                        "sentAt": m.get("sent_at"),
-                        # Send-stage trail for this message (first-message send
-                        # only): current stage + when it entered it + the plain
-                        # failure reason. Null until the send starts.
-                        **_message_stage_fields(m["id"]),
-                    }
-                    for m in messages
-                ],
+                "messages": [_message_view(m) for m in messages],
             }
         )
     return {"threads": out, "watching": chat.is_watching()}
@@ -1259,7 +1491,7 @@ def _resume_after_help() -> str:
     if not payload:
         return "OK — the agent will continue on the next check."
     with _lock:
-        if _chat_start_busy or _running_job_id is not None:
+        if _chat_start_busy:
             return (
                 "The agent is busy right now — press 'Send to Messenger now' in Inbox "
                 "again in a little while."

@@ -16,6 +16,7 @@ import { AppHeader } from "@/components/app-header";
 import { AppSidebar } from "@/components/app-sidebar";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/sonner";
+import { LanguageProvider } from "@/lib/i18n";
 import { StoreProvider, useStore } from "@/lib/store";
 import { ThemeProvider } from "@/lib/theme";
 
@@ -155,6 +156,7 @@ function RootComponent() {
 
   return (
     <QueryClientProvider client={queryClient}>
+      <LanguageProvider>
       <StoreProvider>
         <ThemeProvider>
           <SidebarProvider>
@@ -171,6 +173,7 @@ function RootComponent() {
         </ThemeProvider>
         <Toaster richColors position="top-right" />
       </StoreProvider>
+      </LanguageProvider>
     </QueryClientProvider>
   );
 }

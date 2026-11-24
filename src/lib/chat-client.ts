@@ -156,7 +156,7 @@ export interface FirstMessageInput {
 export async function chatFirstMessage(
   agentUrl: string,
   input: FirstMessageInput,
-): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template"; error: string }>> {
+): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template"; error: string; promptVersion?: string }>> {
   return call(agentUrl, "/chat/first-message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

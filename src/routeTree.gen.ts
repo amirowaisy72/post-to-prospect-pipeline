@@ -18,7 +18,6 @@ import { Route as DataSourcingRouteImport } from './routes/data-sourcing'
 import { Route as InboxRouteImport } from './routes/inbox'
 import { Route as LeadsRouteImport } from './routes/leads'
 import { Route as SettingsRouteImport } from './routes/settings'
-import { Route as ShortlistedRouteImport } from './routes/shortlisted'
 import { Route as AnalysisRunIdRouteImport } from './routes/analysis/$runId'
 import { Route as DataSourcingSourceIdRouteImport } from './routes/data-sourcing/$sourceId'
 import { Route as DataSourcingSourceIdPostIdRouteImport } from './routes/data-sourcing/$sourceId/$postId'
@@ -68,11 +67,6 @@ const SettingsRoute = SettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ShortlistedRoute = ShortlistedRouteImport.update({
-  id: '/shortlisted',
-  path: '/shortlisted',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const AnalysisRunIdRoute = AnalysisRunIdRouteImport.update({
   id: '/$runId',
   path: '/$runId',
@@ -100,7 +94,6 @@ export interface FileRoutesByFullPath {
   '/inbox': typeof InboxRoute
   '/leads': typeof LeadsRoute
   '/settings': typeof SettingsRoute
-  '/shortlisted': typeof ShortlistedRoute
   '/analysis/$runId': typeof AnalysisRunIdRoute
   '/data-sourcing/$sourceId': typeof DataSourcingSourceIdRouteWithChildren
   '/data-sourcing/$sourceId/$postId': typeof DataSourcingSourceIdPostIdRoute
@@ -115,7 +108,6 @@ export interface FileRoutesByTo {
   '/inbox': typeof InboxRoute
   '/leads': typeof LeadsRoute
   '/settings': typeof SettingsRoute
-  '/shortlisted': typeof ShortlistedRoute
   '/analysis/$runId': typeof AnalysisRunIdRoute
   '/data-sourcing/$sourceId': typeof DataSourcingSourceIdRouteWithChildren
   '/data-sourcing/$sourceId/$postId': typeof DataSourcingSourceIdPostIdRoute
@@ -131,7 +123,6 @@ export interface FileRoutesById {
   '/inbox': typeof InboxRoute
   '/leads': typeof LeadsRoute
   '/settings': typeof SettingsRoute
-  '/shortlisted': typeof ShortlistedRoute
   '/analysis/$runId': typeof AnalysisRunIdRoute
   '/data-sourcing/$sourceId': typeof DataSourcingSourceIdRouteWithChildren
   '/data-sourcing/$sourceId/$postId': typeof DataSourcingSourceIdPostIdRoute
@@ -148,7 +139,6 @@ export interface FileRouteTypes {
     | '/inbox'
     | '/leads'
     | '/settings'
-    | '/shortlisted'
     | '/analysis/$runId'
     | '/data-sourcing/$sourceId'
     | '/data-sourcing/$sourceId/$postId'
@@ -163,7 +153,6 @@ export interface FileRouteTypes {
     | '/inbox'
     | '/leads'
     | '/settings'
-    | '/shortlisted'
     | '/analysis/$runId'
     | '/data-sourcing/$sourceId'
     | '/data-sourcing/$sourceId/$postId'
@@ -178,7 +167,6 @@ export interface FileRouteTypes {
     | '/inbox'
     | '/leads'
     | '/settings'
-    | '/shortlisted'
     | '/analysis/$runId'
     | '/data-sourcing/$sourceId'
     | '/data-sourcing/$sourceId/$postId'
@@ -194,7 +182,6 @@ export interface RootRouteChildren {
   InboxRoute: typeof InboxRoute
   LeadsRoute: typeof LeadsRoute
   SettingsRoute: typeof SettingsRoute
-  ShortlistedRoute: typeof ShortlistedRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -260,13 +247,6 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof SettingsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/shortlisted': {
-      id: '/shortlisted'
-      path: '/shortlisted'
-      fullPath: '/shortlisted'
-      preLoaderRoute: typeof ShortlistedRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/analysis/$runId': {
@@ -338,7 +318,6 @@ const rootRouteChildren: RootRouteChildren = {
   InboxRoute: InboxRoute,
   LeadsRoute: LeadsRoute,
   SettingsRoute: SettingsRoute,
-  ShortlistedRoute: ShortlistedRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

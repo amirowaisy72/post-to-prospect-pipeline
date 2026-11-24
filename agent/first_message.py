@@ -4,9 +4,13 @@ When a lead is added to Leads, the app asks for one opening message
 written from the person's OWN words (their comment / post and the
 quote the analysis found). It is written by the local model
 (local_llm - Ollama, small prompt, never a cloud model), in the
-language the person wrote in (English or Roman Urdu). The owner can
-read and edit it in the lead's detail, and it is what goes out when
-the chat is started.
+language the person wrote in (English or Chinese; any other language,
+Roman Urdu included, gets English). The owner can read and edit it in
+the lead's detail, and it is what goes out when the chat is started.
+
+The owner's chatting script (Leads > Chat settings > "What to talk
+about": intro, tone, steps, rules) is followed here too. Hard safety
+rules live in safety.py and cannot be overridden by a script.
 
 If the local model is not available the caller gets a plain
 template message instead - a lead never ends up without a message.
@@ -17,39 +21,18 @@ from __future__ import annotations
 import re
 
 import local_llm
+import safety
 
-# Common Roman Urdu / Hindi-in-Latin words. Two or more hits (or one
-# hit in a very short text) means the person wrote Roman Urdu.
-_ROMAN_URDU = frozenset(
-    """
-    hai hain hay hun hoon tha thi ka ki ke ko ky kya kia kyun kyu
-    mein mai se sy par pe aur bhi nahi nahin nhi koi
-    kaise kese kesy kaisay kab kahan kidhar jab tab abhi bohat bahut bohot
-    mujhe mjhe muje mera meri mere apna apni apne aap ap hum ham hamara
-    tum tumhara yeh ye woh wo isko usko liye lye chahiye chahiyay
-    chahta chahti karna karni karne karo karen krna krni krte krta
-    sakta sakti sakte hona hoga hogi hogaya gaya gai gayi
-    batao bataye bataen batayen btao dein dena dyn
-    acha accha achi theek thk shukriya bhai yaar yar jee
-    paisa paise rupay rupees lakh sirf lekin magar kuch sab sabko
-    zyada zyadah jaldi wala wali walay milta milti
-    seekhna sikhna sikhao seekh samajh samjh pata pta
-    """.split()
-)
+# Bump when the prompt / validation changes: the app regenerates older,
+# not hand-edited opening messages just before a chat starts.
+PROMPT_VERSION = "fm3"
 
-_WORD = re.compile(r"[a-zA-Z']+")
+_SCRIPT_LIMIT = 1500
 
 
 def detect_language(text: str) -> str:
-    """'roman-urdu' or 'english' (by common word hits, no model)."""
-    words = [w.lower() for w in _WORD.findall(text or "")]
-    if not words:
-        return "english"
-    hits = sum(1 for w in words if w in _ROMAN_URDU)
-    if hits >= 2 or (hits >= 1 and len(words) <= 4):
-        return "roman-urdu"
-    # many hits relative to length also counts
-    return "roman-urdu" if len(words) >= 6 and hits / len(words) >= 0.2 else "english"
+    """'chinese' or 'english' (see safety.detect_language)."""
+    return safety.detect_language(text)
 
 
 def _first_name(name: str) -> str:
@@ -66,12 +49,17 @@ def _trim(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def template_message(name: str, where: str, quote: str, script: dict | None = None) -> str:
+def template_message(
+    name: str, where: str, quote: str, script: dict | None = None, language: str = "english"
+) -> str:
     """Plain fallback opener (no model): refers to what they wrote."""
     first = _first_name(name)
     kind = _kind_word(where)
-    greet = f"Hi {first}! " if first else "Hi! "
     snippet = _trim(quote, 90)
+    if language == "chinese":
+        greet = f"你好{first}！" if first else "你好！"
+        return f"{greet}我看到了你的{'帖子' if kind == 'post' else '评论'}：“{snippet}”。如果你还需要帮助，我很乐意帮忙。"
+    greet = f"Hi {first}! " if first else "Hi! "
     base = f"{greet}I read your {kind} where you said “{snippet}”."
     intro = ((script or {}).get("introduction") or "").strip()
     return f"{base} {intro}".strip() if intro else f"{base} Would love to help if that is still on your mind."
@@ -87,21 +75,14 @@ def build_prompt(
     topic: str = "",
     end_goal: str = "",
 ) -> str:
-    """Compact prompt (about 200 tokens) so a small local model is fast."""
+    """Compact prompt so a small local model is fast. `topic` is the
+    owner's chatting script (may be long: intro, tone, steps, rules)."""
     script = script or {}
     lang = language or detect_language(quote)
     kind = _kind_word(where)
-    if lang == "roman-urdu":
-        lang_rule = (
-            "Write in Roman Urdu: Urdu using ONLY English letters (a-z), casual, like the person writes. "
-            "Never use Urdu/Arabic script."
-        )
-        example = (
-            "Salam Ali! Maine aapka comment dekha jis mein aap ne video viral na hone ka pucha tha. "
-            "Main is mein madad kar sakta hoon. Aap aam taur par kis topic ki videos banate hain?"
-        )
+    if lang == "chinese":
+        example = "你好小明！我看到了你关于频道没有增长的评论。我可以帮你解决这个问题。你平时主要做什么类型的视频？"
     else:
-        lang_rule = "Write in simple, friendly English."
         example = (
             "Hi Sana! I saw your comment about your channel not growing. I can help you with that. "
             "What kind of videos do you make?"
@@ -109,7 +90,7 @@ def build_prompt(
     lines = [
         "You are a helpful expert writing the FIRST Messenger message to a person who ASKED FOR HELP. "
         "Output the message text only.",
-        lang_rule,
+        safety.language_rule(lang),
         f"Person's first name: {_first_name(name) or 'unknown'}",
         f"Their {kind} (they are asking for help or a tool): “{_trim(quote, 280)}”",
     ]
@@ -122,22 +103,30 @@ def build_prompt(
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")
     topic, end_goal = (topic or "").strip(), (end_goal or "").strip()
-    if topic or end_goal:
+    if topic:
+        lines += [
+            "",
+            "THE OWNER'S CHATTING SCRIPT. Follow its introduction, tone, steps and rules in this first "
+            "message (the first message is its first step; do not jump to later steps):",
+            "<<<",
+            topic[:_SCRIPT_LIMIT],
+            ">>>",
+        ]
+    if end_goal:
         lines.append(
-            "Owner's plan for the conversation (keep it in mind so the opener fits it; do NOT mention "
-            "it, do NOT push it yet): "
-            + (f"talk about: {_trim(topic, 200)}. " if topic else "")
-            + (f"end goal: {_trim(end_goal, 200)}." if end_goal else "")
+            f"End goal of the whole chat (keep it in mind, do NOT push it in the first message): {_trim(end_goal, 200)}."
         )
     lines += [
         "",
-        "ALWAYS use exactly this format, 3 short sentences:",
+        "Default format (unless the script above says otherwise), 3 short sentences:",
         f"1) Greet them by name and say you saw their {kind} and what they need (your own words, short).",
         "2) OFFER HELP: say you can help with it.",
         "3) Ask ONE small question about THEIR situation (for example what kind of videos / what they have tried / what they need exactly).",
         "You are the one who helps. NEVER ask them for advice, tips, ideas, opinions or what they think. "
-        "Never ask 'what do you think'. No selling, no links, no emojis, no long dashes.",
+        "Never ask 'what do you think'. No links, no emojis, no long dashes.",
         f"Example of the style: “{example}”",
+        "",
+        safety.SAFETY_RULES,
     ]
     return "\n".join(lines)
 
@@ -148,15 +137,15 @@ _BAD = re.compile(r"(^|\s)(me|person|assistant)\s*:", re.I)
 def _clean(text: str) -> str:
     text = (text or "").strip()
     text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
-    text = re.sub(
-        r"^(here'?s|here is)[^:\n]{0,50}:\s*", "", text, flags=re.I
-    ).strip()
+    text = re.sub(r"^(here'?s|here is)[^:\n]{0,50}:\s*", "", text, flags=re.I).strip()
     text = text.strip('"').strip("“”").strip()
     text = re.sub(r"\s*[—–]\s*", ", ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Arabic / Urdu / Devanagari script is never written; CJK only for Chinese.
 _NON_LATIN = re.compile(r"[؀-ۿऀ-ॿ]")
+_CJK = re.compile(r"[一-鿿]")
 
 
 # The person asked US for help: a message that asks THEM for advice,
@@ -164,13 +153,12 @@ _NON_LATIN = re.compile(r"[؀-ۿऀ-ॿ]")
 _ADVICE = re.compile(
     r"(what do you think|your (thoughts|opinion|advice|tips|ideas)|any (tips|advice|ideas|suggestions)"
     r"|wondering (what|if|how)|(common )?(reasons|tips) (and|for)|what are some|can you (share|suggest|recommend)"
-    r"|aap ki (raye|ray)|aap kya sochte|aap ka (mashwara|mashwarah)|mashwara (dein|den|do)|tips (dein|den|do|batayen))",
+    r"|你(怎么|觉得|有什么)(想|看|建议)|有什么(建议|想法)吗)",
     re.I,
 )
 _OFFER = re.compile(
     r"(i can help|can help|happy to help|glad to help|here to help|help you|assist|guide you|"
-    r"madad kar|help kar|madad kar sakta|madad kar sakti|help kar sakta|help kar sakti|"
-    r"madad ke liye|help ke liye|aapki madad|aap ki madad|guide kar)",
+    r"帮(你|助|忙)|协助|指导你)",
     re.I,
 )
 
@@ -183,17 +171,22 @@ def offers_help(text: str) -> bool:
     return bool(_OFFER.search(text or ""))
 
 
-def acceptable(text: str) -> bool:
+def acceptable(text: str, language: str = "english", has_script: bool = False) -> bool:
     """A usable opener: not empty, not absurdly short/long, no chat
-    labels, and written in English letters only (a small model
-    sometimes drifts into Urdu script - that is rejected)."""
-    return (
-        15 <= len(text) <= 600
-        and not _BAD.search(text)
-        and not _NON_LATIN.search(text)
-        and not seeks_advice(text)
-        and offers_help(text)
-    )
+    labels, right script for the language, never breaking a hard
+    safety rule. Without an owner script it must also offer help (the
+    default format); with a script the script decides what is said."""
+    n = len(text)
+    if not (12 <= n <= (900 if has_script else 600)):
+        return False
+    if _BAD.search(text) or _NON_LATIN.search(text) or seeks_advice(text) or safety.violates_safety(text):
+        return False
+    if language == "chinese":
+        if not _CJK.search(text):
+            return False
+    elif _CJK.search(text):
+        return False
+    return has_script or offers_help(text)
 
 
 def generate(
@@ -209,9 +202,10 @@ def generate(
     topic: str = "",
     end_goal: str = "",
 ) -> dict:
-    """{'text', 'language', 'source': 'ai' | 'template', 'error'}.
-    Never raises. Local model only."""
+    """{'text', 'language', 'source': 'ai' | 'template', 'error',
+    'promptVersion'}. Never raises. Local model only."""
     lang = detect_language(quote)
+    has_script = bool((topic or "").strip())
     prompt = build_prompt(name, where, quote, script, post_text, lang, topic, end_goal)
     text, err = "", ""
     # One retry: a small model now and then answers in the wrong script.
@@ -220,19 +214,20 @@ def generate(
             prompt,
             local_llm.resolve_model(provider, model),
             ollama_url,
-            num_ctx=1024,
-            num_predict=110,
+            num_ctx=2048 if has_script else 1024,
+            num_predict=160 if has_script else 110,
             temperature=0.6 if attempt == 0 else 0.3,
             post=post,
         )
         text = _clean(text)
-        if err or acceptable(text):
+        if err or acceptable(text, lang, has_script):
             break
-    if err or not acceptable(text):
+    if err or not acceptable(text, lang, has_script):
         return {
-            "text": template_message(name, where, quote, script),
+            "text": template_message(name, where, quote, script, lang),
             "language": lang,
             "source": "template",
             "error": err or "the local model gave an unusable answer",
+            "promptVersion": PROMPT_VERSION,
         }
-    return {"text": text, "language": lang, "source": "ai", "error": ""}
+    return {"text": text, "language": lang, "source": "ai", "error": "", "promptVersion": PROMPT_VERSION}
