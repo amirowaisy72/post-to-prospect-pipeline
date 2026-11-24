@@ -177,3 +177,32 @@ def test_three_kinds_of_leads_get_help_offers_in_their_language():
         assert r["language"] == fm.detect_language(quote)
     assert fm.detect_language(answers["help"][0]) == "roman-urdu"
     assert fm.detect_language(answers["tool"][0]) == "english"
+
+
+def test_default_instructions_shape_the_opener_without_pushing_them():
+    p = fm.build_prompt("Ali", "comment", "need help growing", SCRIPT,
+                        topic="the free starter guide", end_goal="joins my WhatsApp group")
+    assert "the free starter guide" in p and "joins my WhatsApp group" in p
+    assert "do NOT mention" in p
+    assert "OFFER HELP" in p  # the help-offer format still comes first
+    plain = fm.build_prompt("Ali", "comment", "need help growing", SCRIPT)
+    assert "Owner's plan" not in plain  # empty default = exactly as before
+
+
+def test_endpoint_passes_instructions(monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    import main
+
+    seen = {}
+
+    def fake(prompt, *a, **k):
+        seen["prompt"] = prompt
+        return "Hi Sana, I saw your comment. I can help with that. What do you need?", ""
+
+    monkeypatch.setattr(fm.local_llm, "generate", fake)
+    r = TestClient(main.app).post("/chat/first-message", json={
+        "name": "Sana Mirza", "quote": "need help", "topic": "T-topic", "endGoal": "G-goal"})
+    assert r.json()["source"] == "ai"
+    assert "T-topic" in seen["prompt"] and "G-goal" in seen["prompt"]

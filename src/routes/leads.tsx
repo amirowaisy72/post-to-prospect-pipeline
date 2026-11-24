@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Check, ExternalLink, MessageSquarePlus, Search, Trash2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { LeadStatusBadge, PriorityBadge } from "@/components/badges";
@@ -8,8 +8,10 @@ import { LeadDetailSheet } from "@/components/lead-detail-sheet";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState, PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { leadHasChat, planLeadChats } from "@/lib/leadhunter-service";
@@ -31,7 +33,15 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, setLeadStatus, initiateLeadChats, removeLead } = useStore();
+  const { state, setLeadStatus, initiateLeadChats, removeLead, updateChatDefaults } = useStore();
+  const [defTopic, setDefTopic] = useState(state.chatDefaults?.topic ?? "");
+  const [defGoal, setDefGoal] = useState(state.chatDefaults?.endGoal ?? "");
+  useEffect(() => {
+    setDefTopic(state.chatDefaults?.topic ?? "");
+    setDefGoal(state.chatDefaults?.endGoal ?? "");
+  }, [state.chatDefaults?.topic, state.chatDefaults?.endGoal]);
+  const defaultsChanged =
+    defTopic.trim() !== (state.chatDefaults?.topic ?? "") || defGoal.trim() !== (state.chatDefaults?.endGoal ?? "");
   const { leads, accountId } = useActiveAccountData();
   const [starting, setStarting] = useState(false);
   const plan = useMemo(() => planLeadChats(state, accountId), [state, accountId]);
@@ -95,6 +105,51 @@ function LeadsPage() {
           </Button>
         }
       />
+
+      <Card className="mb-4 shadow-card">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Chat settings</CardTitle>
+          <CardDescription>
+            Optional. These become the default instructions for every NEW chat you push from Leads to the
+            Inbox. A lead&apos;s own instructions (in its detail) win over these. Chats already in the Inbox
+            are not changed.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="default-topic">What to talk about</Label>
+              <Textarea
+                id="default-topic"
+                rows={2}
+                value={defTopic}
+                onChange={(e) => setDefTopic(e.target.value)}
+                placeholder="e.g. Only the free YouTube starter guide"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="default-goal">End goal</Label>
+              <Textarea
+                id="default-goal"
+                rows={2}
+                value={defGoal}
+                onChange={(e) => setDefGoal(e.target.value)}
+                placeholder="e.g. The person joins my WhatsApp group"
+              />
+            </div>
+          </div>
+          <Button
+            size="sm"
+            disabled={!defaultsChanged}
+            onClick={() => {
+              updateChatDefaults({ topic: defTopic, endGoal: defGoal });
+              toast.success("Chat settings saved — they apply to new chats from now on");
+            }}
+          >
+            Save chat settings
+          </Button>
+        </CardContent>
+      </Card>
 
       <Card className="shadow-card">
         <CardContent className="p-0">

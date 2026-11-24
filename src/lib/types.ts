@@ -256,4 +256,14 @@ export interface AppState {
   threads: ChatThread[];
   chatMessages: ChatMessage[];
   chatScript: ChatScript;
+  /** Default chat instructions (Leads > Chat settings). Applied to NEW
+   * chats pushed from Leads; a lead's own instructions win. */
+  chatDefaults?: ChatInstructions;
+}
+
+export interface ChatInstructions {
+  /** What to talk about. */
+  topic: string;
+  /** The end goal of the chat. */
+  endGoal: string;
 }

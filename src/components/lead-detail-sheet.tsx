@@ -99,8 +99,8 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
                 <p className="mt-1 text-xs text-muted-foreground">
                   Optional. The AI talks only about this and works toward this end goal once the chat starts.
                 </p>
-                <Textarea aria-label="What to talk about" className="mt-1.5" rows={2} value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="What to talk about with this person" />
-                <Textarea aria-label="End goal" className="mt-1.5" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="End goal (e.g. they join my WhatsApp group)" />
+                <Textarea aria-label="What to talk about" className="mt-1.5" rows={2} value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={state.chatDefaults?.topic ? `Default: ${state.chatDefaults.topic}` : "What to talk about with this person"} />
+                <Textarea aria-label="End goal" className="mt-1.5" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder={state.chatDefaults?.endGoal ? `Default: ${state.chatDefaults.endGoal}` : "End goal (e.g. they join my WhatsApp group)"} />
                 <Button
                   size="sm"
                   className="mt-2"

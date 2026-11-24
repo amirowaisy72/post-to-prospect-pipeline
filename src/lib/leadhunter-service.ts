@@ -832,6 +832,28 @@ export function addLeads(
   return { state: next, added: accepted.length, skipped: leads.length - accepted.length };
 }
 
+/** The instructions a lead's chat will start with: the lead's own
+ * (per field) win over the default from Leads > Chat settings. An
+ * empty default changes nothing. */
+export function effectiveInstructions(state: AppState, lead: Lead): { topic: string; endGoal: string } {
+  const d = state.chatDefaults;
+  return {
+    topic: (lead.chatTopic ?? "").trim() || (d?.topic ?? "").trim(),
+    endGoal: (lead.chatEndGoal ?? "").trim() || (d?.endGoal ?? "").trim(),
+  };
+}
+
+/** Save the default chat instructions. Chats already in the Inbox keep
+ * what they have; only chats started afterwards use the new default. */
+export function setChatDefaults(state: AppState, d: { topic: string; endGoal: string }): AppState {
+  const topic = d.topic.trim();
+  const endGoal = d.endGoal.trim();
+  const cur = state.chatDefaults;
+  if ((cur?.topic ?? "") === topic && (cur?.endGoal ?? "") === endGoal) return state;
+  const { chatDefaults: _old, ...rest } = state;
+  return topic || endGoal ? { ...rest, chatDefaults: { topic, endGoal } } : rest;
+}
+
 /** Does this person already have a chat (active OR finished)? A lead
  * with any chat is never started a second time from Leads. */
 export function leadHasChat(state: AppState, lead: Lead): boolean {
@@ -897,6 +919,7 @@ export function createLeadChats(
   let failed = 0;
   for (const lead of leads) {
     const messageId = newId("msg");
+    const instr = effectiveInstructions(state, lead);
     const r = createChatThread(
       next,
       {
@@ -909,8 +932,8 @@ export function createLeadChats(
         shortlistNote: lead.category ?? "",
         firstMessageDelivery: "pending-messenger",
         ...(lead.firstMessage ? { firstMessageText: lead.firstMessage } : {}),
-        ...(lead.chatTopic ? { topic: lead.chatTopic } : {}),
-        ...(lead.chatEndGoal ? { endGoal: lead.chatEndGoal } : {}),
+        ...(instr.topic ? { topic: instr.topic } : {}),
+        ...(instr.endGoal ? { endGoal: instr.endGoal } : {}),
       },
       accountId,
       messageId,

@@ -142,6 +142,9 @@ export interface FirstMessageInput {
   where: "post" | "comment";
   quote: string;
   postText?: string;
+  /** Instructions that apply to this lead (own or default): the opener should fit them. */
+  topic?: string;
+  endGoal?: string;
   script?: ChatScript;
   model?: string;
   provider?: string;

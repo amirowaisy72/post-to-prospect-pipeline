@@ -876,6 +876,8 @@ def chat_first_message_endpoint(body: dict = Body(default_factory=dict)):
         model=(body.get("model") or "").strip(),
         provider=(body.get("provider") or "ollama").strip(),
         ollama_url=(body.get("ollamaUrl") or "").strip(),
+        topic=(body.get("topic") or "").strip(),
+        end_goal=(body.get("endGoal") or "").strip(),
     )
 
 

@@ -96,6 +96,8 @@ interface StoreValue {
   }>;
   /** Remove a wrongly picked lead from Leads (only when no chat exists). */
   removeLead: (leadId: string) => boolean;
+  /** Default chat instructions for NEW chats pushed from Leads. */
+  updateChatDefaults: (d: { topic: string; endGoal: string }) => void;
   /** What the AI should talk about in this chat + the end goal. */
   updateThreadInstructions: (threadId: string, instructions: { topic: string; endGoal: string }) => void;
   /** Instructions on a lead (copied to its chat when the chat starts). */
@@ -203,6 +205,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           where: lead.quoteWhere ?? "comment",
           quote: lead.quotedComment,
           postText: lead.contextText ?? "",
+          ...(() => {
+            const i = svc.effectiveInstructions(s, lead);
+            return { ...(i.topic ? { topic: i.topic } : {}), ...(i.endGoal ? { endGoal: i.endGoal } : {}) };
+          })(),
           script: s.chatScript,
           provider: "ollama",
           model: s.settings.provider === "ollama" ? s.settings.model : "",
@@ -269,6 +275,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         threads: arrays(s.threads),
         chatMessages: arrays(s.chatMessages),
         chatScript: svc.mergeChatScript(s.chatScript),
+        ...(s.chatDefaults && typeof s.chatDefaults === "object"
+          ? {
+              chatDefaults: {
+                topic: String(s.chatDefaults.topic ?? ""),
+                endGoal: String(s.chatDefaults.endGoal ?? ""),
+              },
+            }
+          : {}),
         // Never sit on an account id that no longer exists.
         activeAccountId:
           pick(s.activeAccountId) || pick(s.defaultAccountId) || accounts[0]?.id || "",
@@ -534,6 +548,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState(next);
         return true;
       },
+      updateChatDefaults: (d) => setState((s) => svc.setChatDefaults(s, d)),
       updateThreadInstructions: (threadId, instructions) => {
         setState((s) => svc.setThreadInstructions(s, threadId, instructions));
         void chatInstructions(stateRef.current.settings.agentUrl, {

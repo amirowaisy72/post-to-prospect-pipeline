@@ -84,6 +84,8 @@ def build_prompt(
     script: dict | None = None,
     post_text: str = "",
     language: str | None = None,
+    topic: str = "",
+    end_goal: str = "",
 ) -> str:
     """Compact prompt (about 200 tokens) so a small local model is fast."""
     script = script or {}
@@ -119,6 +121,14 @@ def build_prompt(
     tone = (script.get("tone") or "").strip()
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")
+    topic, end_goal = (topic or "").strip(), (end_goal or "").strip()
+    if topic or end_goal:
+        lines.append(
+            "Owner's plan for the conversation (keep it in mind so the opener fits it; do NOT mention "
+            "it, do NOT push it yet): "
+            + (f"talk about: {_trim(topic, 200)}. " if topic else "")
+            + (f"end goal: {_trim(end_goal, 200)}." if end_goal else "")
+        )
     lines += [
         "",
         "ALWAYS use exactly this format, 3 short sentences:",
@@ -196,11 +206,13 @@ def generate(
     provider: str = "ollama",
     ollama_url: str = "",
     post=None,
+    topic: str = "",
+    end_goal: str = "",
 ) -> dict:
     """{'text', 'language', 'source': 'ai' | 'template', 'error'}.
     Never raises. Local model only."""
     lang = detect_language(quote)
-    prompt = build_prompt(name, where, quote, script, post_text, lang)
+    prompt = build_prompt(name, where, quote, script, post_text, lang, topic, end_goal)
     text, err = "", ""
     # One retry: a small model now and then answers in the wrong script.
     for attempt in range(2):
