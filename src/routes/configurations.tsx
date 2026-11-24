@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { createDefaultSettings, DEFAULT_AGENT_URL, DEFAULT_CRITERIA, DEFAULT_OLLAMA_URL } from "@/lib/seed";
 import { useStore } from "@/lib/store";
 import type { AiProvider, DatabaseKind, Settings } from "@/lib/types";
+import { translate as tr } from "@/lib/i18n";
 
 const META = "AI model, Gemini key, Ollama server, lead rules, sourcing rules and database connection for LeadHunter.";
 
@@ -122,36 +123,36 @@ function ConfigurationsPage() {
   return (
     <>
       <PageHeader
-        title="Configurations"
-        description="Everything LeadHunter needs to run: AI model, lead rules, sourcing rules and database. Saved in this browser only."
+        title={tr("Configurations")}
+        description={tr("Everything LeadHunter needs to run: AI model, lead rules, sourcing rules and database. Saved in this browser only.")}
         actions={
           <>
-            {dirty && <span className="text-xs font-medium text-warning">Unsaved changes</span>}
+            {dirty && <span className="text-xs font-medium text-warning">{tr("Unsaved changes")}</span>}
             <Button variant="outline" onClick={() => setForm(state.settings)} disabled={!dirty}>
-              Discard
+              {tr("Discard")}
             </Button>
             <Button onClick={() => updateSettings(form)} disabled={!dirty}>
-              <Save /> Save configurations
+              <Save /> {tr("Save configurations")}
             </Button>
           </>
         }
       />
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <Section icon={<BrainCircuit className="size-4" />} title="AI / Model" description="Default provider and model on the AI Analysis page.">
+        <Section icon={<BrainCircuit className="size-4" />} title={tr("AI / Model")} description={tr("Default provider and model on the AI Analysis page.")}>
           <div className="space-y-1.5">
-            <Label>Provider</Label>
+            <Label>{tr("Provider")}</Label>
             <Select value={form.provider} onValueChange={(v) => set("provider", v as AiProvider)}>
-              <SelectTrigger aria-label="Provider"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label={tr("Provider")}><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="gemini">Gemini</SelectItem>
-                <SelectItem value="ollama">Ollama (Local)</SelectItem>
+                <SelectItem value="gemini">{tr("Gemini")}</SelectItem>
+                <SelectItem value="ollama">{tr("Ollama (Local)")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1.5">
             <ModelPicker provider={form.provider} model={form.model} geminiKey={form.geminiApiKey} ollamaUrl={form.ollamaUrl} agentUrl={form.agentUrl} onChange={(m) => set("model", m)} />
-            <Label htmlFor="cfg-model">Or type the model name yourself</Label>
+            <Label htmlFor="cfg-model">{tr("Or type the model name yourself")}</Label>
             <Input
               id="cfg-model"
               value={form.model}
@@ -160,19 +161,19 @@ function ConfigurationsPage() {
               className="font-mono text-sm"
             />
             <p className="text-xs text-muted-foreground">
-              For example <span className="font-mono">gemini-3.8-flash</span> for Gemini, or <span className="font-mono">llama3.1:8b</span> for Ollama.
+              {tr("For example")} <span className="font-mono">{tr("gemini-3.8-flash")}</span> {tr("for Gemini, or")} <span className="font-mono">{tr("llama3.1:8b")}</span> {tr("for Ollama.")}
             </p>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="cfg-key">Gemini API key</Label>
-            <SecretInput id="cfg-key" value={form.geminiApiKey} onChange={(v) => set("geminiApiKey", v)} placeholder="AIza…" />
+            <Label htmlFor="cfg-key">{tr("Gemini API key")}</Label>
+            <SecretInput id="cfg-key" value={form.geminiApiKey} onChange={(v) => set("geminiApiKey", v)} placeholder={tr("AIza…")} />
           </div>
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label htmlFor="cfg-ollama">Ollama server URL</Label>
+              <Label htmlFor="cfg-ollama">{tr("Ollama server URL")}</Label>
               {form.ollamaUrl !== DEFAULT_OLLAMA_URL && (
                 <button type="button" className="text-xs font-semibold text-primary hover:underline" onClick={() => set("ollamaUrl", DEFAULT_OLLAMA_URL)}>
-                  Use default
+                  {tr("Use default")}
                 </button>
               )}
             </div>
@@ -180,29 +181,27 @@ function ConfigurationsPage() {
           </div>
         </Section>
 
-        <Section icon={<Bot className="size-4" />} title="Chat agent" description="Local agent that delivers Inbox chats to Messenger (run-agent.bat).">
+        <Section icon={<Bot className="size-4" />} title={tr("Chat agent")} description={tr("Local agent that delivers Inbox chats to Messenger (run-agent.bat).")}>
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label htmlFor="cfg-agent">Agent URL</Label>
+              <Label htmlFor="cfg-agent">{tr("Agent URL")}</Label>
               {form.agentUrl !== DEFAULT_AGENT_URL && (
                 <button type="button" className="text-xs font-semibold text-primary hover:underline" onClick={() => set("agentUrl", DEFAULT_AGENT_URL)}>
-                  Use default
+                  {tr("Use default")}
                 </button>
               )}
             </div>
             <Input id="cfg-agent" value={form.agentUrl} onChange={(e) => set("agentUrl", e.target.value)} placeholder={DEFAULT_AGENT_URL} className="font-mono text-sm" />
             <p className="text-xs text-muted-foreground">
-              The agent runs on this PC only (localhost). Start it with run-agent.bat — the
-              Inbox then sends first messages and watches Messenger for replies. The Gemini
-              key above is sent to the agent per request and is never stored by it.
+              {tr("The agent runs on this PC only (localhost). Start it with run-agent.bat — the Inbox then sends first messages and watches Messenger for replies. The Gemini key above is sent to the agent per request and is never stored by it.")}
             </p>
           </div>
         </Section>
 
         <Section
           icon={<ShieldCheck className="size-4" />}
-          title="Lead rules"
-          description="What the AI looks for when judging comments."
+          title={tr("Lead rules")}
+          description={tr("What the AI looks for when judging comments.")}
           action={
             <Button
               variant="ghost"
@@ -212,7 +211,7 @@ function ConfigurationsPage() {
                 setForm((f) => ({ ...f, criteria: { ...DEFAULT_CRITERIA }, leadRules: d.leadRules }));
               }}
             >
-              <RotateCcw /> Defaults
+              <RotateCcw /> {tr("Defaults")}
             </Button>
           }
         >
@@ -234,7 +233,7 @@ function ConfigurationsPage() {
 
           <NumberField
             id="cfg-leads"
-            label="Default leads count"
+            label={tr("Default leads count")}
             min={1}
             value={form.leadRules.defaultLeadsCount}
             onChange={(n) => patch("leadRules", { defaultLeadsCount: n })}
@@ -242,66 +241,66 @@ function ConfigurationsPage() {
           />
 
           <div className="rounded-md border bg-muted/40 p-3">
-            <p className="mb-3 text-sm font-semibold text-foreground">Age rule</p>
+            <p className="mb-3 text-sm font-semibold text-foreground">{tr("Age rule")}</p>
             <div className="grid gap-3 sm:grid-cols-2">
-              <NumberField id="cfg-age-pref" label="Full match from age" min={1} value={preferredMinAge} onChange={(n) => patch("leadRules", { preferredMinAge: n })} />
-              <NumberField id="cfg-age-gentle" label="Gentle match from age" min={1} value={gentleMinAge} onChange={(n) => patch("leadRules", { gentleMinAge: n })} />
+              <NumberField id="cfg-age-pref" label={tr("Full match from age")} min={1} value={preferredMinAge} onChange={(n) => patch("leadRules", { preferredMinAge: n })} />
+              <NumberField id="cfg-age-gentle" label={tr("Gentle match from age")} min={1} value={gentleMinAge} onChange={(n) => patch("leadRules", { gentleMinAge: n })} />
             </div>
             <ul className="mt-3 space-y-1 text-xs">
               {agesValid ? (
                 <>
-                  <li className="flex items-center gap-2 text-foreground"><span className="size-2 rounded-full bg-success" /> {preferredMinAge}+ : lead</li>
+                  <li className="flex items-center gap-2 text-foreground"><span className="size-2 rounded-full bg-success" /> {preferredMinAge}{tr("+ : lead")}</li>
                   {gentleMinAge < preferredMinAge && (
                     <li className="flex items-center gap-2 text-foreground">
-                      <span className="size-2 rounded-full bg-warning" /> {gentleMinAge}–{preferredMinAge - 1} : approach gently
+                      <span className="size-2 rounded-full bg-warning" /> {gentleMinAge}–{preferredMinAge - 1} {tr(": approach gently")}
                     </li>
                   )}
-                  <li className="flex items-center gap-2 text-foreground"><span className="size-2 rounded-full bg-danger" /> Under {gentleMinAge} : reject</li>
+                  <li className="flex items-center gap-2 text-foreground"><span className="size-2 rounded-full bg-danger" /> {tr("Under")} {gentleMinAge} {tr(": reject")}</li>
                 </>
               ) : (
-                <li className="text-danger">The gentle age must be lower than or equal to the full-match age.</li>
+                <li className="text-danger">{tr("The gentle age must be lower than or equal to the full-match age.")}</li>
               )}
             </ul>
           </div>
         </Section>
 
-        <Section icon={<Filter className="size-4" />} title="Sourcing rules" description="A group or page must meet these before an account joins it.">
+        <Section icon={<Filter className="size-4" />} title={tr("Sourcing rules")} description={tr("A group or page must meet these before an account joins it.")}>
           <div className="grid gap-4 sm:grid-cols-2">
-            <NumberField id="cfg-min-comments" label="Min comments" value={form.sourcing.minComments} onChange={(n) => patch("sourcing", { minComments: n })} hint="Per post, before joining." />
-            <NumberField id="cfg-min-members" label="Min members" value={form.sourcing.minMembers} onChange={(n) => patch("sourcing", { minMembers: n })} hint="Group or page size." />
+            <NumberField id="cfg-min-comments" label={tr("Min comments")} value={form.sourcing.minComments} onChange={(n) => patch("sourcing", { minComments: n })} hint="Per post, before joining." />
+            <NumberField id="cfg-min-members" label={tr("Min members")} value={form.sourcing.minMembers} onChange={(n) => patch("sourcing", { minMembers: n })} hint="Group or page size." />
           </div>
         </Section>
 
-        <Section icon={<Database className="size-4" />} title="Database" description="Central database for the backend phase. Not connected yet.">
+        <Section icon={<Database className="size-4" />} title={tr("Database")} description={tr("Central database for the backend phase. Not connected yet.")}>
           <div className="space-y-1.5">
-            <Label>Connection type</Label>
+            <Label>{tr("Connection type")}</Label>
             <Select value={form.database.kind} onValueChange={(v) => patch("database", { kind: v as DatabaseKind })}>
-              <SelectTrigger aria-label="Connection type"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label={tr("Connection type")}><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="supabase">Supabase URL + key</SelectItem>
-                <SelectItem value="connection-string">Database connection string</SelectItem>
+                <SelectItem value="supabase">{tr("Supabase URL + key")}</SelectItem>
+                <SelectItem value="connection-string">{tr("Database connection string")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           {form.database.kind === "supabase" ? (
             <>
               <div className="space-y-1.5">
-                <Label htmlFor="cfg-sb-url">Supabase URL</Label>
-                <Input id="cfg-sb-url" value={form.database.supabaseUrl} onChange={(e) => patch("database", { supabaseUrl: e.target.value })} placeholder="https://xyzcompany.supabase.co" className="font-mono text-sm" />
+                <Label htmlFor="cfg-sb-url">{tr("Supabase URL")}</Label>
+                <Input id="cfg-sb-url" value={form.database.supabaseUrl} onChange={(e) => patch("database", { supabaseUrl: e.target.value })} placeholder={tr("https://xyzcompany.supabase.co")} className="font-mono text-sm" />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="cfg-sb-key">Supabase key</Label>
-                <SecretInput id="cfg-sb-key" value={form.database.supabaseKey} onChange={(v) => patch("database", { supabaseKey: v })} placeholder="eyJhbGciOi… or sb_publishable_…" />
+                <Label htmlFor="cfg-sb-key">{tr("Supabase key")}</Label>
+                <SecretInput id="cfg-sb-key" value={form.database.supabaseKey} onChange={(v) => patch("database", { supabaseKey: v })} placeholder={tr("eyJhbGciOi… or sb_publishable_…")} />
               </div>
             </>
           ) : (
             <div className="space-y-1.5">
-              <Label htmlFor="cfg-db-url">Connection string</Label>
-              <SecretInput id="cfg-db-url" value={form.database.connectionString} onChange={(v) => patch("database", { connectionString: v })} placeholder="postgresql://user:password@host:5432/db" />
+              <Label htmlFor="cfg-db-url">{tr("Connection string")}</Label>
+              <SecretInput id="cfg-db-url" value={form.database.connectionString} onChange={(v) => patch("database", { connectionString: v })} placeholder={tr("postgresql://user:password@host:5432/db")} />
             </div>
           )}
           <p className="rounded-md bg-warning-soft px-3 py-2 text-xs text-foreground">
-            Keys here are kept in this browser only. Use the public (anon / publishable) key — never a service role key or admin password.
+            {tr("Keys here are kept in this browser only. Use the public (anon / publishable) key — never a service role key or admin password.")}
           </p>
         </Section>
       </div>

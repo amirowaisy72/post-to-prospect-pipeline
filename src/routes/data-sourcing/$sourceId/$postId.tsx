@@ -10,6 +10,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { fmtDate, shortUrl } from "@/lib/format";
 import { getAgentPost, startSync, type FullPost } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 export const Route = createFileRoute("/data-sourcing/$sourceId/$postId")({
   head: () => ({
@@ -44,7 +45,7 @@ function PostDetailPage() {
 
   const back = (
     <Link to="/data-sourcing/$sourceId" params={{ sourceId }} className="text-sm font-medium text-primary hover:underline">
-      ← Back to scraped posts
+      {tr("← Back to scraped posts")}
     </Link>
   );
 
@@ -68,7 +69,7 @@ function PostDetailPage() {
       toast.error(r.error);
       return;
     }
-    toast.success("Sync started");
+    toast.success(tr("Sync started"));
     refresh();
   };
 
@@ -84,14 +85,14 @@ function PostDetailPage() {
   return (
     <>
       <PageHeader
-        title="Post detail"
+        title={tr("Post detail")}
         description={`${post.comments.length} comments, ${totalReplies} replies — collected ${fmtDate(post.collectedAt)}${post.lastSyncedAt ? `, last synced ${fmtDate(post.lastSyncedAt)}` : ""}.`}
       />
       <div className="mb-4 flex flex-wrap items-center gap-3">
         {back}
-        <Button size="sm" variant="outline" disabled={!!job} onClick={() => void sync()}>Sync</Button>
+        <Button size="sm" variant="outline" disabled={!!job} onClick={() => void sync()}>{tr("Sync")}</Button>
         <Button size="sm" variant="outline" onClick={downloadJson}>
-          <Download /> JSON
+          <Download /> {tr("JSON")}
         </Button>
       </div>
       <JobBanner job={job} />
@@ -99,9 +100,9 @@ function PostDetailPage() {
       <div className="space-y-6">
         <Card className="shadow-card">
           <CardHeader>
-            <CardTitle className="text-base">Post</CardTitle>
+            <CardTitle className="text-base">{tr("Post")}</CardTitle>
             <CardDescription>
-              By {post.author.name}
+              {tr("By")} {post.author.name}
               {post.author.url ? (
                 <>
                   {" — "}
@@ -116,7 +117,7 @@ function PostDetailPage() {
             <p className="whitespace-pre-wrap text-sm leading-relaxed">{post.text}</p>
             {post.postUrl && (
               <a href={post.postUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground hover:text-primary">
-                Original post: {shortUrl(post.postUrl)} <ExternalLink className="size-3" />
+                {tr("Original post:")} {shortUrl(post.postUrl)} <ExternalLink className="size-3" />
               </a>
             )}
           </CardContent>
@@ -125,15 +126,15 @@ function PostDetailPage() {
         <Card className="shadow-card">
           <CardHeader>
             <CardTitle className="text-base">
-              Comments ({post.comments.length}) · Replies ({totalReplies})
+              {tr("Comments (")}{post.comments.length}{tr(") · Replies (")}{totalReplies})
             </CardTitle>
             <CardDescription>
-              In the same order Facebook shows them. The time is exact when Facebook provides it, otherwise the label (e.g. 5d) is approximate.
+              {tr("In the same order Facebook shows them. The time is exact when Facebook provides it, otherwise the label (e.g. 5d) is approximate.")}
             </CardDescription>
           </CardHeader>
           <CardContent>
             {post.comments.length === 0 ? (
-              <EmptyState title="No comments collected for this post yet" />
+              <EmptyState title={tr("No comments collected for this post yet")} />
             ) : (
               <div className="space-y-5">
                 {post.comments.map((c, ci) => (
@@ -157,7 +158,7 @@ function PostDetailPage() {
                       <div key={`${ri}-${r.author.name}`} className="ml-6 border-l-2 border-muted pl-4">
                         <div className="flex flex-wrap items-baseline gap-2">
                           <span className="font-semibold text-foreground">{r.author.name}</span>
-                          <span className="text-xs text-muted-foreground">Reply</span>
+                          <span className="text-xs text-muted-foreground">{tr("Reply")}</span>
                           {r.postedAtLabel && (
                             <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{r.postedAtLabel}</span>
                           )}

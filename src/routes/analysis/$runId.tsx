@@ -29,6 +29,7 @@ import { fmtDate } from "@/lib/format";
 import { sameUrl } from "@/lib/leadhunter-service";
 import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 export const Route = createFileRoute("/analysis/$runId")({
   head: () => ({
@@ -140,8 +141,8 @@ function AnalysisQueryPage() {
     });
     if (label === "no") {
       setHidden((cur) => new Set(cur).add(m.personKey));
-      toast.success("Marked as not a lead. This person will not come back for this query.");
-    } else if (label === "yes") toast.success("Saved. The next runs will look for people like this.");
+      toast.success(tr("Marked as not a lead. This person will not come back for this query."));
+    } else if (label === "yes") toast.success(tr("Saved. The next runs will look for people like this."));
   };
   const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
   const notInLeads = ranked.filter((m) => !inLeads(m) && labels[m.personKey] !== "no");
@@ -181,7 +182,7 @@ function AnalysisQueryPage() {
     if (!liveAttempt) return;
     const q = Math.floor(Number(shrinkTo));
     if (!q || q < 1) {
-      toast.error("Enter a number of 1 or more");
+      toast.error(tr("Enter a number of 1 or more"));
       return;
     }
     const r = await shrinkAnalysis(agentUrl, liveAttempt.id, q);
@@ -205,7 +206,7 @@ function AnalysisQueryPage() {
 
   const back = (
     <Button asChild variant="ghost" size="sm" className="mb-3 -ml-2">
-      <Link to="/analysis"><ChevronLeft /> All analyses</Link>
+      <Link to="/analysis"><ChevronLeft /> {tr("All analyses")}</Link>
     </Button>
   );
 
@@ -213,14 +214,14 @@ function AnalysisQueryPage() {
     return (
       <>
         {back}
-        <EmptyState title="This analysis was not found">It may have been deleted.</EmptyState>
+        <EmptyState title={tr("This analysis was not found")}>{tr("It may have been deleted.")}</EmptyState>
       </>
     );
   if (!anchor || !focus)
     return (
       <>
         {back}
-        <p className="text-sm text-muted-foreground">Loading…</p>
+        <p className="text-sm text-muted-foreground">{tr("Loading…")}</p>
       </>
     );
 
@@ -237,22 +238,22 @@ function AnalysisQueryPage() {
   return (
     <>
       {back}
-      <PageHeader title="Analysis record" description={srcIds.map(sourceName).join(", ")}
+      <PageHeader title={tr("Analysis record")} description={srcIds.map(sourceName).join(", ")}
         actions={
           <>
             <RunStatusBadge run={focus} />
             {live ? (
               <Button size="sm" variant="outline" onClick={() => void stop(focus.id)} disabled={focus.status === "stop-requested"}>
-                <Square /> Stop
+                <Square /> {tr("Stop")}
               </Button>
             ) : (
               <>
                 {canResume(focus) && (
                   <Button size="sm" onClick={() => void resume(focus.id)} disabled={!modelOk}>
-                    <Play /> Resume
+                    <Play /> {tr("Resume")}
                   </Button>
                 )}
-                <Button size="sm" variant="ghost" onClick={() => void removeAll()} aria-label="Delete analysis">
+                <Button size="sm" variant="ghost" onClick={() => void removeAll()} aria-label={tr("Delete analysis")}>
                   <Trash2 />
                 </Button>
               </>
@@ -268,7 +269,7 @@ function AnalysisQueryPage() {
         )}
         <CardContent className="space-y-3 p-6">
           <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Query</p>
+            <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{tr("Query")}</p>
             <p className="text-base font-semibold text-foreground">{anchor.criteria}</p>
           </div>
           <div className="flex items-center justify-between text-sm">
@@ -277,38 +278,38 @@ function AnalysisQueryPage() {
           </div>
           <Progress value={percent} />
           <div className="grid gap-2 text-xs text-muted-foreground tabular sm:grid-cols-3 lg:grid-cols-6">
-            <span>{p.people ?? 0} people total</span>
-            <span>{p.excluded ?? 0} already in Leads (skipped)</span>
-            <span>{p.reused ?? 0} already checked</span>
-            <span>{p.trivial ?? 0} empty comments</span>
+            <span>{p.people ?? 0} {tr("people total")}</span>
+            <span>{p.excluded ?? 0} {tr("already in Leads (skipped)")}</span>
+            <span>{p.reused ?? 0} {tr("already checked")}</span>
+            <span>{p.trivial ?? 0} {tr("empty comments")}</span>
             {p.toCheck !== undefined ? (
-              <span>{p.unrelated ?? 0} unrelated (skipped)</span>
+              <span>{p.unrelated ?? 0} {tr("unrelated (skipped)")}</span>
             ) : (
-              <span>{p.screened ?? 0} screened</span>
+              <span>{p.screened ?? 0} {tr("screened")}</span>
             )}
-            <span>{p.judged ?? 0} checked by AI</span>
+            <span>{p.judged ?? 0} {tr("checked by AI")}</span>
           </div>
-          {(p.failed ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.failed} AI errors{p.lastError ? ` · last: ${p.lastError}` : ""}</p>}
+          {(p.failed ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.failed} {tr("AI errors")}{p.lastError ? ` · last: ${p.lastError}` : ""}</p>}
           {focus.status === "failed" && focus.error && <p className="text-sm text-destructive">{focus.error}</p>}
           {!live && canResume(focus) && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
-              <span>Before resuming: stop after how many matches? (<b className="tabular">{focus.matchCount}</b> found so far)</span>
-              <Input type="number" min={1} value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder="empty = all data" className="h-8 w-36 tabular" />
-              <span className="text-xs text-muted-foreground">Once this many matches are found, the analysis will stop and complete on its own.</span>
+              <span>{tr("Before resuming: stop after how many matches? (")}<b className="tabular">{focus.matchCount}</b> {tr("found so far)")}</span>
+              <Input type="number" min={1} value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder={tr("empty = all data")} className="h-8 w-36 tabular" />
+              <span className="text-xs text-muted-foreground">{tr("Once this many matches are found, the analysis will stop and complete on its own.")}</span>
             </div>
           )}
           {liveAttempt && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
-              <span><b className="tabular">{liveAttempt.matchCount}</b> matches found so far.</span>
+              <span><b className="tabular">{liveAttempt.matchCount}</b> {tr("matches found so far.")}</span>
               {(liveAttempt.progress.stopAt ?? 0) > 0 ? (
-                <Badge variant="accent">Limit: will stop at {liveAttempt.progress.stopAt} matches</Badge>
+                <Badge variant="accent">{tr("Limit: will stop at")} {liveAttempt.progress.stopAt} {tr("matches")}</Badge>
               ) : (
-                <span className="text-muted-foreground">No limit — all data will be checked.</span>
+                <span className="text-muted-foreground">{tr("No limit — all data will be checked.")}</span>
               )}
-              <span>New limit:</span>
+              <span>{tr("New limit:")}</span>
               <Input type="number" min={1} value={shrinkTo} onChange={(e) => setShrinkTo(e.target.value)} placeholder={`e.g. ${liveAttempt.matchCount + 5}`} className="h-8 w-28 tabular" />
-              <Button size="sm" variant="outline" onClick={() => void shrink()} disabled={!shrinkTo}>Set</Button>
-              <span className="text-xs text-muted-foreground">Once this many matches are found, the analysis will stop and complete on its own; the remaining people will not be checked.</span>
+              <Button size="sm" variant="outline" onClick={() => void shrink()} disabled={!shrinkTo}>{tr("Set")}</Button>
+              <span className="text-xs text-muted-foreground">{tr("Once this many matches are found, the analysis will stop and complete on its own; the remaining people will not be checked.")}</span>
             </div>
           )}
         </CardContent>
@@ -317,23 +318,23 @@ function AnalysisQueryPage() {
       {focusRun && ranked.length > 0 && (
         <div className="mt-6 space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="mr-2 text-lg font-bold text-foreground">Results</h2>
-            <Badge variant="success"><Sparkles className="size-3" /> {visible.length} people</Badge>
-            <Badge variant="neutral">{visible.filter(inLeads).length} in Leads</Badge>
+            <h2 className="mr-2 text-lg font-bold text-foreground">{tr("Results")}</h2>
+            <Badge variant="success"><Sparkles className="size-3" /> {visible.length} {tr("people")}</Badge>
+            <Badge variant="neutral">{visible.filter(inLeads).length} {tr("in Leads")}</Badge>
             <Button size="sm" variant={onlyNew ? "default" : "outline"} onClick={() => { setOnlyNew(!onlyNew); setPage(0); }}>
-              New today ({newCount})
+              {tr("New today (")}{newCount})
             </Button>
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Select value={sort} onValueChange={(v) => { setSort(v as typeof sort); setPage(0); }}>
-                <SelectTrigger className="w-[160px]" aria-label="Sort results"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="w-[160px]" aria-label={tr("Sort results")}><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="best">Best match</SelectItem>
-                  <SelectItem value="recent">Most recent</SelectItem>
-                  <SelectItem value="new">Newest found</SelectItem>
+                  <SelectItem value="best">{tr("Best match")}</SelectItem>
+                  <SelectItem value="recent">{tr("Most recent")}</SelectItem>
+                  <SelectItem value="new">{tr("Newest found")}</SelectItem>
                 </SelectContent>
               </Select>
-              {notInLeads.length > 0 && <Button variant="outline" size="sm" onClick={addAll}>Add the remaining {notInLeads.length} to Leads too</Button>}
-              <Button asChild variant="link" size="sm"><Link to="/leads">View Leads →</Link></Button>
+              {notInLeads.length > 0 && <Button variant="outline" size="sm" onClick={addAll}>{tr("Add the remaining")} {notInLeads.length} {tr("to Leads too")}</Button>}
+              <Button asChild variant="link" size="sm"><Link to="/leads">{tr("View Leads →")}</Link></Button>
             </div>
           </div>
           <div className="grid gap-3 md:grid-cols-2">
@@ -347,7 +348,7 @@ function AnalysisQueryPage() {
                         {m.name} <ExternalLink className="size-3" />
                       </a>
                       <div className="flex shrink-0 gap-1.5">
-                        {isNew(m) && <Badge variant="success">New</Badge>}
+                        {isNew(m) && <Badge variant="success">{tr("New")}</Badge>}
                         {m.category && <Badge variant="info">{m.category}</Badge>}
                         <Badge variant="outline">{m.role === "poster" ? "Posted" : "Commented"}</Badge>
                         <Badge variant="accent" className="tabular">{m.score}%</Badge>
@@ -357,12 +358,12 @@ function AnalysisQueryPage() {
                     <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{m.quote}”</blockquote>
                     {m.reference && (
                       <details className="rounded-lg border bg-muted/40 p-3 text-sm">
-                        <summary className="cursor-pointer font-semibold text-foreground">Why this person?</summary>
+                        <summary className="cursor-pointer font-semibold text-foreground">{tr("Why this person?")}</summary>
                         <div className="mt-2 space-y-2 text-muted-foreground">
-                          {m.reference.sourceName && <p>From {m.reference.sourceName}</p>}
+                          {m.reference.sourceName && <p>{tr("From")} {m.reference.sourceName}</p>}
                           {m.reference.postText && (
                             <div>
-                              <p className="text-xs font-semibold uppercase tracking-wider">Post</p>
+                              <p className="text-xs font-semibold uppercase tracking-wider">{tr("Post")}</p>
                               <p className="whitespace-pre-wrap text-foreground">{m.reference.postText}</p>
                             </div>
                           )}
@@ -372,7 +373,7 @@ function AnalysisQueryPage() {
                                 {m.reference.itemKind ? `Matched ${m.reference.itemKind}` : "Matched text"}
                               </p>
                               <p className="whitespace-pre-wrap text-foreground">{m.reference.itemText}</p>
-                              {m.reference.parentText && <p className="mt-1 whitespace-pre-wrap">In reply to: {m.reference.parentText}</p>}
+                              {m.reference.parentText && <p className="mt-1 whitespace-pre-wrap">{tr("In reply to:")} {m.reference.parentText}</p>}
                             </div>
                           )}
                           {(m.reference.postUrl || m.postUrl) && (
@@ -385,7 +386,7 @@ function AnalysisQueryPage() {
                     )}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 text-xs text-muted-foreground">
-                        <p>{m.lastActiveAt ? `Last active ${fmtDate(m.lastActiveAt)}` : "Last active unknown"} · {m.activityCount} item{m.activityCount === 1 ? "" : "s"}</p>
+                        <p>{m.lastActiveAt ? `Last active ${fmtDate(m.lastActiveAt)}` : "Last active unknown"} · {m.activityCount} {tr("item")}{m.activityCount === 1 ? "" : "s"}</p>
                         {m.postUrl && (
                           <a href={m.postUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-primary">
                             {m.postTitle || "Post"} <ExternalLink className="size-3" />
@@ -393,17 +394,17 @@ function AnalysisQueryPage() {
                         )}
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
-                        <Button size="sm" variant={labels[m.personKey] === "yes" ? "default" : "outline"} aria-label="Good lead"
+                        <Button size="sm" variant={labels[m.personKey] === "yes" ? "default" : "outline"} aria-label={tr("Good lead")}
                           onClick={() => void decide(m, labels[m.personKey] === "yes" ? "" : "yes")}>
-                          <ThumbsUp /> Good
+                          <ThumbsUp /> {tr("Good")}
                         </Button>
-                        <Button size="sm" variant="outline" aria-label="Not a lead" onClick={() => void decide(m, "no")}>
-                          <ThumbsDown /> Not a lead
+                        <Button size="sm" variant="outline" aria-label={tr("Not a lead")} onClick={() => void decide(m, "no")}>
+                          <ThumbsDown /> {tr("Not a lead")}
                         </Button>
                         {added ? (
-                          <Badge variant="success"><CheckCircle2 className="size-3" /> In Leads</Badge>
+                          <Badge variant="success"><CheckCircle2 className="size-3" /> {tr("In Leads")}</Badge>
                         ) : (
-                          <Button size="sm" onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> Add to Leads</Button>
+                          <Button size="sm" onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> {tr("Add to Leads")}</Button>
                         )}
                       </div>
                     </div>
@@ -414,10 +415,10 @@ function AnalysisQueryPage() {
           </div>
           {shown.length > PAGE_SIZE && (
             <div className="flex items-center justify-between text-sm text-muted-foreground">
-              <span>Page {safePage + 1} / {pages}</span>
+              <span>{tr("Page")} {safePage + 1} / {pages}</span>
               <div className="flex gap-2">
-                <Button size="sm" variant="outline" onClick={() => setPage(safePage - 1)} disabled={safePage === 0}>Previous</Button>
-                <Button size="sm" variant="outline" onClick={() => setPage(safePage + 1)} disabled={safePage >= pages - 1}>Next</Button>
+                <Button size="sm" variant="outline" onClick={() => setPage(safePage - 1)} disabled={safePage === 0}>{tr("Previous")}</Button>
+                <Button size="sm" variant="outline" onClick={() => setPage(safePage + 1)} disabled={safePage >= pages - 1}>{tr("Next")}</Button>
               </div>
             </div>
           )}
@@ -426,7 +427,7 @@ function AnalysisQueryPage() {
 
       {!live && ranked.length === 0 && (
         <div className="mt-6">
-          <EmptyState title="No matching person found yet">Resume, or write the query a bit broader and run a new analysis.</EmptyState>
+          <EmptyState title={tr("No matching person found yet")}>{tr("Resume, or write the query a bit broader and run a new analysis.")}</EmptyState>
         </div>
       )}
     </>

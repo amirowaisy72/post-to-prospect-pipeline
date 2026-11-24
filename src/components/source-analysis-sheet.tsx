@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { sourceAnalysis, type SourceAnalysis } from "@/lib/analysis-client";
 import { fmtDate } from "@/lib/format";
+import { translate as tr } from "@/lib/i18n";
 
 /** Side panel: everything AI Analysis knows about ONE group/page. */
 export function SourceAnalysisSheet({
@@ -42,12 +43,12 @@ export function SourceAnalysisSheet({
       <SheetContent side="left" className="w-full overflow-y-auto sm:max-w-lg">
         <SheetHeader>
           <SheetTitle className="text-xl">{source?.name || "Source"}</SheetTitle>
-          <SheetDescription>The full AI Analysis record for this group/page.</SheetDescription>
+          <SheetDescription>{tr("The full AI Analysis record for this group/page.")}</SheetDescription>
         </SheetHeader>
 
         {!data && !error && (
           <p className="mt-6 flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" /> Calculating…
+            <Loader2 className="size-4 animate-spin" /> {tr("Calculating…")}
           </p>
         )}
         {error && <p className="mt-6 text-sm text-destructive">{error}</p>}
@@ -55,23 +56,23 @@ export function SourceAnalysisSheet({
         {data && (
           <div className="mt-6 space-y-6">
             <section className="grid grid-cols-2 gap-3 text-sm">
-              <Box label="Posts" value={data.posts} />
-              <Box label="Comments + replies" value={data.comments + data.replies} />
-              <Box label="Total people (readable)" value={data.checkable} />
-              <Box label="Checked by AI" value={data.checked} tone="ok" />
-              <Box label="Not checked yet" value={data.unchecked} tone={data.unchecked > 0 ? "warn" : "ok"} wide />
+              <Box label={tr("Posts")} value={data.posts} />
+              <Box label={tr("Comments + replies")} value={data.comments + data.replies} />
+              <Box label={tr("Total people (readable)")} value={data.checkable} />
+              <Box label={tr("Checked by AI")} value={data.checked} tone="ok" />
+              <Box label={tr("Not checked yet")} value={data.unchecked} tone={data.unchecked > 0 ? "warn" : "ok"} wide />
             </section>
             <p className="text-xs text-muted-foreground">
-              “Not checked yet” are the people the AI hasn't read in any query so far, e.g. people from newly scraped posts.
+              {tr("“Not checked yet” are the people the AI hasn't read in any query so far, e.g. people from newly scraped posts.")}
             </p>
 
             <section>
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Queries run on this ({data.runs.length})
+                {tr("Queries run on this (")}{data.runs.length})
               </h3>
               {data.runs.length === 0 ? (
                 <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
-                  No query has run on this yet. Start one from the AI Analysis page.
+                  {tr("No query has run on this yet. Start one from the AI Analysis page.")}
                 </p>
               ) : (
                 <ul className="space-y-3">
@@ -80,13 +81,13 @@ export function SourceAnalysisSheet({
                       <p className="font-medium text-foreground">{r.criteria}</p>
                       <div className="flex flex-wrap items-center gap-2">
                         <RunStatusBadge run={r} />
-                        <Badge variant="outline" className="tabular">{r.matchesHere} matches from here</Badge>
+                        <Badge variant="outline" className="tabular">{r.matchesHere} {tr("matches from here")}</Badge>
                       </div>
                       <p className="text-xs text-muted-foreground tabular">
-                        {r.checkedHere} people checked · {r.pendingHere} remaining (for this query) · {r.provider === "ollama" ? "Ollama" : "Gemini"} {r.model} · {fmtDate(r.createdAt)}
+                        {r.checkedHere} {tr("people checked ·")} {r.pendingHere} {tr("remaining (for this query) ·")} {r.provider === "ollama" ? "Ollama" : "Gemini"} {r.model} · {fmtDate(r.createdAt)}
                       </p>
                       <Button asChild size="sm" variant="outline">
-                        <Link to="/analysis/$runId" params={{ runId: r.id }}>View result</Link>
+                        <Link to="/analysis/$runId" params={{ runId: r.id }}>{tr("View result")}</Link>
                       </Button>
                     </li>
                   ))}

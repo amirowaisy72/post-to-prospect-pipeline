@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { isJobLive, listJobs, stopJob, type AgentJob } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 /**
  * Polls the agent's /jobs. Returns the job that is running now (or
@@ -99,9 +100,9 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
               ? `${job.newPosts} new posts saved`
               : ""}
         </span>
-        {queued && <span className="text-muted-foreground">· waiting in the queue</span>}
+        {queued && <span className="text-muted-foreground">{tr("· waiting in the queue")}</span>}
         {stopping && !queued && (
-          <span className="text-amber-600">· will stop after the current post finishes…</span>
+          <span className="text-amber-600">{tr("· will stop after the current post finishes…")}</span>
         )}
       </div>
       <Button variant="outline" size="sm" disabled={stopping} onClick={onStop}>

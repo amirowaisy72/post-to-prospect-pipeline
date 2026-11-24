@@ -30,6 +30,7 @@ import {
 } from "@/lib/sourcing-client";
 import { useT } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 export function SourcesPanel() {
   const { state } = useStore();
@@ -81,7 +82,7 @@ export function SourcesPanel() {
     const u = unchecked[s.id];
     if (!u) return <span className="text-xs text-muted-foreground">…</span>;
     return (
-      <button type="button" onClick={() => setPanelFor(s)} title="View AI Analysis record">
+      <button type="button" onClick={() => setPanelFor(s)} title={tr("View AI Analysis record")}>
         <Badge variant={u.unchecked > 0 ? "warning" : "success"}>
           {u.unchecked > 0 ? `${u.unchecked} people unchecked` : "No new data"}
         </Badge>
@@ -93,9 +94,9 @@ export function SourcesPanel() {
     <Card className="shadow-card">
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:space-y-0">
         <div>
-          <CardTitle className="text-base">Sources</CardTitle>
+          <CardTitle className="text-base">{tr("Sources")}</CardTitle>
           <CardDescription>
-            Groups and pages the agent found or you added. Click a scraped count to see its posts.
+            {tr("Groups and pages the agent found or you added. Click a scraped count to see its posts.")}
           </CardDescription>
         </div>
         <div className="flex flex-col items-end gap-2 sm:flex-row sm:items-start">
@@ -108,12 +109,12 @@ export function SourcesPanel() {
       <CardContent className="px-0">
         {!accountId && (
           <div className="mx-6 mb-4 rounded-md border px-3 py-2 text-sm text-muted-foreground">
-            No account yet — <Link to="/accounts" className="font-medium text-primary hover:underline">create an account</Link> first.
+            {tr("No account yet —")} <Link to="/accounts" className="font-medium text-primary hover:underline">{tr("create an account")}</Link> {tr("first.")}
           </div>
         )}
         {!online && (
           <div className="mx-6 mb-4 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
-            The agent is not running — start run-agent.bat.
+            {tr("The agent is not running — start run-agent.bat.")}
           </div>
         )}
         <JobBanner job={job} />
@@ -126,29 +127,29 @@ export function SourcesPanel() {
         )}
         {loaded && sources.length === 0 ? (
           <div className="px-6">
-            <EmptyState title="No sources yet">
-              Click “Add Source”: enter a topic, how many you want, and pick a group/page — the agent will find them itself.
+            <EmptyState title={tr("No sources yet")}>
+              {tr("Click “Add Source”: enter a topic, how many you want, and pick a group/page — the agent will find them itself.")}
             </EmptyState>
           </div>
         ) : (
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="pl-6">Name</TableHead>
-                <TableHead>Type</TableHead>
-                <TableHead className="text-right">Members</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Last scraped</TableHead>
-                <TableHead className="text-right">Scraped</TableHead>
-                <TableHead>AI check</TableHead>
-                <TableHead className="pr-6">Actions</TableHead>
+                <TableHead className="pl-6">{tr("Name")}</TableHead>
+                <TableHead>{tr("Type")}</TableHead>
+                <TableHead className="text-right">{tr("Members")}</TableHead>
+                <TableHead>{tr("Status")}</TableHead>
+                <TableHead>{tr("Last scraped")}</TableHead>
+                <TableHead className="text-right">{tr("Scraped")}</TableHead>
+                <TableHead>{tr("AI check")}</TableHead>
+                <TableHead className="pr-6">{tr("Actions")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {sources.map((s) => (
                 <TableRow key={s.id}>
                   <TableCell className="pl-6">
-                    <button type="button" onClick={() => setPanelFor(s)} className="text-left font-semibold text-foreground hover:text-primary" title="View AI Analysis record">
+                    <button type="button" onClick={() => setPanelFor(s)} className="text-left font-semibold text-foreground hover:text-primary" title={tr("View AI Analysis record")}>
                       {s.name || "(no name)"}
                     </button>
                     {s.url && (
@@ -169,9 +170,9 @@ export function SourcesPanel() {
                         to="/data-sourcing/$sourceId"
                         params={{ sourceId: s.id }}
                         className="font-medium text-primary hover:underline"
-                        title="View scraped posts"
+                        title={tr("View scraped posts")}
                       >
-                        {s.postCount} post{s.postCount === 1 ? "" : "s"}
+                        {s.postCount} {tr("post")}{s.postCount === 1 ? "" : "s"}
                       </Link>
                     ) : (
                       <span className="text-muted-foreground">0</span>
@@ -248,12 +249,12 @@ function RejectedList({
     <div className="mx-6 mb-4 rounded-md border">
       <div className="flex items-center justify-between border-b px-3 py-2 text-sm">
         <div>
-          <span className="font-medium">Skipped by the agent ({items.length})</span>
+          <span className="font-medium">{tr("Skipped by the agent (")}{items.length})</span>
           <span className="ml-2 text-muted-foreground">
-            These are only temporary — they disappear on page refresh.
+            {tr("These are only temporary — they disappear on page refresh.")}
           </span>
         </div>
-        <Button size="sm" variant="ghost" onClick={onClose}>Hide</Button>
+        <Button size="sm" variant="ghost" onClick={onClose}>{tr("Hide")}</Button>
       </div>
       <div className="max-h-72 divide-y overflow-y-auto">
         {items.map((r) => (
@@ -265,7 +266,7 @@ function RejectedList({
               </a>
               <div className="text-xs text-amber-600">{r.why}</div>
             </div>
-            <Button size="sm" variant="outline" onClick={() => void add(r)}>Add to list</Button>
+            <Button size="sm" variant="outline" onClick={() => void add(r)}>{tr("Add to list")}</Button>
           </div>
         ))}
       </div>
@@ -316,14 +317,14 @@ function RowActions({
   };
   return (
     <div className="flex gap-1.5">
-      <Button size="sm" disabled={disabled} onClick={onScrap} title="Scrape more posts from this source">
-        Scrap
+      <Button size="sm" disabled={disabled} onClick={onScrap} title={tr("Scrape more posts from this source")}>
+        {tr("Scrap")}
       </Button>
       <Button
         variant={armed ? "destructive" : "outline"}
         size="sm"
         disabled={disabled || busy}
-        title="Leaves/unfollows on Facebook and removes the record"
+        title={tr("Leaves/unfollows on Facebook and removes the record")}
         onClick={onDelete}
       >
         {busy ? "Deleting…" : armed ? (failed ? "Force delete?" : "Confirm delete?") : "Delete"}
@@ -366,18 +367,18 @@ function ScrapeDialog({
     <Dialog open={!!source} onOpenChange={(o) => !o && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Scrap posts</DialogTitle>
+          <DialogTitle>{tr("Scrap posts")}</DialogTitle>
           <DialogDescription>
-            {source?.name} — how many new posts should be scraped? Posts already saved won't come again.
+            {source?.name} {tr("— how many new posts should be scraped? Posts already saved won't come again.")}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-1.5">
-          <Label htmlFor="scrap-n">New posts (max)</Label>
+          <Label htmlFor="scrap-n">{tr("New posts (max)")}</Label>
           <Input id="scrap-n" type="number" min={1} max={200} value={limit} onChange={(e) => setLimit(e.target.value)} />
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button onClick={go} disabled={busy}>Start scraping</Button>
+          <Button variant="outline" onClick={onClose}>{tr("Cancel")}</Button>
+          <Button onClick={go} disabled={busy}>{tr("Start scraping")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -413,12 +414,12 @@ function AddSourceDialog({
   const submitAgent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!topic.trim()) {
-      toast.error("Enter a topic / category (e.g. stock market Pakistan).");
+      toast.error(tr("Enter a topic / category (e.g. stock market Pakistan)."));
       return;
     }
     const n = Math.floor(Number(qty));
     if (!Number.isFinite(n) || n < 1 || n > 50) {
-      toast.error("Quantity must be between 1 and 50.");
+      toast.error(tr("Quantity must be between 1 and 50."));
       return;
     }
     setBusy(true);
@@ -438,7 +439,7 @@ function AddSourceDialog({
       toast.error(r.error);
       return;
     }
-    toast.success("The agent started the search");
+    toast.success(tr("The agent started the search"));
     onOpenChange(false);
     onStarted();
   };
@@ -447,7 +448,7 @@ function AddSourceDialog({
     e.preventDefault();
     const count = Number(members);
     if (!name.trim() || !url.trim() || members.trim() === "" || !Number.isInteger(count) || count < 0) {
-      toast.error("Name, link, and members (a whole number) are required.");
+      toast.error(tr("Name, link, and members (a whole number) are required."));
       return;
     }
     setBusy(true);
@@ -469,33 +470,33 @@ function AddSourceDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Add source</DialogTitle>
+          <DialogTitle>{tr("Add source")}</DialogTitle>
           <DialogDescription>
-            Let the agent find them, or add your own group/page.
+            {tr("Let the agent find them, or add your own group/page.")}
           </DialogDescription>
         </DialogHeader>
         <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)}>
           <TabsList>
-            <TabsTrigger value="agent">Find with the agent</TabsTrigger>
-            <TabsTrigger value="manual">Add it yourself</TabsTrigger>
+            <TabsTrigger value="agent">{tr("Find with the agent")}</TabsTrigger>
+            <TabsTrigger value="manual">{tr("Add it yourself")}</TabsTrigger>
           </TabsList>
         </Tabs>
         {mode === "agent" ? (
           <form onSubmit={submitAgent} className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="src-topic">Category / topic</Label>
-              <Input id="src-topic" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="e.g. stock market Pakistan" />
+              <Label htmlFor="src-topic">{tr("Category / topic")}</Label>
+              <Input id="src-topic" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={tr("e.g. stock market Pakistan")} />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="src-country">Country (optional)</Label>
-              <Input id="src-country" value={country} onChange={(e) => setCountry(e.target.value)} placeholder="e.g. Pakistan — leave empty for a general search" />
+              <Label htmlFor="src-country">{tr("Country (optional)")}</Label>
+              <Input id="src-country" value={country} onChange={(e) => setCountry(e.target.value)} placeholder={tr("e.g. Pakistan — leave empty for a general search")} />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="src-qty">How many (1–50)</Label>
+              <Label htmlFor="src-qty">{tr("How many (1–50)")}</Label>
               <Input id="src-qty" type="number" min={1} max={50} value={qty} onChange={(e) => setQty(e.target.value)} />
             </div>
             <div className="space-y-1.5">
-              <Label>What to look for</Label>
+              <Label>{tr("What to look for")}</Label>
               <div className="flex flex-wrap gap-4 text-sm">
                 {(["group", "page", "both"] as const).map((k) => (
                   <label key={k} className="flex items-center gap-1.5">
@@ -506,48 +507,47 @@ function AddSourceDialog({
               </div>
             </div>
             <div className="space-y-1.5">
-              <Label>When found</Label>
+              <Label>{tr("When found")}</Label>
               <div className="space-y-1 text-sm">
                 <label className="flex items-center gap-1.5">
                   <input type="radio" name="src-join" checked={join} onChange={() => setJoin(true)} />
-                  Join groups / follow pages (and save in records)
+                  {tr("Join groups / follow pages (and save in records)")}
                 </label>
                 <label className="flex items-center gap-1.5">
                   <input type="radio" name="src-join" checked={!join} onChange={() => setJoin(false)} />
-                  Only save in records (no join/follow)
+                  {tr("Only save in records (no join/follow)")}
                 </label>
               </div>
             </div>
             <label className="flex items-center gap-1.5 text-sm">
               <input type="checkbox" checked={recheck} onChange={(e) => setRecheck(e.target.checked)} />
-              Re-check groups rejected in the last 14 days
+              {tr("Re-check groups rejected in the last 14 days")}
             </label>
             <p className="text-xs text-muted-foreground">
-              The agent judges each group/page from several of its posts, checking whether comments/replies are really coming in
-              (not just the first post). Min comments {state.settings.sourcing.minComments}, min members {state.settings.sourcing.minMembers} (from Configurations).
+              {tr("The agent judges each group/page from several of its posts, checking whether comments/replies are really coming in (not just the first post). Min comments")} {state.settings.sourcing.minComments}{tr(", min members")} {state.settings.sourcing.minMembers} {tr("(from Configurations).")}
             </p>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-              <Button type="submit" disabled={!accountId || busy}>Start search</Button>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{tr("Cancel")}</Button>
+              <Button type="submit" disabled={!accountId || busy}>{tr("Start search")}</Button>
             </DialogFooter>
           </form>
         ) : (
           <form onSubmit={submitManual} className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="m-name">Name</Label>
+              <Label htmlFor="m-name">{tr("Name")}</Label>
               <Input id="m-name" value={name} onChange={(e) => setName(e.target.value)} />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="m-url">Link</Label>
-              <Input id="m-url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://www.facebook.com/groups/…" />
+              <Label htmlFor="m-url">{tr("Link")}</Label>
+              <Input id="m-url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder={tr("https://www.facebook.com/groups/…")} />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="m-members">Members</Label>
+              <Label htmlFor="m-members">{tr("Members")}</Label>
               <Input id="m-members" type="number" min={0} value={members} onChange={(e) => setMembers(e.target.value)} />
             </div>
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-              <Button type="submit" disabled={!accountId || busy}>Add source</Button>
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{tr("Cancel")}</Button>
+              <Button type="submit" disabled={!accountId || busy}>{tr("Add source")}</Button>
             </DialogFooter>
           </form>
         )}

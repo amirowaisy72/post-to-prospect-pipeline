@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 interface HelpRequest {
     kind: "pin" | "stuck";
@@ -71,7 +72,7 @@ export function AgentHelpCard() {
         <Card className="mb-6 border-primary/50 bg-accent/60 shadow-card">
             <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
-                    {isPin ? <KeyRound /> : <LifeBuoy />} The agent needs your help
+                    {isPin ? <KeyRound /> : <LifeBuoy />} {tr("The agent needs your help")}
                 </CardTitle>
                 <CardDescription>{help.message}</CardDescription>
             </CardHeader>
@@ -83,7 +84,7 @@ export function AgentHelpCard() {
                             inputMode="numeric"
                             autoComplete="off"
                             maxLength={8}
-                            placeholder="Messenger PIN"
+                            placeholder={tr("Messenger PIN")}
                             value={pin}
                             onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
                             className="w-44 font-mono"
@@ -99,7 +100,7 @@ export function AgentHelpCard() {
                 {!isPin && (
                     <img
                         src={`${base}/agent/help/screenshot?t=${encodeURIComponent(help.since)}`}
-                        alt="This is what the agent sees"
+                        alt={tr("This is what the agent sees")}
                         className="max-h-64 rounded-lg border"
                     />
                 )}

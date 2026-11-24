@@ -2,6 +2,7 @@ import { Outlet, createFileRoute, useChildMatches } from "@tanstack/react-router
 
 import { PageHeader } from "@/components/page-header";
 import { SourcesPanel } from "@/components/sourcing-panel";
+import { translate as tr } from "@/lib/i18n";
 
 export const Route = createFileRoute("/data-sourcing")({
   head: () => ({
@@ -26,8 +27,8 @@ function DataSourcingPage() {
   return (
     <>
       <PageHeader
-        title="Data Sourcing"
-        description="Groups and pages found by the agent, and the posts scraped from them."
+        title={tr("Data Sourcing")}
+        description={tr("Groups and pages found by the agent, and the posts scraped from them.")}
       />
       <div className="space-y-6">
         <SourcesPanel />

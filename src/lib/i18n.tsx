@@ -1,7 +1,7 @@
 /**
  * The ONE translation layer. The UI has exactly two languages:
- * English (default) and Chinese. English text is the key, so adding
- * `t("Some text")` in a component is enough; the Chinese table lives in
+ * English (default) and Chinese. English text is the key, so adding a
+ * call to the translate function in a component is enough; the Chinese table lives in
  * i18n-zh.ts. A missing Chinese entry falls back to English (never a
  * blank). `{name}` placeholders are filled from the second argument.
  * The choice is remembered in this browser only.
@@ -75,5 +75,5 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
 }
 
 export const useLang = () => useContext(LangContext);
-/** `const t = useT(); t("Save")` */
+/** In a component: `const t = useT()`, then call t with the English text. */
 export const useT = () => useContext(LangContext).t;

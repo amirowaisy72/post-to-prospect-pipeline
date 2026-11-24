@@ -14,6 +14,7 @@ import { accountStats } from "@/lib/leadhunter-service";
 import { fmtDate } from "@/lib/format";
 import { useStore } from "@/lib/store";
 import type { AccountStatus } from "@/lib/types";
+import { translate as tr } from "@/lib/i18n";
 
 export const Route = createFileRoute("/accounts")({
   head: () => ({
@@ -50,37 +51,35 @@ function AccountsPage() {
   return (
     <>
       <PageHeader
-        title="Accounts"
-        description="Each account owns its own sources, collected posts and leads. Switch accounts from the top bar."
+        title={tr("Accounts")}
+        description={tr("Each account owns its own sources, collected posts and leads. Switch accounts from the top bar.")}
       />
 
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="h-fit shadow-card">
           <CardHeader>
-            <CardTitle className="text-base">New account</CardTitle>
-            <CardDescription>Add as many as you need.</CardDescription>
+            <CardTitle className="text-base">{tr("New account")}</CardTitle>
+            <CardDescription>{tr("Add as many as you need.")}</CardDescription>
           </CardHeader>
           <CardContent>
             <form onSubmit={submit} className="space-y-4">
               <div className="space-y-1.5">
-                <Label htmlFor="acc-name">Account name</Label>
-                <Input id="acc-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Sara — Outreach" />
+                <Label htmlFor="acc-name">{tr("Account name")}</Label>
+                <Input id="acc-name" value={name} onChange={(e) => setName(e.target.value)} placeholder={tr("e.g. Sara — Outreach")} />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="acc-fb">Facebook profile name</Label>
-                <Input id="acc-fb" value={facebookName} onChange={(e) => setFacebookName(e.target.value)} placeholder="e.g. Sara Malik" />
+                <Label htmlFor="acc-fb">{tr("Facebook profile name")}</Label>
+                <Input id="acc-fb" value={facebookName} onChange={(e) => setFacebookName(e.target.value)} placeholder={tr("e.g. Sara Malik")} />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="acc-fb-created">Facebook account created</Label>
+                <Label htmlFor="acc-fb-created">{tr("Facebook account created")}</Label>
                 <Input id="acc-fb-created" type="date" value={facebookCreatedAt} onChange={(e) => setFacebookCreatedAt(e.target.value)} />
                 <p className="text-xs text-muted-foreground">
-                  When the Facebook account itself was created — sets the daily chat limit
-                  (under 3 days: none, week 1: 12/day, week 2: 25/day, then 45/day).
-                  Leave blank to use the date this account was added here.
+                  {tr("When the Facebook account itself was created — sets the daily chat limit (under 3 days: none, week 1: 12/day, week 2: 25/day, then 45/day). Leave blank to use the date this account was added here.")}
                 </p>
               </div>
               <Button type="submit" className="w-full" disabled={!name.trim() || !facebookName.trim()}>
-                <Plus /> Create account
+                <Plus /> {tr("Create account")}
               </Button>
             </form>
           </CardContent>
@@ -88,25 +87,25 @@ function AccountsPage() {
 
         <Card className="shadow-card lg:col-span-2">
           <CardHeader>
-            <CardTitle className="text-base">All accounts ({state.accounts.length})</CardTitle>
+            <CardTitle className="text-base">{tr("All accounts (")}{state.accounts.length})</CardTitle>
           </CardHeader>
           <CardContent className="px-0">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead className="pl-6">Account</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead className="text-right">Sources</TableHead>
-                  <TableHead className="text-right">Posts</TableHead>
-                  <TableHead className="text-right">Leads</TableHead>
-                  <TableHead className="pr-6 text-right">Actions</TableHead>
+                  <TableHead className="pl-6">{tr("Account")}</TableHead>
+                  <TableHead>{tr("Status")}</TableHead>
+                  <TableHead className="text-right">{tr("Sources")}</TableHead>
+                  <TableHead className="text-right">{tr("Posts")}</TableHead>
+                  <TableHead className="text-right">{tr("Leads")}</TableHead>
+                  <TableHead className="pr-6 text-right">{tr("Actions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {state.accounts.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="pl-6 py-6 text-sm text-muted-foreground">
-                      No accounts yet — create your first account on the left.
+                      {tr("No accounts yet — create your first account on the left.")}
                     </TableCell>
                   </TableRow>
                 ) : (
@@ -123,12 +122,12 @@ function AccountsPage() {
                           {a.name}
                           {isDefault && (
                             <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-primary">
-                              <Star className="size-3 fill-current" /> Default
+                              <Star className="size-3 fill-current" /> {tr("Default")}
                             </span>
                           )}
                         </div>
                         <div className="text-xs text-muted-foreground">
-                          {a.facebookName} · since {fmtDate(a.createdAt).split(",")[0]}
+                          {a.facebookName} {tr("· since")} {fmtDate(a.createdAt).split(",")[0]}
                           {a.facebookCreatedAt ? ` · FB since ${a.facebookCreatedAt}` : ""}
                         </div>
                       </TableCell>
@@ -140,9 +139,9 @@ function AccountsPage() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="active">Active</SelectItem>
-                              <SelectItem value="paused">Paused</SelectItem>
-                              <SelectItem value="blocked">Blocked</SelectItem>
+                              <SelectItem value="active">{tr("Active")}</SelectItem>
+                              <SelectItem value="paused">{tr("Paused")}</SelectItem>
+                              <SelectItem value="blocked">{tr("Blocked")}</SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
@@ -161,13 +160,13 @@ function AccountsPage() {
                               setEditingDate(a.facebookCreatedAt ?? "");
                             }}
                           >
-                            Edit date
+                            {tr("Edit date")}
                           </Button>
                           <Button size="sm" variant={isActive ? "secondary" : "outline"} disabled={isActive} onClick={() => setActiveAccount(a.id)}>
                             {isActive ? "Active" : "Switch"}
                           </Button>
                           <Button size="sm" variant="ghost" disabled={isDefault} onClick={() => setDefaultAccount(a.id)}>
-                            Set default
+                            {tr("Set default")}
                           </Button>
                         </div>
                       </TableCell>
@@ -177,7 +176,7 @@ function AccountsPage() {
                         <TableCell colSpan={6} className="bg-accent/30 pl-6">
                           <div className="flex flex-wrap items-end gap-3 py-1">
                             <div className="space-y-1.5">
-                              <Label htmlFor={`edit-fb-created-${a.id}`}>Facebook account created</Label>
+                              <Label htmlFor={`edit-fb-created-${a.id}`}>{tr("Facebook account created")}</Label>
                               <Input
                                 id={`edit-fb-created-${a.id}`}
                                 type="date"
@@ -194,13 +193,13 @@ function AccountsPage() {
                                 }
                               }}
                             >
-                              Save date
+                              {tr("Save date")}
                             </Button>
                             <Button size="sm" variant="ghost" onClick={() => setEditingAccountId(null)}>
-                              Cancel
+                              {tr("Cancel")}
                             </Button>
                             <p className="w-full text-xs text-muted-foreground">
-                              Sets the daily chat limit (under 3 days: none, week 1: 12/day, week 2: 25/day, then 45/day).
+                              {tr("Sets the daily chat limit (under 3 days: none, week 1: 12/day, week 2: 25/day, then 45/day).")}
                             </p>
                           </div>
                         </TableCell>

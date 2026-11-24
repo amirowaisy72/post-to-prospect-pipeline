@@ -9,7 +9,7 @@ import {
   Scripts,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import { useEffect, type ReactNode } from "react";
+import { Fragment, useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
@@ -17,7 +17,7 @@ import { AppHeader } from "@/components/app-header";
 import { AppSidebar } from "@/components/app-sidebar";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { Toaster } from "@/components/ui/sonner";
-import { LanguageProvider } from "@/lib/i18n";
+import { LanguageProvider, useLang } from "@/lib/i18n";
 import { StoreProvider, useStore } from "@/lib/store";
 import { ThemeProvider } from "@/lib/theme";
 
@@ -152,6 +152,13 @@ function AppContent() {
   return <Outlet />;
 }
 
+/** Pages translate through tr() at render time; changing the language
+ * re-renders the whole UI once (the app data in the store is kept). */
+function LangKeyed({ children }: { children: ReactNode }) {
+  const { lang } = useLang();
+  return <Fragment key={lang}>{children}</Fragment>;
+}
+
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   // The Inbox is a full-height chat app: the page itself never scrolls
@@ -164,6 +171,7 @@ function RootComponent() {
       <LanguageProvider>
       <StoreProvider>
         <ThemeProvider>
+          <LangKeyed>
           <SidebarProvider>
           <div className="flex min-h-screen w-full">
             <AppSidebar />
@@ -181,6 +189,7 @@ function RootComponent() {
             </SidebarInset>
           </div>
           </SidebarProvider>
+          </LangKeyed>
         </ThemeProvider>
         <Toaster richColors position="top-right" />
       </StoreProvider>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 interface S {
     threadId: string;
@@ -40,7 +41,7 @@ export function AgentSchedulesCard() {
                     key={s.threadId}
                     className="rounded-full border border-primary/40 bg-card px-3 py-1 text-xs font-medium"
                 >
-                    🕒 {s.name}: follow-up on {new Date(s.dueAt.replace(" ", "T")).toLocaleString()}
+                    🕒 {s.name}{tr(": follow-up on")} {new Date(s.dueAt.replace(" ", "T")).toLocaleString()}
                 </span>
             ))}
         </div>

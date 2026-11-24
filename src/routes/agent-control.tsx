@@ -31,6 +31,7 @@ import {
   sendStatusCaption,
 } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 export const Route = createFileRoute("/agent-control")({
   component: AgentControl,
@@ -255,8 +256,8 @@ function AgentControl() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Agent Control"
-        description="The agent's status, session, and browser — everything from here. Anything the controls can't do is written clearly below."
+        title={tr("Agent Control")}
+        description={tr("The agent's status, session, and browser — everything from here. Anything the controls can't do is written clearly below.")}
       />
 
       <AgentHelpCard />
@@ -265,31 +266,31 @@ function AgentControl() {
       <Card className="shadow-card">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Bot /> Agent status
+            <Bot /> {tr("Agent status")}
           </CardTitle>
           <CardDescription>
-            Refreshes every 10 seconds. The status check does not launch a browser — it only reports the status.
+            {tr("Refreshes every 10 seconds. The status check does not launch a browser — it only reports the status.")}
           </CardDescription>
         </CardHeader>
         <CardContent>
           {statusError && !status ? (
-            <EmptyState title="Agent offline">
-              {statusError} Check the agent window (run-agent.bat) — if it is closed, start it again.
+            <EmptyState title={tr("Agent offline")}>
+              {statusError} {tr("Check the agent window (run-agent.bat) — if it is closed, start it again.")}
             </EmptyState>
           ) : !status ? (
-            <EmptyState title="Checking agent…" />
+            <EmptyState title={tr("Checking agent…")} />
           ) : (
             <div>
-              <DiagnosticRow label="Agent">
-                <Badge variant="success">Online</Badge>
+              <DiagnosticRow label={tr("Agent")}>
+                <Badge variant="success">{tr("Online")}</Badge>
               </DiagnosticRow>
-              <DiagnosticRow label="Chrome profile">
+              <DiagnosticRow label={tr("Chrome profile")}>
                 <span className="font-mono text-xs break-all">{status.profile}</span>{" "}
                 <Badge variant={status.profileExists ? "success" : "destructive"}>
                   {status.profileExists ? "exists" : "missing"}
                 </Badge>
               </DiagnosticRow>
-              <DiagnosticRow label="Browser window">
+              <DiagnosticRow label={tr("Browser window")}>
                 {status.headed ? "Headed (visible window)" : "Headless (silent)"} ·{" "}
                 <Badge
                   variant={
@@ -307,20 +308,20 @@ function AgentControl() {
                       : "Not started yet"}
                 </Badge>
               </DiagnosticRow>
-              <DiagnosticRow label="Watching">
+              <DiagnosticRow label={tr("Watching")}>
                 {status.watching ? (
                   <>
-                    <Badge variant="success">On</Badge> · {status.watchedThreads} thread
+                    <Badge variant="success">{tr("On")}</Badge> · {status.watchedThreads} {tr("thread")}
                     {status.watchedThreads === 1 ? "" : "s"}
                   </>
                 ) : (
-                  <Badge variant="neutral">Off</Badge>
+                  <Badge variant="neutral">{tr("Off")}</Badge>
                 )}
               </DiagnosticRow>
-              <DiagnosticRow label="Send in flight">
+              <DiagnosticRow label={tr("Send in flight")}>
                 {status.chatStartBusy ? "Yes — a message is sending" : "No"}
               </DiagnosticRow>
-              <DiagnosticRow label="Session">
+              <DiagnosticRow label={tr("Session")}>
                 {lastCheck ? (
                   <>
                     <Badge variant={sessionBadgeVariant(lastCheck.state)}>
@@ -335,14 +336,14 @@ function AgentControl() {
                               : "Blocked"}
                     </Badge>{" "}
                     <span className="text-xs text-muted-foreground">
-                      last check {fmtAgo(lastCheck.at)}
+                      {tr("last check")} {fmtAgo(lastCheck.at)}
                     </span>
                   </>
                 ) : (
                   "Not checked yet — click Re-check session."
                 )}
               </DiagnosticRow>
-              <DiagnosticRow label="Sends today">
+              <DiagnosticRow label={tr("Sends today")}>
                 {account
                   ? `${status.sendsToday} / ${cap} (cap, ${status.sendsTodayDate})`
                   : `${status.sendsToday} sent — no account selected, so no cap to show.`}
@@ -355,9 +356,9 @@ function AgentControl() {
       {/* Controls */}
       <Card className="shadow-card">
         <CardHeader>
-          <CardTitle className="text-base">Controls</CardTitle>
+          <CardTitle className="text-base">{tr("Controls")}</CardTitle>
           <CardDescription>
-            Fix an empty session here too: first Re-check session, then Relaunch browser, then Re-check again.
+            {tr("Fix an empty session here too: first Re-check session, then Relaunch browser, then Re-check again.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -384,7 +385,7 @@ function AgentControl() {
           </div>
 
           {checkResult && !checkResult.ok && (
-            <p className="text-sm text-destructive">Session check failed: {checkResult.error}</p>
+            <p className="text-sm text-destructive">{tr("Session check failed:")} {checkResult.error}</p>
           )}
           {verdict && (
             <div className="rounded-lg border p-3">
@@ -395,16 +396,13 @@ function AgentControl() {
           {actionNote && <p className="text-sm text-muted-foreground">{actionNote}</p>}
 
           <div className="rounded-lg border border-dashed p-3 text-sm text-muted-foreground">
-            <p className="font-semibold text-foreground">What the UI can NOT do — nothing hidden:</p>
+            <p className="font-semibold text-foreground">{tr("What the UI can NOT do — nothing hidden:")}</p>
             <ul className="mt-1 list-disc space-y-1 pl-5">
               <li>
-                You can't restart the agent process from here — it runs in a separate window
-                (run-agent.bat). Press Ctrl+C in that window, then run run-agent.bat again.
+                {tr("You can't restart the agent process from here — it runs in a separate window (run-agent.bat). Press Ctrl+C in that window, then run run-agent.bat again.")}
               </li>
               <li>
-                Sign in only once: click "Sign in to Facebook" — a Chrome window will open,
-                sign in yourself. The session is saved in the agent's own profile (agent\profiles);
-                no other app's profile is used.
+                {tr("Sign in only once: click \"Sign in to Facebook\" — a Chrome window will open, sign in yourself. The session is saved in the agent's own profile (agent\\profiles); no other app's profile is used.")}
               </li>
             </ul>
           </div>
@@ -415,13 +413,13 @@ function AgentControl() {
       <div className="grid gap-6 lg:grid-cols-2">
         <Card className="shadow-card">
           <CardHeader>
-            <CardTitle className="text-base">Last session check</CardTitle>
-            <CardDescription>Detail — url, body_len, selectors.</CardDescription>
+            <CardTitle className="text-base">{tr("Last session check")}</CardTitle>
+            <CardDescription>{tr("Detail — url, body_len, selectors.")}</CardDescription>
           </CardHeader>
           <CardContent>
             {!lastCheck ? (
-              <EmptyState title="No session check yet">
-                Click Re-check session — the detail will appear here.
+              <EmptyState title={tr("No session check yet")}>
+                {tr("Click Re-check session — the detail will appear here.")}
               </EmptyState>
             ) : (
               <SessionDetail detail={lastCheck.detail} at={lastCheck.at} />
@@ -431,13 +429,13 @@ function AgentControl() {
 
         <Card className="shadow-card">
           <CardHeader>
-            <CardTitle className="text-base">Recent send stages</CardTitle>
-            <CardDescription>The latest status of your messages (the Inbox stages).</CardDescription>
+            <CardTitle className="text-base">{tr("Recent send stages")}</CardTitle>
+            <CardDescription>{tr("The latest status of your messages (the Inbox stages).")}</CardDescription>
           </CardHeader>
           <CardContent>
             {stagedMessages.length === 0 ? (
-              <EmptyState title="No sends with a stage yet">
-                No message has been sent yet, or its stage has ended.
+              <EmptyState title={tr("No sends with a stage yet")}>
+                {tr("No message has been sent yet, or its stage has ended.")}
               </EmptyState>
             ) : (
               <ul className="space-y-2">
@@ -461,13 +459,13 @@ function AgentControl() {
 
       <Card className="shadow-card">
         <CardHeader>
-          <CardTitle className="text-base">Agent logs</CardTitle>
-          <CardDescription>Last ~50 lines (newest last). The full log is in the agent window.</CardDescription>
+          <CardTitle className="text-base">{tr("Agent logs")}</CardTitle>
+          <CardDescription>{tr("Last ~50 lines (newest last). The full log is in the agent window.")}</CardDescription>
         </CardHeader>
         <CardContent>
           {logs.length === 0 ? (
-            <EmptyState title="No log lines yet">
-              No lines from the agent yet — press a control or send a chat.
+            <EmptyState title={tr("No log lines yet")}>
+              {tr("No lines from the agent yet — press a control or send a chat.")}
             </EmptyState>
           ) : (
             <pre className="max-h-80 overflow-auto rounded-lg bg-muted/60 p-3 font-mono text-xs whitespace-pre-wrap text-foreground">
@@ -478,8 +476,8 @@ function AgentControl() {
       </Card>
 
       <div className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Play className="size-4" /> To start the agent: run run-agent.bat in the agent window.
-        <Square className="ml-4 size-4" /> To stop it, press Ctrl+C in the same window.
+        <Play className="size-4" /> {tr("To start the agent: run run-agent.bat in the agent window.")}
+        <Square className="ml-4 size-4" /> {tr("To stop it, press Ctrl+C in the same window.")}
       </div>
     </div>
   );
@@ -488,17 +486,17 @@ function AgentControl() {
 function SessionDetail({ detail, at }: { detail: SessionDiagnostic; at: string }) {
   return (
     <div>
-      <DiagnosticRow label="Checked">
+      <DiagnosticRow label={tr("Checked")}>
         {fmtAgo(at)} · <span className="font-mono text-xs">{at}</span>
       </DiagnosticRow>
-      <DiagnosticRow label="URL">
+      <DiagnosticRow label={tr("URL")}>
         <span className="font-mono text-xs break-all">{detail.url}</span>
       </DiagnosticRow>
-      <DiagnosticRow label="Title">{detail.title || "—"}</DiagnosticRow>
-      <DiagnosticRow label="Body length">{detail.body_len}</DiagnosticRow>
-      <DiagnosticRow label="Links">{detail.links_count}</DiagnosticRow>
+      <DiagnosticRow label={tr("Title")}>{detail.title || "—"}</DiagnosticRow>
+      <DiagnosticRow label={tr("Body length")}>{detail.body_len}</DiagnosticRow>
+      <DiagnosticRow label={tr("Links")}>{detail.links_count}</DiagnosticRow>
       <div className="pt-2">
-        <p className="text-sm text-muted-foreground">Selectors (signs of a logged-in page):</p>
+        <p className="text-sm text-muted-foreground">{tr("Selectors (signs of a logged-in page):")}</p>
         <div className="mt-1 flex flex-wrap gap-1.5">
           {Object.entries(detail.selectors).map(([label, count]) => (
             <Badge key={label} variant={count === 0 || count === "error" ? "destructive" : "success"}>

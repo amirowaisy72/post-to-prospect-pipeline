@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { aiModels, aiTest } from "@/lib/chat-client";
+import { translate as tr } from "@/lib/i18n";
 
 interface Props {
     provider: string;
@@ -51,11 +52,11 @@ export function ModelPicker(p: Props) {
 
     return (
         <div className="space-y-2">
-            <div className="text-sm font-medium">Model (choose from the list)</div>
+            <div className="text-sm font-medium">{tr("Model (choose from the list)")}</div>
             <div className="flex gap-2">
                 <Select value={p.model} onValueChange={p.onChange}>
-                    <SelectTrigger aria-label="Model" className="font-mono text-sm">
-                        <SelectValue placeholder="Choose a model…" />
+                    <SelectTrigger aria-label={tr("Model")} className="font-mono text-sm">
+                        <SelectValue placeholder={tr("Choose a model…")} />
                     </SelectTrigger>
                     <SelectContent>
                         {options.map((m) => (
@@ -64,10 +65,10 @@ export function ModelPicker(p: Props) {
                     </SelectContent>
                 </Select>
                 <Button type="button" variant="outline" onClick={load} disabled={busy !== ""}>
-                    {busy === "list" ? <Loader2 className="animate-spin" /> : <RefreshCw />} Refresh
+                    {busy === "list" ? <Loader2 className="animate-spin" /> : <RefreshCw />} {tr("Refresh")}
                 </Button>
                 <Button type="button" variant="outline" onClick={test} disabled={busy !== "" || !p.model}>
-                    {busy === "test" ? <Loader2 className="animate-spin" /> : <Zap />} Test
+                    {busy === "test" ? <Loader2 className="animate-spin" /> : <Zap />} {tr("Test")}
                 </Button>
             </div>
             {msg && (

@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import type { AnalysisMatch, AnalysisSummary } from "@/lib/analysis-client";
 import type { Lead } from "@/lib/types";
+import { translate as tr } from "@/lib/i18n";
 
 export const CRIT_KEY = "leadhunter:analysis-criteria";
 
@@ -42,18 +43,18 @@ export function toLead(m: AnalysisMatch, accountId: string): Lead {
 export function RunStatusBadge({ run }: { run: Pick<AnalysisSummary, "status" | "progress"> }) {
   switch (run.status) {
     case "running":
-      return <Badge variant="info">Running</Badge>;
+      return <Badge variant="info">{tr("Running")}</Badge>;
     case "stop-requested":
-      return <Badge variant="warning">Stopping…</Badge>;
+      return <Badge variant="warning">{tr("Stopping…")}</Badge>;
     case "stopped":
-      return <Badge variant="warning">Stopped · You can resume</Badge>;
+      return <Badge variant="warning">{tr("Stopped · You can resume")}</Badge>;
     case "failed":
-      return <Badge variant="danger">Failed · You can resume</Badge>;
+      return <Badge variant="danger">{tr("Failed · You can resume")}</Badge>;
     default:
       return run.progress.partial ? (
-        <Badge variant="neutral">Target reached · rest not checked</Badge>
+        <Badge variant="neutral">{tr("Target reached · rest not checked")}</Badge>
       ) : (
-        <Badge variant="success">Complete</Badge>
+        <Badge variant="success">{tr("Complete")}</Badge>
       );
   }
 }

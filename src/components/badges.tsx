@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import type { AccountStatus, LeadPriority, LeadStatus, SourceStatus } from "@/lib/types";
+import { translate as tr } from "@/lib/i18n";
 
 export const PRIORITY_LABEL: Record<LeadPriority, string> = {
   "rich-beginner": "Rich Beginner",
@@ -23,7 +24,7 @@ export function AccountStatusBadge({ status }: { status: AccountStatus }) {
 }
 
 export function SourceStatusBadge({ status }: { status: SourceStatus }) {
-  return status === "joined" ? <Badge variant="success">Joined</Badge> : <Badge variant="neutral">Not joined</Badge>;
+  return status === "joined" ? <Badge variant="success">{tr("Joined")}</Badge> : <Badge variant="neutral">{tr("Not joined")}</Badge>;
 }
 
 export function LeadStatusBadge({ status }: { status: LeadStatus }) {

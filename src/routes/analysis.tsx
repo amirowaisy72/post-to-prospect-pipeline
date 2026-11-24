@@ -27,6 +27,7 @@ import { fmtDate } from "@/lib/format";
 import { accountName } from "@/lib/leadhunter-service";
 import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
+import { translate as tr } from "@/lib/i18n";
 
 const PAGE_SIZE = 10;
 
@@ -204,8 +205,8 @@ function AnalysisHome() {
   return (
     <>
       <PageHeader
-        title="AI Analysis"
-        description="Pick data, write who you're looking for, and the AI will read every post, comment, and reply to find them."
+        title={tr("AI Analysis")}
+        description={tr("Pick data, write who you're looking for, and the AI will read every post, comment, and reply to find them.")}
       />
 
       <div className={`mb-6 flex items-start gap-2 rounded-lg border p-3 text-sm ${guideClass}`}>
@@ -217,9 +218,9 @@ function AnalysisHome() {
         <Card className="shadow-card lg:col-span-2">
           <CardHeader className="flex flex-row items-start justify-between space-y-0">
             <div>
-              <CardTitle className="text-base">1. Which data?</CardTitle>
+              <CardTitle className="text-base">{tr("1. Which data?")}</CardTitle>
               <CardDescription>
-                {sources.length} group/page whose posts have been scraped · {accountName(state, accountId)}
+                {sources.length} {tr("group/page whose posts have been scraped ·")} {accountName(state, accountId)}
               </CardDescription>
             </div>
             {sources.length > 0 && (
@@ -230,8 +231,8 @@ function AnalysisHome() {
           </CardHeader>
           <CardContent className="space-y-2">
             {sources.length === 0 && loaded ? (
-              <EmptyState title="No scraped posts yet">
-                <Link to="/data-sourcing" className="font-semibold text-primary">Data Sourcing</Link> page — scrape posts there.
+              <EmptyState title={tr("No scraped posts yet")}>
+                <Link to="/data-sourcing" className="font-semibold text-primary">{tr("Data Sourcing")}</Link> {tr("page — scrape posts there.")}
               </EmptyState>
             ) : (
               sources.map((s) => {
@@ -241,12 +242,12 @@ function AnalysisHome() {
                     <Checkbox checked={on} onCheckedChange={() => toggle(s.id)} disabled={trainingMode} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold text-foreground">{s.name}</p>
-                      <p className="text-xs text-muted-foreground tabular">{s.postCount} posts scraped</p>
+                      <p className="text-xs text-muted-foreground tabular">{s.postCount} {tr("posts scraped")}</p>
                       {counts[s.id] && (
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
-                          <Badge variant="outline" className="tabular">{counts[s.id]?.people ?? 0} unique people</Badge>
-                          <Badge variant="success" className="tabular">{(counts[s.id]?.people ?? 0) - (counts[s.id]?.unchecked ?? 0)} checked</Badge>
-                          <Badge variant="warning" className="tabular">{counts[s.id]?.unchecked ?? 0} new (no analysis yet)</Badge>
+                          <Badge variant="outline" className="tabular">{counts[s.id]?.people ?? 0} {tr("unique people")}</Badge>
+                          <Badge variant="success" className="tabular">{(counts[s.id]?.people ?? 0) - (counts[s.id]?.unchecked ?? 0)} {tr("checked")}</Badge>
+                          <Badge variant="warning" className="tabular">{counts[s.id]?.unchecked ?? 0} {tr("new (no analysis yet)")}</Badge>
                         </div>
                       )}
                     </div>
@@ -260,7 +261,7 @@ function AnalysisHome() {
                         setPanelFor({ id: s.id, name: s.name });
                       }}
                     >
-                      Detail
+                      {tr("Detail")}
                     </Button>
                   </label>
                 );
@@ -271,38 +272,38 @@ function AnalysisHome() {
 
         <Card className="h-fit shadow-card">
           <CardHeader>
-            <CardTitle className="text-base">2. What are you looking for?</CardTitle>
-            <CardDescription>In your own words, e.g. “People looking for software to create YouTube videos”.</CardDescription>
+            <CardTitle className="text-base">{tr("2. What are you looking for?")}</CardTitle>
+            <CardDescription>{tr("In your own words, e.g. “People looking for software to create YouTube videos”.")}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="criteria">Who are you looking for?</Label>
-              <Textarea id="criteria" rows={5} value={criteria} disabled={trainingMode} onChange={(e) => { setCriteria(e.target.value); setShowTrainingPanel(false); setFoundTraining(null); }} placeholder="e.g. People who need a software or tool to create YouTube videos faster and may pay for it." />
+              <Label htmlFor="criteria">{tr("Who are you looking for?")}</Label>
+              <Textarea id="criteria" rows={5} value={criteria} disabled={trainingMode} onChange={(e) => { setCriteria(e.target.value); setShowTrainingPanel(false); setFoundTraining(null); }} placeholder={tr("e.g. People who need a software or tool to create YouTube videos faster and may pay for it.")} />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="qty">How many people?</Label>
+              <Label htmlFor="qty">{tr("How many people?")}</Label>
               <Input id="qty" type="number" min={1} max={500} value={quantity} onChange={(e) => setQuantity(Number(e.target.value))} className="tabular" />
-              <p className="text-xs text-muted-foreground">All data is checked; the best of these go to Leads.</p>
+              <p className="text-xs text-muted-foreground">{tr("All data is checked; the best of these go to Leads.")}</p>
             </div>
             <div className="rounded-lg border bg-muted/40 p-3 text-sm">
-              <p className="text-xs text-muted-foreground">AI model (from Configurations)</p>
+              <p className="text-xs text-muted-foreground">{tr("AI model (from Configurations)")}</p>
               <p className="mt-0.5 font-semibold text-foreground">
                 {provider === "ollama" ? "Ollama" : "Gemini"} · <span className="font-mono">{model || "—"}</span>
               </p>
               <Link to="/configurations" className="mt-1 inline-block text-xs font-semibold text-primary">
-                To change or test the model, open Configurations →
+                {tr("To change or test the model, open Configurations →")}
               </Link>
-              {provider === "gemini" && !geminiKey.trim() && <p className="mt-1 text-xs text-destructive">The Gemini key is not saved in Configurations.</p>}
+              {provider === "gemini" && !geminiKey.trim() && <p className="mt-1 text-xs text-destructive">{tr("The Gemini key is not saved in Configurations.")}</p>}
             </div>
             {showTrainingPanel && foundTraining && (
               <div className="space-y-2 rounded-lg border border-primary/30 bg-accent/60 p-3 text-sm">
                 <p className="font-semibold text-foreground">
-                  Training found for this query — {foundTraining.rules.length} rule{foundTraining.rules.length === 1 ? "" : "s"}
-                  , categories: {foundTraining.categories.length > 0 ? foundTraining.categories.join(", ") : "none"}
+                  {tr("Training found for this query —")} {foundTraining.rules.length} {tr("rule")}{foundTraining.rules.length === 1 ? "" : "s"}
+                  {tr(", categories:")} {foundTraining.categories.length > 0 ? foundTraining.categories.join(", ") : "none"}
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" onClick={() => void doStart(foundTraining, false)} disabled={starting}>
-                    Use training
+                    {tr("Use training")}
                   </Button>
                   <Button
                     size="sm"
@@ -313,10 +314,10 @@ function AnalysisHome() {
                       setTrainingMode(true);
                     }}
                   >
-                    Retrain
+                    {tr("Retrain")}
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => void doStart(undefined, false)} disabled={starting}>
-                    Run without training
+                    {tr("Run without training")}
                   </Button>
                 </div>
               </div>
@@ -325,11 +326,11 @@ function AnalysisHome() {
               {starting || checkingTraining ? <Loader2 className="animate-spin" /> : <Plus />}
               {checkingTraining ? "Checking training…" : "Start a new analysis"}
             </Button>
-            {trainingMode && <p className="text-xs text-muted-foreground">Answer the questions in the chat below — the analysis starts once you save the training (or skip it).</p>}
-            {liveRun && <p className="text-xs text-muted-foreground">Only one analysis can run at a time. Stop the running one first.</p>}
+            {trainingMode && <p className="text-xs text-muted-foreground">{tr("Answer the questions in the chat below — the analysis starts once you save the training (or skip it).")}</p>}
+            {liveRun && <p className="text-xs text-muted-foreground">{tr("Only one analysis can run at a time. Stop the running one first.")}</p>}
             {accountBlocked && (
               <p className="rounded-lg border border-primary/25 bg-accent/60 p-3 text-xs text-accent-foreground">
-                This account is {account?.status ?? "not active"}. Activate it on the Accounts page.
+                {tr("This account is")} {account?.status ?? "not active"}{tr(". Activate it on the Accounts page.")}
               </p>
             )}
           </CardContent>
@@ -337,10 +338,10 @@ function AnalysisHome() {
       </div>
 
       <div className="mt-10">
-        <h2 className="text-lg font-bold text-foreground">My analyses ({groups.length})</h2>
-        <p className="mb-3 text-sm text-muted-foreground">One card per query. Click it to open its full record.</p>
+        <h2 className="text-lg font-bold text-foreground">{tr("My analyses (")}{groups.length})</h2>
+        <p className="mb-3 text-sm text-muted-foreground">{tr("One card per query. Click it to open its full record.")}</p>
         {loaded && groups.length === 0 ? (
-          <EmptyState title="No analyses yet">Start your first query above.</EmptyState>
+          <EmptyState title={tr("No analyses yet")}>{tr("Start your first query above.")}</EmptyState>
         ) : (
           <div className="space-y-3">
             {pageGroups.map((g) => {
@@ -356,7 +357,7 @@ function AnalysisHome() {
                         </p>
                         {g.live && newest && <p className="mt-1 text-xs text-muted-foreground">{newest.progress.message}</p>}
                       </div>
-                      <Badge variant="outline" className="tabular">{g.best} matches</Badge>
+                      <Badge variant="outline" className="tabular">{g.best} {tr("matches")}</Badge>
                       {newest && <RunStatusBadge run={newest} />}
                       <ChevronRight className="size-4 text-muted-foreground" />
                     </CardContent>
@@ -368,13 +369,13 @@ function AnalysisHome() {
         )}
         {groups.length > PAGE_SIZE && (
           <div className="mt-4 flex items-center justify-between text-sm text-muted-foreground">
-            <span>Page {gPage + 1} / {gPages}</span>
+            <span>{tr("Page")} {gPage + 1} / {gPages}</span>
             <div className="flex gap-2">
               <Button size="sm" variant="outline" onClick={() => setPage(gPage - 1)} disabled={gPage === 0}>
-                <ChevronLeft /> Previous
+                <ChevronLeft /> {tr("Previous")}
               </Button>
               <Button size="sm" variant="outline" onClick={() => setPage(gPage + 1)} disabled={gPage >= gPages - 1}>
-                Next <ChevronRight />
+                {tr("Next")} <ChevronRight />
               </Button>
             </div>
           </div>

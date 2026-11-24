@@ -54,6 +54,7 @@ import type {
   LeadStatus,
   Settings,
 } from "./types";
+import { translate as tr } from "@/lib/i18n";
 
 const STORAGE_KEY = "leadhunter:v2";
 // v1 stored the demo data — purged on first load so the app starts empty.
@@ -341,11 +342,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const apply = useCallback((r: svc.Result<AppState>, success?: string) => {
     if (!r.ok) {
-      toast.error(r.error);
+      toast.error(tr(r.error));
       return false;
     }
     setState(r.value);
-    if (success) toast.success(success);
+    if (success) toast.success(tr(success));
     return true;
   }, []);
 
@@ -403,7 +404,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         dailyCap: svc.dailyChatLimit(account, nowIso()),
       });
       if (!r.ok) {
-        toast.error(`Messenger send failed: ${r.error}`);
+        toast.error(tr("Messenger send failed: {error}", { error: r.error }));
         const original = firstTemplates.current[messageId];
         if (original) {
           setState((prev) => ({
@@ -444,7 +445,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       createAccount: (input) =>
         apply(
           svc.createAccount(stateRef.current, input, newId("acc"), nowIso()),
-          `Account “${input.name.trim()}” created`,
+          tr("Account “{name}” created", { name: input.name.trim() }),
         ),
       setAccountStatus: (id, status) => setState((s) => svc.setAccountStatus(s, id, status)),
       setFacebookCreatedAt: (id, facebookCreatedAt) =>
@@ -456,16 +457,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const s = stateRef.current;
         const accountId = s.activeAccountId;
         if (!accountId) {
-          toast.error("Create an account first — sources belong to an account");
+          toast.error(tr("Create an account first — sources belong to an account"));
           return false;
         }
         const r = svc.addSource(s, { ...input, id: newId("src") }, accountId, nowIso());
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState(r.value);
-        toast.success(`Source “${input.name.trim()}” added`);
+        toast.success(tr("Source “{name}” added", { name: input.name.trim() }));
         return true;
       },
       deleteSource: (sourceId) => {
@@ -474,11 +475,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!source) return false;
         const r = svc.deleteSource(s, sourceId, nowIso());
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState(r.value);
-        toast.success(`Removed ${source.name} from LeadHunter`);
+        toast.success(tr("Removed {name} from LeadHunter", { name: source.name }));
         return true;
       },
       runAnalysis: (postIds) =>
@@ -497,7 +498,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // you) are rewritten NOW, with the current prompt, before anything goes out.
         const stale = svc.markStaleFirstMessages(s, accountId);
         if (stale.count > 0) {
-          toast(`Refreshing ${stale.count} opening message${stale.count === 1 ? "" : "s"} with the latest prompt…`);
+          toast(tr("Refreshing {n} opening message(s) with the latest prompt…", { n: stale.count }));
           stateRef.current = stale.state;
           setState(stale.state);
           await writeFirstMessages();
@@ -580,7 +581,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       completeThread: async (threadId, completed) => {
         setState((s) => svc.setThreadStatus(s, threadId, completed ? "completed" : "active"));
         const r = await chatComplete(stateRef.current.settings.agentUrl, threadId, completed);
-        if (!r.ok) toast.error(`The agent could not be told: ${r.error}`);
+        if (!r.ok) toast.error(tr("The agent could not be told: {error}", { error: r.error }));
       },
       replyQueue,
       editLeadFirstMessage: (leadId, text) =>
@@ -594,18 +595,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateSettings: (settings) => {
         const r = svc.validateSettings(settings);
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState((s) => ({ ...s, settings: r.value }));
-        toast.success("Configurations saved on this device");
+        toast.success(tr("Configurations saved on this device"));
         return true;
       },
       createChatThread: (input) => {
         const s = stateRef.current;
         const accountId = s.activeAccountId;
         if (!accountId) {
-          toast.error("Create an account first — chats belong to an account");
+          toast.error(tr("Create an account first — chats belong to an account"));
           return null;
         }
         const firstMessageId = newId("msg");
@@ -617,11 +618,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           nowIso(),
         );
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return null;
         }
         setState(r.value.state);
-        toast.success(`Chat started with ${r.value.thread.profileName}`);
+        toast.success(tr("Chat started with {name}", { name: r.value.thread.profileName }));
         return { thread: r.value.thread, firstMessageId, state: r.value.state };
       },
       addChatMessage: (threadId, role, text) => {
@@ -633,7 +634,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           now: nowIso(),
         });
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState(r.value);
@@ -644,11 +645,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateChatScript: (script) => {
         const r = svc.updateChatScript(stateRef.current, script);
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState(r.value);
-        toast.success("Chat script saved on this device");
+        toast.success(tr("Chat script saved on this device"));
         return true;
       },
       startChatDelivery: (thread, firstMessageId, stateOverride) =>
@@ -667,7 +668,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           now: nowIso(),
         });
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         // Optimistic: the message shows at once as "sending" - the agent
@@ -701,12 +702,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         await chatForget(s.settings.agentUrl, threadId);
         const r = svc.deleteChatThread(stateRef.current, threadId, nowIso());
         if (!r.ok) {
-          toast.error(r.error);
+          toast.error(tr(r.error));
           return false;
         }
         setState(r.value);
         toast.success(
-          `Chat with ${thread.profileName} deleted — messages already sent on Facebook stay sent`,
+          tr("Chat with {name} deleted — messages already sent on Facebook stay sent", { name: thread.profileName }),
         );
         return true;
       },
@@ -765,7 +766,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           dailyCap: svc.dailyChatLimit(account, nowIso()),
         });
         if (!r.ok) {
-          toast.error(`Chat watcher failed: ${r.error}`);
+          toast.error(tr("Chat watcher failed: {error}", { error: r.error }));
           return false;
         }
         return true;
@@ -773,10 +774,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       stopAllChatting: async () => {
         const r = await chatStop(stateRef.current.settings.agentUrl);
         if (!r.ok) {
-          toast.error(`Stop failed: ${r.error}`);
+          toast.error(tr("Stop failed: {error}", { error: r.error }));
           return false;
         }
-        toast.success("All chatting stopped");
+        toast.success(tr("All chatting stopped"));
         return true;
       },
       // --- Agent Control (no toasts — the page renders outcomes) ---
