@@ -167,16 +167,37 @@ class TestQueueLoop:
             assert row["status"] == "failed"
             assert "daily limit" in row["last_error"]
 
-    def test_trouble_ends_the_whole_batch(self, monkeypatch):
+    def test_human_only_trouble_waits_for_the_human_instead_of_failing(self, monkeypatch):
+        # Round 2: a login / PIN / checkpoint problem does not fail the batch; the send
+        # waits (status "starting") and resumes by itself once the human fixed it.
+        import help_requests
+        import selfheal
+
         main, calls, _ = self._main(
             monkeypatch,
             outcome={"thread-1": "Facebook session is not signed in - please sign in"},
         )
-        chat.enqueue_starts(_payloads(3))
+        orig = main._run_chat_start
+
+        def run_and_raise(payload):
+            orig(payload)
+            if payload["threadId"] == "thread-1":
+                help_requests.raise_help("login", "sign in")
+
+        monkeypatch.setattr(main, "_run_chat_start", run_and_raise)
+        waits = {"n": 0}
+
+        def release(_s):
+            waits["n"] += 1
+            if waits["n"] > 2:
+                help_requests.resolve()
+
+        monkeypatch.setattr(main.threading.Event, "wait", lambda self, t=None: release(t))
+        chat.enqueue_starts(_payloads(2))
         main._start_queue_loop()
-        assert calls == ["thread-1"]  # the others were never tried
-        for n in (2, 3):
-            assert "not signed in" in db.get_chat_thread(f"thread-{n}")["last_error"]
+        assert calls[0] == "thread-1" and "thread-2" in calls  # waited, then went on
+        assert db.get_chat_thread("thread-1")["status"] == "starting"  # not Failed
+        assert selfheal.next_step("not signed in", 1)["action"] == "human"
 
     def test_a_normal_failure_does_not_end_the_batch(self, monkeypatch):
         main, calls, _ = self._main(

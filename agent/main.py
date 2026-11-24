@@ -449,7 +449,7 @@ def _start_queue_loop():
             continue
         account_id = payload.get("accountId") or ""
         cap = int(payload.get("dailyCap") or 0)
-        if cap and chat.count_sent_today(account_id) >= cap:
+        if chat.count_sent_today(account_id) >= cap:
             chat.fail_start(payload, f"daily limit reached ({cap} messages today) - not sent")
             continue
         # A human-only problem (PIN / login / checkpoint) waits; it resolves itself.
