@@ -89,33 +89,45 @@ def build_prompt(
     script = script or {}
     lang = language or detect_language(quote)
     kind = _kind_word(where)
-    lang_rule = (
-        "Write in Roman Urdu: Urdu using ONLY English letters (a-z), the casual way the person writes. "
-        "Never use Urdu/Arabic script. Example style: \"Salam Ali! Maine aapka comment parha jis mein "
-        "aap YouTube grow karne ke baare mein pooch rahe thay. Kya aap abhi bhi is mein help chahte hain?\""
-        if lang == "roman-urdu"
-        else "Write in simple, friendly English."
-    )
+    if lang == "roman-urdu":
+        lang_rule = (
+            "Write in Roman Urdu: Urdu using ONLY English letters (a-z), casual, like the person writes. "
+            "Never use Urdu/Arabic script."
+        )
+        example = (
+            "Salam Ali! Maine aapka comment dekha jis mein aap ne video viral na hone ka pucha tha. "
+            "Main is mein madad kar sakta hoon. Aap aam taur par kis topic ki videos banate hain?"
+        )
+    else:
+        lang_rule = "Write in simple, friendly English."
+        example = (
+            "Hi Sana! I saw your comment about your channel not growing. I can help you with that. "
+            "What kind of videos do you make?"
+        )
     lines = [
-        "Write the FIRST Messenger message to a person. Output the message text only.",
+        "You are a helpful expert writing the FIRST Messenger message to a person who ASKED FOR HELP. "
+        "Output the message text only.",
         lang_rule,
         f"Person's first name: {_first_name(name) or 'unknown'}",
-        f"They wrote this {kind}: “{_trim(quote, 280)}”",
+        f"Their {kind} (they are asking for help or a tool): “{_trim(quote, 280)}”",
     ]
     if post_text and where in ("comment", "reply"):
         lines.append(f"It was under this post: “{_trim(post_text, 160)}”")
     intro = (script.get("introduction") or "").strip()
     if intro:
-        lines.append(f"About me (one short line): {_trim(intro, 160)}")
+        lines.append(f"About me (use only if short): {_trim(intro, 160)}")
     tone = (script.get("tone") or "").strip()
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")
     lines += [
         "",
-        f"Start with a greeting using their name, then say you read their {kind} and what they were "
-        "asking about or needing (in your own words, do not copy it), then end with one easy, "
-        "friendly question that starts a conversation.",
-        "Max 3 short sentences. No links. No selling. No emojis. Never use long dashes.",
+        "ALWAYS use exactly this format, 3 short sentences:",
+        f"1) Greet them by name and say you saw their {kind} and what they need (your own words, short).",
+        "2) OFFER HELP: say you can help with it.",
+        "3) Ask ONE small question about THEIR situation (for example what kind of videos / what they have tried / what they need exactly).",
+        "You are the one who helps. NEVER ask them for advice, tips, ideas, opinions or what they think. "
+        "Never ask 'what do you think'. No selling, no links, no emojis, no long dashes.",
+        f"Example of the style: “{example}”",
     ]
     return "\n".join(lines)
 
@@ -137,11 +149,41 @@ def _clean(text: str) -> str:
 _NON_LATIN = re.compile(r"[؀-ۿऀ-ॿ]")
 
 
+# The person asked US for help: a message that asks THEM for advice,
+# tips or opinions has the roles backwards and is rejected.
+_ADVICE = re.compile(
+    r"(what do you think|your (thoughts|opinion|advice|tips|ideas)|any (tips|advice|ideas|suggestions)"
+    r"|wondering (what|if|how)|(common )?(reasons|tips) (and|for)|what are some|can you (share|suggest|recommend)"
+    r"|aap ki (raye|ray)|aap kya sochte|aap ka (mashwara|mashwarah)|mashwara (dein|den|do)|tips (dein|den|do|batayen))",
+    re.I,
+)
+_OFFER = re.compile(
+    r"(i can help|can help|happy to help|glad to help|here to help|help you|assist|guide you|"
+    r"madad kar|help kar|madad kar sakta|madad kar sakti|help kar sakta|help kar sakti|"
+    r"madad ke liye|help ke liye|aapki madad|aap ki madad|guide kar)",
+    re.I,
+)
+
+
+def seeks_advice(text: str) -> bool:
+    return bool(_ADVICE.search(text or ""))
+
+
+def offers_help(text: str) -> bool:
+    return bool(_OFFER.search(text or ""))
+
+
 def acceptable(text: str) -> bool:
     """A usable opener: not empty, not absurdly short/long, no chat
     labels, and written in English letters only (a small model
     sometimes drifts into Urdu script - that is rejected)."""
-    return 15 <= len(text) <= 600 and not _BAD.search(text) and not _NON_LATIN.search(text)
+    return (
+        15 <= len(text) <= 600
+        and not _BAD.search(text)
+        and not _NON_LATIN.search(text)
+        and not seeks_advice(text)
+        and offers_help(text)
+    )
 
 
 def generate(

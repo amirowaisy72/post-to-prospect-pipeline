@@ -61,7 +61,7 @@ def test_generate_uses_local_model_only():
     r = fm.generate(
         "Sana Mirza", "comment", "where do I start investing?", SCRIPT,
         provider="gemini", model="gemini-3.8-flash",
-        post=_fake_post(["Hi Sana, I read your comment about starting to invest. What are you aiming for?"], seen),
+        post=_fake_post(["Hi Sana, I saw your comment about starting to invest. I can help you with that. What are you aiming for?"], seen),
     )
     assert r["source"] == "ai" and r["error"] == ""
     assert "Sana" in r["text"]
@@ -74,7 +74,7 @@ def test_generate_uses_local_model_only():
 def test_generate_retries_urdu_script_then_accepts():
     r = fm.generate(
         "Ali", "post", "mera channel grow nahi ho raha", SCRIPT,
-        post=_fake_post(["السلام علیکم علی آپ کیسے ہیں میں آپ کی مدد", "Salam Ali! Maine aapka post parha, aap channel grow karna chahte hain. Kya main help kar sakta hoon?"]),
+        post=_fake_post(["السلام علیکم علی آپ کیسے ہیں میں آپ کی مدد", "Salam Ali! Maine aapka post dekha jis mein channel grow karne ki baat thi. Main madad kar sakta hoon. Aap kis topic ki videos banate hain?"]),
     )
     assert r["source"] == "ai"
     assert not fm._NON_LATIN.search(r["text"])
@@ -114,10 +114,66 @@ def test_endpoint_validation_and_result(monkeypatch):
 
     monkeypatch.setattr(
         fm.local_llm, "generate",
-        lambda *a, **k: ("Hi Sana, I read your comment about investing. Where would you like to start?", ""),
+        lambda *a, **k: ("Hi Sana, I saw your comment about investing. I can help with that. Where would you like to start?", ""),
     )
     c = TestClient(main.app)
     assert c.post("/chat/first-message", json={}).status_code == 400
     r = c.post("/chat/first-message", json={"name": "Sana Mirza", "where": "comment", "quote": "where do I start investing?", "script": SCRIPT})
     assert r.status_code == 200
     assert r.json()["source"] == "ai"
+
+
+# ---- the first message must OFFER help, never ask the person for advice ----
+BAD_EXAMPLE = "Wondering what you think are some common reasons and tips for making it more viral?"
+
+
+def test_asking_the_person_for_advice_is_rejected():
+    for bad in (
+        BAD_EXAMPLE,
+        "Hi Ashik! What do you think are the reasons? Any tips?",
+        "Hi Ali! I saw your post. Aap ka mashwara kya hai is par?",
+    ):
+        assert fm.seeks_advice(bad)
+        assert not fm.acceptable(bad)
+
+
+def test_a_message_without_an_offer_of_help_is_rejected():
+    assert not fm.acceptable("Hi Sana! I saw your comment about keywords. What videos do you make?")
+    assert fm.acceptable("Hi Sana! I saw your comment about keywords. I can help you with that. What videos do you make?")
+    assert fm.acceptable("Salam Ali! Maine aapka comment dekha. Main madad kar sakta hoon. Aap kis topic ki videos banate hain?")
+
+
+def test_prompt_makes_the_writer_the_helper():
+    for quote, kind in (
+        ("Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de", "roman-urdu"),
+        ("Does anyone know a good tool to find trending keywords for YouTube?", "english"),
+    ):
+        p = fm.build_prompt("Ashik Ali", "comment", quote, SCRIPT)
+        assert "OFFER HELP" in p and "NEVER ask them for advice" in p
+        assert "ONE small question" in p
+        assert ("Roman Urdu" in p) == (kind == "roman-urdu")
+
+
+def test_bad_model_answer_is_retried_then_replaced_by_a_safe_template():
+    r = fm.generate("Ashik Ali", "comment", "Video viral nahi ho rahi please guide kar de", SCRIPT,
+                    post=_fake_post([BAD_EXAMPLE, BAD_EXAMPLE]))
+    assert r["source"] == "template"
+    assert not fm.seeks_advice(r["text"])
+
+
+def test_three_kinds_of_leads_get_help_offers_in_their_language():
+    answers = {
+        "help": ("Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de",
+                 "Hey Ashik! Maine aapka comment dekha jis mein aap ne video viral na hone ka pucha tha. Main is mein madad kar sakta hoon. Aap kis type ke videos banate hain?"),
+        "tool": ("Does anyone know a good tool to find trending keywords for YouTube?",
+                 "Hi Sana! I saw your comment about finding trending keywords. I can help you with that. What kind of videos do you make?"),
+        "urdu": ("mujhe youtube se paisa kamana hai lekin start kaise karun samajh nahi aa raha",
+                 "Salam Hina! Maine aapki post dekhi, aap YouTube se kamai shuru karna chahti hain. Main madad kar sakta hoon. Aap abhi kis topic par kaam karti hain?"),
+    }
+    for quote, reply in answers.values():
+        r = fm.generate("Person One", "comment", quote, SCRIPT, post=_fake_post([reply]))
+        assert r["source"] == "ai"
+        assert fm.offers_help(r["text"]) and not fm.seeks_advice(r["text"])
+        assert r["language"] == fm.detect_language(quote)
+    assert fm.detect_language(answers["help"][0]) == "roman-urdu"
+    assert fm.detect_language(answers["tool"][0]) == "english"
