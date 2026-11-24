@@ -28,3 +28,35 @@
 - Some composed texts (template strings with several values, texts that come from the AI or from the agent's error messages, lead reasons) stay English in Chinese mode.
 - Judge examples (Good / Not-a-lead examples inside the judge prompt) are still OFF (gold-set measurement). Owner decision whether to re-measure.
 - The running agent (port 8001) is the OLD code until it is restarted with start.bat.
+
+---
+
+# ROUND 2 (checklist)
+- [x] A1 Status follows reality: send OK but chat link missing -> **Sent** (`link_pending`), link recovered later in the background (`chat.recover_links`, run on every watch pass, looks in Inbox + Message Requests). No re-send.
+- [x] A2 Before ANY retry the agent looks for the same text first (thread history, then Inbox/Requests rows) -> marks Sent instead of typing twice (`selfheal.text_already_there`, `chat._find_already_sent`). Tests in `agent/tests/test_round2_send.py`.
+- [x] A3 Self-healing (`agent/selfheal.py`, queue loop in `main._start_queue_loop`): page did not load -> browser relaunch + retry (3 tries, growing delay 20/60/180 s); known popups ("Not now" etc.) closed automatically; "cannot confirm open chat" -> strict open (known thread URL -> Message button -> profile id -> Messenger search, header name verified); unknown failure stays queued and retries later. Max 4 tries then Failed (with a manual "Send to Messenger now").
+- [x] A4 Facebook message-request limit: detected after sending -> new chats pause (24 h or until it clears), banner "New chats paused until ...", queued items resume by themselves. New-chat cap per day in Configurations > Outreach limits (default 12). No bypass: there is no "resume now" button on purpose.
+- [x] A5 Help card is now a compact banner, only for PIN / login / checkpoint. The agent notices by itself that you fixed it (`main._help_watcher_loop`, every 20 s) and carries on with the very message. "Check now" is optional. Everything else (stuck popups, unknown chat) is automatic.
+- [x] A6 Moving a lead to the Inbox sends nothing.
+- [x] B7 Top "Sync All" removed; each source row has its own **Sync All** (= sync job of that source, any status). Chat jobs still go first (Round 1 priority queue). The old `/sync-all` endpoints stay in the agent but are not used by the UI.
+- [x] B8 Join / Follow button on not-joined rows (job kind `join`, `agent/join_flow.py`). Statuses: Not joined, Request sent (re-checked every ~6 h, flips to Joined), Joined, Following, "Join questions need your answer" (you type the answers; the agent never invents them). Daily join cap (default 5).
+- [x] B9 Sources table fits the card: Type / Members / Last scraped / AI check hide on narrower screens, Actions column is sticky and always visible.
+- [x] C10 Chats are created as **Not started** with two buttons: "Send first message" and "Let them message first" (Inbox row + header, bulk in Inbox list and in the Leads "Select All To Initiate Chat" dialog). First message is regenerated with the current prompt right before sending unless hand-edited.
+- [x] C11 Comment flow (`agent/comment_flow.py`): local AI drafts 1-2 short lines (small real answer + invite to Inbox), no links/money, never the same wording twice, Round-1 safety rules; **Review mode** (default ON, Configurations) -> you approve with one click; OFF = automatic. Daily comment cap (default 15), delay 30-90 s.
+- [x] C12 Comment way needs a Joined group: button disabled with a tooltip, the agent also refuses (`/comment/eligibility`, `/comment/start-batch`).
+- [x] C13 Monitoring (single browser, background priority, batches of 5, every 30 min per lead): replies under the comment, reactions (best effort), Inbox + Message Requests + Spam folders (a request is opened/accepted and linked to the lead), one polite follow-up after ~24 h, "No response" after ~4 days, never a duplicate comment. "They messaged first" -> normal Messenger chat, the AI continues.
+- [x] C14 Timeline lines inside the chat + Comment / Messenger badge.
+- [x] C15 Once started, the other option is gone.
+- [x] D16 Scraper stores each comment/reply id + permalink (`comments.fb_comment_id/permalink`, same for replies; JS extractor reads `?comment_id=` / `reply_comment_id=` from the timestamp link). Links shown (FbLink) in the posts viewer (every comment and reply), AI Analysis cards + "Why this person?", Leads (table + detail), Inbox right panel. Old records show the post link + "Re-sync to get the exact comment link". The existing 22 posts get their ids on the next Sync All of their source.
+- [x] E17 Dashboard: recent activity only 8 (API also), "View all" -> /activity (25 per page). One definition for cards and funnel (`src/lib/dashboard-funnel.ts`, agent `compute_stats`): "In Inbox" = chat started (message sent or comment posted); funnel never exceeds 100% and each stage is a subset of the one before.
+- [x] E18 AI Analysis limit badge shows the typed number at once (agent writes `stopAt` into progress immediately + the page shows what you typed), and a limit can be set BEFORE the run ("Stop after how many matches?").
+- [x] E19 Dark-theme scrollbars everywhere (`styles.css`).
+- [x] 20 Tests: pytest + vitest + tsc + build; end-to-end smoke test with a fake Facebook: `agent/smoke/round2_server.py` + `round2_client.py` (run the server, then `python round2_client.py <SMOKE_TMP path it prints>`). All scenarios pass: sent-but-link-missing -> Sent, page load failure -> self-heal, rate-limit pause/resume, comment flow + monitoring + "they messaged first", per-source sync pausing for a chat job, join/follow/questions.
+
+## Round 2 decisions / notes
+- Not-started chats live in the app (browser storage); the agent only knows a chat after a way was chosen. Dashboard "Leads" card = leads not in Inbox; "In Inbox" = chats started. A lead moved to Inbox but still Not started is in neither card (it is in the funnel's "Added to Leads").
+- The retry queue lives in agent memory (like the start queue): an agent restart forgets it; the app then shows those chats as drafts with "Send to Messenger now".
+- A rate-limited new chat is retried only after the pause; comments are not affected by the message-request limit.
+- Facebook DOM parts written without being able to test on real Facebook (best effort, covered by fake-Facebook tests only): `facebook.post_comment`, `read_comment_activity`, `join_source`/`check_join_state`, Spam-folder tab, `accept_message_request`, popup dismissal, comment id extraction. First real run: leave Review mode ON and watch one comment.
+- Timeline lines from the agent are English (Chinese only for the app's own texts).
+- Old stage-1 `stuck` help card is gone (report_stuck only logs + screenshot now).
