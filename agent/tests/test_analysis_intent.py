@@ -441,3 +441,21 @@ def test_promoter_never_matches(monkeypatch):
         {"who": "promoter", "fit": "strong", "evidence": "explicit", "score": 95, "quote": "Subscribe to my channel sub4sub", "reason": "x"},
     )
     assert v["match"] is False and v["score"] <= 30 and v["sells_or_promotes"] is True
+
+
+def test_judge_retries_once_on_garbage_reply(monkeypatch):
+    p = _person(
+        "Retry Case",
+        [{"kind": "post", "text": "Please guide me to grow my YouTube channel", "time": "2026-11-23T05:00:00Z",
+          "post_id": "9", "parent": ""}],
+        _post("9", "x"),
+    )
+    replies = iter(["not json at all {\":{", json.dumps({"who": "seeker", "fit": "strong", "evidence": "explicit",
+                    "score": 90, "need": "growth", "quote": "Please guide me to grow my YouTube channel"})])
+    monkeypatch.setattr(eng, "_llm", lambda *a, **k: (next(replies), ""))
+    v, err = eng._judge(CFG, "People who need help with YouTube", p, None)
+    assert err == "" and v["match"] is True
+
+    monkeypatch.setattr(eng, "_llm", lambda *a, **k: ("garbage", ""))
+    v, err = eng._judge(CFG, "People who need help with YouTube", p, None)
+    assert v is None and "understand" in err

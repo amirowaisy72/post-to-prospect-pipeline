@@ -797,10 +797,16 @@ def _reference(p, where):
 
 
 def _judge(cfg, criteria, p, training=None, examples=""):
-    text, err = _llm(cfg, _judge_prompt(criteria, p, training, examples), 160)
-    if err:
-        return None, err
-    return _verdict(text, p, training)
+    prompt = _judge_prompt(criteria, p, training, examples)
+    for attempt in (1, 2):
+        text, err = _llm(cfg, prompt, 160)
+        if err:
+            return None, err
+        v, verr = _verdict(text, p, training)
+        if v is not None:
+            return v, ""
+        # small models sometimes answer with garbage (e.g. repeat the prompt): ask once more
+    return None, verr
 
 
 def _verdict(text, p, training=None):
