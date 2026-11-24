@@ -228,24 +228,25 @@ describe("chat-client", () => {
     expect(JSON.parse(String(init.body)).firstMessage).toBe("Hi Sana!");
   });
 
-  it("watch posts the approved threads, script and key; stop posts empty", async () => {
+  it("watch posts the approved threads with their instructions and the script (no cloud key); stop posts empty", async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ watching: true, threads: 1 }));
     vi.stubGlobal("fetch", fetchMock);
     const r = await chatWatch(DEFAULT_AGENT_URL, {
       accountId: "acc-1",
       threads: [
-        { threadId: "thread-1", profileUrl: "https://www.facebook.com/sana.mirza", profileName: "Sana", sourceType: "comment", sourceText: "hi" },
+        { threadId: "thread-1", profileUrl: "https://www.facebook.com/sana.mirza", profileName: "Sana", sourceType: "comment", sourceText: "hi", topic: "the guide", endGoal: "joins the group" },
       ],
       script: createSeedState().chatScript,
-      geminiKey: "secret-key",
-      model: "gemini-3.8-flash",
+      model: "qwen2.5:3b",
       dailyCap: 45,
     });
     expect(r.ok).toBe(true);
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     const body = JSON.parse(String(init.body));
-    expect(body.geminiKey).toBe("secret-key");
+    expect(body.geminiKey).toBeUndefined();
     expect(body.threads).toHaveLength(1);
+    expect(body.threads[0].topic).toBe("the guide");
+    expect(body.threads[0].endGoal).toBe("joins the group");
 
     let stopUrl = "";
     const stopMock = vi.fn(async (url: string) => {
@@ -285,18 +286,17 @@ describe("chat-client", () => {
   it("an agent error surfaces its detail", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => jsonResponse({ detail: "Gemini key is required" }, 400)),
+      vi.fn(async () => jsonResponse({ detail: "accountId is required" }, 400)),
     );
     const r = await chatWatch(DEFAULT_AGENT_URL, {
-      accountId: "acc-1",
+      accountId: "",
       threads: [],
       script: createSeedState().chatScript,
-      geminiKey: "",
-      model: "gemini-3.8-flash",
+      model: "qwen2.5:3b",
       dailyCap: 45,
     });
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toBe("Gemini key is required");
+    if (!r.ok) expect(r.error).toBe("accountId is required");
   });
 });
 

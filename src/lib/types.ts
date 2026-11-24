@@ -87,6 +87,9 @@ export interface Lead {
   quoteWhere?: "post" | "comment";
   /** Short context (the post the comment was under) for the first message. */
   contextText?: string;
+  /** Instructions copied to the chat when it starts (what to talk about / end goal). */
+  chatTopic?: string;
+  chatEndGoal?: string;
   /** The opening message that travels with this lead (editable). */
   firstMessage?: string;
   /** pending = the local AI is still writing it; ready = written by
@@ -170,7 +173,9 @@ export interface Activity {
 /** Which kind of Facebook activity the person was shortlisted from. */
 export type InboxSourceType = "comment" | "post";
 
-export type ChatThreadStatus = "active" | "done";
+/** active = the agent chats; done = you closed it; completed = the end
+ * goal was reached (the AI never writes to it again). */
+export type ChatThreadStatus = "active" | "done" | "completed";
 
 export interface ChatThread {
   id: string;
@@ -185,6 +190,10 @@ export interface ChatThread {
   sourceUrl: string;
   /** Optional note about why this person was shortlisted. */
   shortlistNote: string;
+  /** Your instruction: what the AI should talk about in this chat. */
+  topic?: string;
+  /** Your instruction: the end goal. When the person does it, the chat is Completed. */
+  endGoal?: string;
   status: ChatThreadStatus;
   createdAt: string;
 }

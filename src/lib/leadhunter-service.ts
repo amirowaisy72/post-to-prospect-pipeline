@@ -909,6 +909,8 @@ export function createLeadChats(
         shortlistNote: lead.category ?? "",
         firstMessageDelivery: "pending-messenger",
         ...(lead.firstMessage ? { firstMessageText: lead.firstMessage } : {}),
+        ...(lead.chatTopic ? { topic: lead.chatTopic } : {}),
+        ...(lead.chatEndGoal ? { endGoal: lead.chatEndGoal } : {}),
       },
       accountId,
       messageId,
@@ -1188,6 +1190,9 @@ export interface CreateThreadInput {
   /** Use this exact first message (e.g. the one written for a lead)
    * instead of composing one from the script template. */
   firstMessageText?: string;
+  /** What the AI should talk about / the end goal of this chat. */
+  topic?: string;
+  endGoal?: string;
 }
 
 export interface CreateThreadResult {
@@ -1279,6 +1284,8 @@ export function createChatThread(
     sourceText,
     sourceUrl,
     shortlistNote: input.shortlistNote.trim(),
+    ...(input.topic?.trim() ? { topic: input.topic.trim() } : {}),
+    ...(input.endGoal?.trim() ? { endGoal: input.endGoal.trim() } : {}),
     status: "active",
     createdAt: now,
   };
@@ -1362,10 +1369,66 @@ export function setThreadStatus(
   status: ChatThreadStatus,
 ): AppState {
   const thread = state.threads.find((t) => t.id === threadId);
-  if (!thread) return state;
-  return {
+  if (!thread || thread.status === status) return state;
+  const next: AppState = {
     ...state,
     threads: state.threads.map((t) => (t.id === threadId ? { ...t, status } : t)),
+  };
+  return syncLeadWithThread(next, thread, status);
+}
+
+/** A completed chat means its lead is Completed too (the final push
+ * is done); reopening the chat puts a completed lead back to New. */
+function syncLeadWithThread(state: AppState, thread: ChatThread, status: ChatThreadStatus): AppState {
+  const same = (l: Lead) => l.accountId === thread.accountId && sameUrl(l.profileUrl, thread.profileUrl);
+  if (status === "completed" && state.leads.some((l) => same(l) && l.status !== "completed")) {
+    return { ...state, leads: state.leads.map((l) => (same(l) ? { ...l, status: "completed" as const } : l)) };
+  }
+  if (status !== "completed" && state.leads.some((l) => same(l) && l.status === "completed")) {
+    return { ...state, leads: state.leads.map((l) => (same(l) && l.status === "completed" ? { ...l, status: "new" as const } : l)) };
+  }
+  return state;
+}
+
+/** Save what the AI should talk about in this chat and its end goal. */
+export function setThreadInstructions(
+  state: AppState,
+  threadId: string,
+  instructions: { topic: string; endGoal: string },
+): AppState {
+  const thread = state.threads.find((t) => t.id === threadId);
+  if (!thread) return state;
+  const topic = instructions.topic.trim();
+  const endGoal = instructions.endGoal.trim();
+  if ((thread.topic ?? "") === topic && (thread.endGoal ?? "") === endGoal) return state;
+  return {
+    ...state,
+    threads: state.threads.map((t) => {
+      if (t.id !== threadId) return t;
+      const { topic: _t, endGoal: _e, ...rest } = t;
+      return { ...rest, ...(topic ? { topic } : {}), ...(endGoal ? { endGoal } : {}) };
+    }),
+  };
+}
+
+/** Save instructions on a lead (copied to its chat when the chat starts). */
+export function setLeadInstructions(
+  state: AppState,
+  leadId: string,
+  instructions: { topic: string; endGoal: string },
+): AppState {
+  const lead = state.leads.find((l) => l.id === leadId);
+  if (!lead) return state;
+  const topic = instructions.topic.trim();
+  const endGoal = instructions.endGoal.trim();
+  if ((lead.chatTopic ?? "") === topic && (lead.chatEndGoal ?? "") === endGoal) return state;
+  return {
+    ...state,
+    leads: state.leads.map((l) => {
+      if (l.id !== leadId) return l;
+      const { chatTopic: _t, chatEndGoal: _e, ...rest } = l;
+      return { ...rest, ...(topic ? { chatTopic: topic } : {}), ...(endGoal ? { chatEndGoal: endGoal } : {}) };
+    }),
   };
 }
 
@@ -1504,6 +1567,9 @@ export interface LiveChatThread {
   threadId: string;
   status: string;
   messengerThreadUrl?: string | null;
+  /** Reply queue on the agent: pending / drafting / ready (null = none waiting). */
+  replyState?: string | null;
+  waitingSince?: string | null;
   messages: {
     id: string;
     role: ChatMessageRole;
@@ -1636,6 +1702,14 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
       changed = true;
     }
   }
-  if (!changed) return state;
-  return { ...state, chatMessages: [...next.values()] };
+  // The agent declares a chat Completed when the person did what your
+  // end goal asks: the chat and its lead become Completed here too.
+  let result: AppState = changed ? { ...state, chatMessages: [...next.values()] } : state;
+  for (const thread of live) {
+    const t = result.threads.find((x) => x.id === thread.threadId);
+    if (t && thread.status === "completed" && t.status !== "completed") {
+      result = setThreadStatus(result, t.id, "completed");
+    }
+  }
+  return result;
 }

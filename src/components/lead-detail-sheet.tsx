@@ -11,11 +11,17 @@ import { sameUrl } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 
 export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; onClose: () => void }) {
-  const { state, setLeadStatus, editLeadFirstMessage, regenerateLeadFirstMessage } = useStore();
+  const { state, setLeadStatus, editLeadFirstMessage, regenerateLeadFirstMessage, updateLeadInstructions } = useStore();
   const lead = state.leads.find((l) => l.id === leadId);
   const [msg, setMsg] = useState("");
+  const [topic, setTopic] = useState("");
+  const [goal, setGoal] = useState("");
   // Follow the stored message (it arrives from the local AI after the lead is added).
   useEffect(() => setMsg(lead?.firstMessage ?? ""), [lead?.id, lead?.firstMessage]);
+  useEffect(() => {
+    setTopic(lead?.chatTopic ?? "");
+    setGoal(lead?.chatEndGoal ?? "");
+  }, [lead?.id, lead?.chatTopic, lead?.chatEndGoal]);
   const hasThread = !!lead && state.threads.some((t) => t.accountId === lead.accountId && sameUrl(t.profileUrl, lead.profileUrl));
   const post = lead && state.posts.find((p) => p.id === lead.sourcePostId);
   const source = post && state.sources.find((s) => s.id === post.sourceId);
@@ -86,6 +92,25 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
                 </>
               )}
             </section>
+
+            {!hasThread && (
+              <section className="mt-6">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Chat instructions</h3>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Optional. The AI talks only about this and works toward this end goal once the chat starts.
+                </p>
+                <Textarea aria-label="What to talk about" className="mt-1.5" rows={2} value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="What to talk about with this person" />
+                <Textarea aria-label="End goal" className="mt-1.5" rows={2} value={goal} onChange={(e) => setGoal(e.target.value)} placeholder="End goal (e.g. they join my WhatsApp group)" />
+                <Button
+                  size="sm"
+                  className="mt-2"
+                  disabled={topic.trim() === (lead.chatTopic ?? "") && goal.trim() === (lead.chatEndGoal ?? "")}
+                  onClick={() => updateLeadInstructions(lead.id, { topic, endGoal: goal })}
+                >
+                  Save instructions
+                </Button>
+              </section>
+            )}
 
             {!post && lead.sourcePostUrl && (
               <section className="mt-6">

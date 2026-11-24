@@ -3,6 +3,7 @@ import {
   Ban,
   CheckCircle2,
   ExternalLink,
+  Flag,
   Inbox as InboxIcon,
   MessageSquarePlus,
   Send,
@@ -10,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -80,6 +82,9 @@ function InboxPage() {
     refreshChatLive,
     sendChatWatch,
     stopAllChatting,
+    completeThread,
+    updateThreadInstructions,
+    replyQueue,
   } = useStore();
   const { accountId } = useActiveAccountData();
   const account = state.accounts.find((a) => a.id === accountId);
@@ -98,6 +103,10 @@ function InboxPage() {
   const [replyText, setReplyText] = useState("");
   const [ownText, setOwnText] = useState("");
   const [draft, setDraft] = useState<ChatScript>(state.chatScript);
+  // Per-chat instructions (what to talk about / the end goal) being edited.
+  const [topicText, setTopicText] = useState("");
+  const [goalText, setGoalText] = useState("");
+  const [view, setView] = useState<"all" | "active" | "completed" | "done">("all");
   // Live agent state: null = not checked yet.
   const [agentOnline, setAgentOnline] = useState<boolean | null>(null);
   const [watching, setWatching] = useState(false);
@@ -165,14 +174,21 @@ function InboxPage() {
     return 2;
   };
   const lastAt = (id: string) => messagesForThread(state, id).at(-1)?.createdAt ?? "";
-  const sortedThreads = [...allThreads].sort(
+  const sortedAll = [...allThreads].sort(
     (a, b) => rank(a) - rank(b) || lastAt(b.id).localeCompare(lastAt(a.id)),
   );
+  const countOf = (v: "active" | "completed" | "done") => sortedAll.filter((t) => t.status === v).length;
+  const sortedThreads = view === "all" ? sortedAll : sortedAll.filter((t) => t.status === view);
   const PAGE_SIZE = 10;
   const pageCount = Math.max(1, Math.ceil(sortedThreads.length / PAGE_SIZE));
   const curPage = Math.min(page, pageCount);
   const pagedThreads = sortedThreads.slice((curPage - 1) * PAGE_SIZE, curPage * PAGE_SIZE);
-  const selected = sortedThreads.find((t) => t.id === selectedId) ?? null;
+  const selected = sortedAll.find((t) => t.id === selectedId) ?? null;
+  // Follow the open chat's saved instructions.
+  useEffect(() => {
+    setTopicText(selected?.topic ?? "");
+    setGoalText(selected?.endGoal ?? "");
+  }, [selected?.id, selected?.topic, selected?.endGoal]);
   const messages = selected ? messagesForThread(state, selected.id) : [];
   // Wall clock for the send-stage age ("· 45s"). Ticks once a second
   // only while the open thread has a send in flight — otherwise the
@@ -314,6 +330,14 @@ function InboxPage() {
       history: messages.map((m) => ({ role: m.role, text: m.text })),
     });
     addChatMessage(selected.id, "agent", text);
+  };
+
+  const instructionsChanged =
+    !!selected && (topicText.trim() !== (selected.topic ?? "") || goalText.trim() !== (selected.endGoal ?? ""));
+  const saveInstructions = () => {
+    if (!selected) return;
+    updateThreadInstructions(selected.id, { topic: topicText, endGoal: goalText });
+    toast.success("Instructions saved — the AI will follow only these in this chat");
   };
 
   const saveScript = () => {
@@ -526,9 +550,35 @@ function InboxPage() {
                     </Button>
                   </div>
                 )}
+                <div className="flex flex-wrap gap-1.5 pb-1" role="tablist" aria-label="Filter chats">
+                  {(
+                    [
+                      ["all", "All", sortedAll.length],
+                      ["active", "Active", countOf("active")],
+                      ["completed", "Completed", countOf("completed")],
+                      ["done", "Done", countOf("done")],
+                    ] as const
+                  ).map(([key, label, n]) => (
+                    <Button
+                      key={key}
+                      size="sm"
+                      role="tab"
+                      aria-selected={view === key}
+                      variant={view === key ? "default" : "outline"}
+                      onClick={() => {
+                        setView(key);
+                        setPage(1);
+                      }}
+                    >
+                      {label} · {n}
+                    </Button>
+                  ))}
+                </div>
                 {sortedThreads.length === 0 ? (
-                  <EmptyState title="No chats yet">
-                    Start your first chat with a shortlisted candidate.
+                  <EmptyState title={sortedAll.length === 0 ? "No chats yet" : "No chats in this view"}>
+                    {sortedAll.length === 0
+                      ? "Start your first chat with a shortlisted candidate."
+                      : "Pick another tab above."}
                   </EmptyState>
                 ) : (
                   pagedThreads.map((t) => {
@@ -546,14 +596,25 @@ function InboxPage() {
                             <span className="truncate text-sm font-semibold text-foreground">
                               {t.profileName}
                             </span>
-                            <Badge variant={t.status === "active" ? "success" : "neutral"}>
-                              {t.status === "active" ? "Active" : "Done"}
+                            <Badge
+                              variant={t.status === "active" ? "success" : t.status === "completed" ? "info" : "neutral"}
+                            >
+                              {t.status === "active" ? "Active" : t.status === "completed" ? "Completed" : "Done"}
                             </Badge>
                           </div>
                           <p className="mt-0.5 truncate text-xs text-muted-foreground">
                             {t.sourceType === "comment" ? "From a comment" : "From a post"}
                             {t.shortlistNote ? ` · ${t.shortlistNote}` : ""}
                           </p>
+                          {t.status === "active" && replyQueue[t.id] && (
+                            <p className="mt-1 text-xs font-medium text-primary">
+                              {replyQueue[t.id]!.state === "ready"
+                                ? "Reply ready — sending soon"
+                                : replyQueue[t.id]!.state === "drafting"
+                                  ? "AI is writing a reply…"
+                                  : "Waiting for the AI to write a reply"}
+                            </p>
+                          )}
                           {last && (
                             <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">
                               {last.role === "agent" ? "You: " : `${t.profileName.split(" ")[0]}: `}
@@ -632,11 +693,23 @@ function InboxPage() {
                     </CardDescription>
                   </div>
                   <div className="flex gap-2">
+                    {selected.status === "active" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        title="The end goal is reached: the lead becomes Completed and the AI stops writing to this person"
+                        onClick={() => void completeThread(selected.id, true)}
+                      >
+                        <Flag /> Mark completed
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="sm"
                       onClick={() =>
-                        setThreadStatus(selected.id, selected.status === "active" ? "done" : "active")
+                        selected.status === "completed"
+                          ? void completeThread(selected.id, false)
+                          : setThreadStatus(selected.id, selected.status === "active" ? "done" : "active")
                       }
                     >
                       <CheckCircle2 />
@@ -662,6 +735,46 @@ function InboxPage() {
                   <blockquote className="rounded-lg border-l-2 border-primary bg-muted/40 p-3 text-sm italic text-muted-foreground">
                     Shortlisted from: “{selected.sourceText}”
                   </blockquote>
+
+                  {selected.status === "completed" && (
+                    <div className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm">
+                      <strong>Completed.</strong> The end goal was reached, so this lead is final. The AI will
+                      not write to this person any more.
+                    </div>
+                  )}
+
+                  <div className="space-y-3 rounded-lg border p-3">
+                    <div>
+                      <p className="text-sm font-semibold text-foreground">Instructions for this chat</p>
+                      <p className="text-xs text-muted-foreground">
+                        The AI talks only about this and works only toward this end goal. If the person asks
+                        about something else, it asks you instead of answering.
+                      </p>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="chat-topic">What to talk about</Label>
+                      <Textarea
+                        id="chat-topic"
+                        rows={2}
+                        value={topicText}
+                        onChange={(e) => setTopicText(e.target.value)}
+                        placeholder="e.g. Only the free YouTube starter guide: how to grow the channel step by step"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="chat-goal">End goal</Label>
+                      <Textarea
+                        id="chat-goal"
+                        rows={2}
+                        value={goalText}
+                        onChange={(e) => setGoalText(e.target.value)}
+                        placeholder="e.g. The person joins my WhatsApp group (when they do, the chat is marked Completed)"
+                      />
+                    </div>
+                    <Button size="sm" disabled={!instructionsChanged} onClick={saveInstructions}>
+                      Save instructions
+                    </Button>
+                  </div>
 
                   <div
                     ref={boxRef}
@@ -756,8 +869,8 @@ function InboxPage() {
                         </Button>
                       </div>
                       <p className="text-xs text-muted-foreground">
-                        Local draft helper — when the agent is watching, live replies arrive
-                        automatically from Gemini. Use this only to draft a reply by hand.
+                        Local draft helper — when the agent is watching, live replies are
+                        written automatically by the local AI. Use this only to draft a reply by hand.
                       </p>
                     </div>
                   )}

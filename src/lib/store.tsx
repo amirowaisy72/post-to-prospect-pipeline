@@ -23,8 +23,10 @@ import {
   agentSignin,
   agentStatus,
   agentUnwatch,
+  chatComplete,
   chatFirstMessage,
   chatForget,
+  chatInstructions,
   chatStartBatch,
   chatHealth,
   chatStart,
@@ -94,6 +96,15 @@ interface StoreValue {
   }>;
   /** Remove a wrongly picked lead from Leads (only when no chat exists). */
   removeLead: (leadId: string) => boolean;
+  /** What the AI should talk about in this chat + the end goal. */
+  updateThreadInstructions: (threadId: string, instructions: { topic: string; endGoal: string }) => void;
+  /** Instructions on a lead (copied to its chat when the chat starts). */
+  updateLeadInstructions: (leadId: string, instructions: { topic: string; endGoal: string }) => void;
+  /** Mark a chat Completed (end goal reached) or reopen it. The agent
+   * never writes to a completed chat. */
+  completeThread: (threadId: string, completed: boolean) => Promise<void>;
+  /** Live reply queue per chat (not saved): pending / drafting / ready. */
+  replyQueue: Record<string, { state: string; waitingSince: string | null }>;
   /** Save the opening message you edited for a lead. */
   editLeadFirstMessage: (leadId: string, text: string) => void;
   /** Ask the local AI to write this lead's opening message again. */
@@ -165,6 +176,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state);
   stateRef.current = state;
   const firstTemplates = useRef<Record<string, string>>({});
+  const [replyQueue, setReplyQueue] = useState<
+    Record<string, { state: string; waitingSince: string | null }>
+  >({});
 
   // Opening messages for new leads are written by the LOCAL model
   // (Ollama via the agent), one lead at a time so the PC never
@@ -359,10 +373,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         firstMessage: firstTemplates.current[messageId] ?? message.text,
         aiFirst: svc.messagesForThread(s, thread.id).filter((m) => m.role === "agent").length <= 1,
         script: s.chatScript,
-        geminiKey: s.settings.geminiApiKey.trim(),
-        model: s.settings.model,
-        provider: s.settings.provider,
+        // Chat AI is always the local model (Ollama), never a cloud one.
+        model: s.settings.provider === "ollama" ? s.settings.model : "",
         ollamaUrl: s.settings.ollamaUrl,
+        ...(thread.topic ? { topic: thread.topic } : {}),
+        ...(thread.endGoal ? { endGoal: thread.endGoal } : {}),
         dailyCap: svc.dailyChatLimit(account, nowIso()),
       });
       if (!r.ok) {
@@ -519,6 +534,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState(next);
         return true;
       },
+      updateThreadInstructions: (threadId, instructions) => {
+        setState((s) => svc.setThreadInstructions(s, threadId, instructions));
+        void chatInstructions(stateRef.current.settings.agentUrl, {
+          threadId,
+          topic: instructions.topic.trim(),
+          endGoal: instructions.endGoal.trim(),
+        });
+      },
+      updateLeadInstructions: (leadId, instructions) =>
+        setState((s) => svc.setLeadInstructions(s, leadId, instructions)),
+      completeThread: async (threadId, completed) => {
+        setState((s) => svc.setThreadStatus(s, threadId, completed ? "completed" : "active"));
+        const r = await chatComplete(stateRef.current.settings.agentUrl, threadId, completed);
+        if (!r.ok) toast.error(`The agent could not be told: ${r.error}`);
+      },
+      replyQueue,
       editLeadFirstMessage: (leadId, text) =>
         setState((s) => svc.setLeadFirstMessage(s, leadId, text, "ready")),
       regenerateLeadFirstMessage: (leadId) => {
@@ -641,6 +672,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const threads = await chatThreads(s.settings.agentUrl);
         if (threads.ok) {
           setState((prev) => svc.mergeLiveThreads(prev, threads.value.threads));
+          const q: Record<string, { state: string; waitingSince: string | null }> = {};
+          for (const t of threads.value.threads)
+            if (t.replyState) q[t.threadId] = { state: t.replyState, waitingSince: t.waitingSince ?? null };
+          setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
         }
         return { online: true, watching: threads.ok ? threads.value.watching : health.value.watching };
       },
@@ -653,10 +688,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           .threadsForAccount(s, accountId)
           .filter((t) => t.status === "active");
         if (active.length === 0) return true; // nothing to watch
-        if (s.settings.provider === "gemini" && !s.settings.geminiApiKey.trim()) {
-          toast.error("Add your Gemini API key in Configurations first — the agent cannot draft replies without it.");
-          return false;
-        }
         const r = await chatWatch(s.settings.agentUrl, {
           accountId,
           threads: active.map((t) => ({
@@ -665,10 +696,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             profileName: t.profileName,
             sourceType: t.sourceType,
             sourceText: t.sourceText,
+            topic: t.topic ?? "",
+            endGoal: t.endGoal ?? "",
           })),
           script: s.chatScript,
-          geminiKey: s.settings.geminiApiKey.trim(),
-          model: s.settings.model, provider: s.settings.provider, ollamaUrl: s.settings.ollamaUrl,
+          // Replies are written by the local model (Ollama) only.
+          model: s.settings.provider === "ollama" ? s.settings.model : "",
+          ollamaUrl: s.settings.ollamaUrl,
           dailyCap: svc.dailyChatLimit(account, nowIso()),
         });
         if (!r.ok) {
@@ -715,7 +749,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       unwatchAgent: () => agentUnwatch(stateRef.current.settings.agentUrl),
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
-  }, [state, hydrated, apply]);
+  }, [state, hydrated, apply, replyQueue]);
 
   // After a reload: finish any opening messages still pending.
   useEffect(() => {

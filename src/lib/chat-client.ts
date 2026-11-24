@@ -34,10 +34,10 @@ export interface ChatStartInput {
   firstMessage: string;
   aiFirst?: boolean;
   script?: ChatScript;
-  geminiKey?: string;
   model?: string;
-  provider?: string;
   ollamaUrl?: string;
+  topic?: string;
+  endGoal?: string;
   dailyCap: number;
 }
 
@@ -47,14 +47,16 @@ export interface ChatWatchThread {
   profileName: string;
   sourceType: "comment" | "post";
   sourceText: string;
+  /** Your instructions for this chat. */
+  topic?: string;
+  endGoal?: string;
 }
 
 export interface ChatWatchInput {
   accountId: string;
   threads: ChatWatchThread[];
   script: ChatScript;
-  geminiKey: string;
-  provider?: string;
+  /** Replies are always written by the local model (Ollama). */
   ollamaUrl?: string;
   model: string;
   dailyCap: number;
@@ -120,7 +122,7 @@ export async function chatStart(
   }, 20000);
 }
 
-export type ChatStartItem = Omit<ChatStartInput, "aiFirst" | "script" | "geminiKey" | "model" | "provider" | "ollamaUrl">;
+export type ChatStartItem = Omit<ChatStartInput, "aiFirst" | "script" | "model" | "ollamaUrl">;
 
 /** Queue many first messages at once. The agent sends them one at a
  * time with a human pause between two chats, inside the daily cap. */
@@ -206,6 +208,31 @@ export async function chatThreads(
   agentUrl: string,
 ): Promise<ChatResult<{ threads: ChatAgentThread[]; watching: boolean }>> {
   return call(agentUrl, "/chat/threads", undefined, 8000);
+}
+
+/** Save one chat's instructions (what to talk about, end goal) on the agent. */
+export async function chatInstructions(
+  agentUrl: string,
+  input: { threadId: string; topic: string; endGoal: string },
+): Promise<ChatResult<{ ok: boolean }>> {
+  return call(agentUrl, "/chat/instructions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, 15000);
+}
+
+/** Mark a chat Completed (or reopen it) on the agent. */
+export async function chatComplete(
+  agentUrl: string,
+  threadId: string,
+  completed: boolean,
+): Promise<ChatResult<{ ok: boolean; status: string }>> {
+  return call(agentUrl, "/chat/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadId, completed }),
+  }, 15000);
 }
 
 /** Stop ALL chatting immediately. */
