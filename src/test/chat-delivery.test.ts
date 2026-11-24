@@ -152,7 +152,7 @@ describe("mergeLiveThreads", () => {
     const state = withThread();
     const merged = mergeLiveThreads(state, [
       live({ messages: [
-        { id: "msg-1", role: "agent" as const, text: "Hi Sana!", delivery: "in-app" as const, sentAt: NOW },
+        { id: "msg-1", role: "agent" as const, text: state.chatMessages[0]!.text, delivery: "in-app" as const, sentAt: NOW },
       ] }),
     ]);
     expect(merged).toBe(state);
@@ -441,7 +441,7 @@ describe("mergeLiveThreads send stages", () => {
           {
             id: "msg-1",
             role: "agent" as const,
-            text: "Hi Sana!",
+            text: state.chatMessages[0]!.text,
             delivery: "in-app" as const,
             sentAt: NOW,
             sendStage: null,
