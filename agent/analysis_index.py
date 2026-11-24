@@ -422,12 +422,15 @@ def fts_search(db, terms, source_ids, limit=3000) -> dict:
 # ----------------------------------------------------------------------
 def _embed(cfg, texts):
     url = ((cfg or {}).get("ollamaUrl") or "http://127.0.0.1:11434").rstrip("/") + "/api/embed"
-    r = httpx.post(
-        url,
-        json={"model": EMBED_MODEL, "input": texts, "keep_alive": "30m",
-              "options": {"num_thread": __import__("analysis_engine")._cpu_threads()}},
-        timeout=600,
-    )
+    import local_llm
+
+    with local_llm.background_slot():  # one local AI request at a time, chat first
+        r = httpx.post(
+            url,
+            json={"model": EMBED_MODEL, "input": texts, "keep_alive": "30m",
+                  "options": {"num_thread": __import__("analysis_engine")._cpu_threads()}},
+            timeout=600,
+        )
     r.raise_for_status()
     return r.json().get("embeddings") or []
 

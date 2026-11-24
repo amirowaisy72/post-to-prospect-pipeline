@@ -502,6 +502,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           stateRef.current = stale.state;
           setState(stale.state);
           await writeFirstMessages();
+          // The rewritten messages reach stateRef on the next render: wait for
+          // them (at most ~3 s; an agent that is down leaves them pending).
+          const waitingFor = new Set(stale.ids);
+          for (
+            let i = 0;
+            i < 60 &&
+            stateRef.current.leads.some((l) => waitingFor.has(l.id) && l.firstMessageState === "pending");
+            i++
+          )
+            await new Promise((res) => window.setTimeout(res, 50));
         }
         const fresh = stateRef.current;
         const plan = svc.planLeadChats(fresh, accountId);

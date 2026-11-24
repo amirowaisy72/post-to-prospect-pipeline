@@ -897,14 +897,18 @@ export function firstMessageIsStale(lead: Lead): boolean {
 
 /** Mark every stale opening message of this account's open leads as
  * "pending" so the local AI rewrites it with the current prompt. */
-export function markStaleFirstMessages(state: AppState, accountId: string): { state: AppState; count: number } {
+export function markStaleFirstMessages(
+  state: AppState,
+  accountId: string,
+): { state: AppState; count: number; ids: string[] } {
   const ids = new Set(
     state.leads
       .filter((l) => l.accountId === accountId && isOpenLead(state, l) && firstMessageIsStale(l))
       .map((l) => l.id),
   );
-  if (ids.size === 0) return { state, count: 0 };
+  if (ids.size === 0) return { state, count: 0, ids: [] };
   return {
+    ids: [...ids],
     state: { ...state, leads: state.leads.map((l) => (ids.has(l.id) ? { ...l, firstMessageState: "pending" } : l)) },
     count: ids.size,
   };

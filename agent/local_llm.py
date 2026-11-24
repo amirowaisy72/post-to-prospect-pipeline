@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import os
 import threading
+import time
+from contextlib import contextmanager
 
 import httpx
 
@@ -28,6 +30,28 @@ DEFAULT_CHAT_MODEL = "qwen2.5:3b"
 
 _LLM_LOCK = threading.Lock()
 _LOWERED: set = set()
+# Chat work (first messages, replies, goal checks) always goes before
+# background work (AI Analysis judging, embeddings): a chat call that is
+# waiting makes the background callers hold back until it has had its turn.
+_CHAT_WAITING = 0
+_WAIT_LOCK = threading.Lock()
+
+
+@contextmanager
+def background_slot():
+    """The ONE-request-at-a-time slot for background AI work (AI Analysis).
+    Waits for any waiting chat call first, so the Inbox never queues
+    behind a long analysis (it waits at most for the request in flight)."""
+    # Never block on the lock itself (a blocked caller could jump ahead of a
+    # chat call that arrives later): poll, and only try while no chat waits.
+    while True:
+        if _CHAT_WAITING == 0 and _LLM_LOCK.acquire(blocking=False):
+            break
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        _LLM_LOCK.release()
 
 
 def cpu_threads() -> int:
@@ -83,7 +107,15 @@ def generate(
     post = post or httpx.post
     model = resolve_model("ollama", model)
     url = (ollama_url or DEFAULT_OLLAMA_URL).rstrip("/") + "/api/generate"
-    with _LLM_LOCK:
+    global _CHAT_WAITING
+    with _WAIT_LOCK:
+        _CHAT_WAITING += 1
+    try:
+        _LLM_LOCK.acquire()
+    finally:
+        with _WAIT_LOCK:
+            _CHAT_WAITING -= 1
+    try:
         try:
             r = post(
                 url,
@@ -104,6 +136,8 @@ def generate(
             lower_ollama_priority()
         except Exception as e:  # noqa: BLE001
             return "", f"Ollama {type(e).__name__}: {e}"
+    finally:
+        _LLM_LOCK.release()
     if r.status_code != 200:
         return "", f"Ollama HTTP {r.status_code}: {str(getattr(r, 'text', ''))[:150]}"
     try:

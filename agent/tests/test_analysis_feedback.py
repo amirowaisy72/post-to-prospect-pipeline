@@ -108,3 +108,14 @@ def test_rejected_person_is_dropped_from_saved_results_and_never_returns(monkeyp
 
     v2 = run()  # a later run: the rejected person stays out
     assert {m["name"] for m in v2["matches"]} == {"Sidra M"}
+
+
+def test_engine_really_uses_the_feedback_vectors(monkeypatch):
+    """Regression: a stub once replaced feedback_vectors with ([], []), so good /
+    not-a-lead decisions never reached the ranking."""
+    import analysis_engine as E
+    import analysis_feedback as F
+
+    monkeypatch.setattr(F, "vectors", lambda db, cfg, fb: (["g"], ["b"]))
+    assert E.feedback_vectors(None, {}, {}) == (["g"], ["b"])
+    assert E.feedback_examples({}, {}) == ""  # judge examples stay off (measured on the gold set)

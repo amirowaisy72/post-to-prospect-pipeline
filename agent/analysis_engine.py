@@ -37,6 +37,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+import local_llm
+
 BASE = "https://www.facebook.com"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -73,13 +75,6 @@ def feedback_examples(fb, people) -> str:
 
     return F.examples(fb)
 
-
-def feedback_vectors(db, cfg, fb):
-    return [], []
-
-
-def feedback_examples(fb, people) -> str:
-    return ""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS analysis_runs (
@@ -541,24 +536,26 @@ def _llm(cfg, prompt: str, max_tokens=None):
     one core left free, low process priority, model kept loaded."""
     if cfg["provider"] == "ollama":
         try:
-            r = httpx.post(
-                (cfg.get("ollamaUrl") or "http://127.0.0.1:11434").rstrip("/")
-                + "/api/generate",
-                json={
-                    "model": cfg["model"],
-                    "prompt": prompt,
-                    "stream": False,
-                    "format": "json",
-                    "keep_alive": "30m",
-                    "options": {
-                        "temperature": 0.1,
-                        "num_ctx": cfg.get("num_ctx", 4096),
-                        "num_thread": cfg.get("num_thread") or _cpu_threads(),
-                        **({"num_predict": max_tokens} if max_tokens else {}),
+            # one local AI request at a time, and chat goes first (local_llm)
+            with local_llm.background_slot():
+                r = httpx.post(
+                    (cfg.get("ollamaUrl") or "http://127.0.0.1:11434").rstrip("/")
+                    + "/api/generate",
+                    json={
+                        "model": cfg["model"],
+                        "prompt": prompt,
+                        "stream": False,
+                        "format": "json",
+                        "keep_alive": "30m",
+                        "options": {
+                            "temperature": 0.1,
+                            "num_ctx": cfg.get("num_ctx", 4096),
+                            "num_thread": cfg.get("num_thread") or _cpu_threads(),
+                            **({"num_predict": max_tokens} if max_tokens else {}),
+                        },
                     },
-                },
-                timeout=cfg.get("timeout", 600),
-            )
+                    timeout=cfg.get("timeout", 600),
+                )
             _lower_ollama_priority()
             if r.status_code != 200:
                 return "", f"Ollama HTTP {r.status_code}: {r.text[:150]}"

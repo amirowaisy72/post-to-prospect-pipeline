@@ -149,3 +149,41 @@ def test_sync_all_validation_and_stop(monkeypatch, tmp_path):
         time.sleep(0.05)
     assert not v["running"]
     assert v["sources"][1]["status"] == "skipped"
+
+
+def test_chat_ai_calls_go_before_background_analysis_calls():
+    """local_llm: one AI request at a time; a waiting chat call beats a waiting analysis call."""
+    import threading as th
+
+    import local_llm
+
+    order = []
+    gate = th.Event()
+
+    def busy():  # an analysis request that is in flight
+        with local_llm.background_slot():
+            gate.wait(5)
+            order.append("analysis-1")
+
+    t1 = th.Thread(target=busy)
+    t1.start()
+    time.sleep(0.1)
+
+    def analysis_2():
+        with local_llm.background_slot():
+            order.append("analysis-2")
+
+    def chat():
+        local_llm.generate("hi", post=lambda url, json=None, timeout=None: type("R", (), {"status_code": 200, "text": "", "json": lambda self: {"response": "ok"}})())
+        order.append("chat")
+
+    ta = th.Thread(target=analysis_2)
+    tc = th.Thread(target=chat)
+    ta.start()
+    time.sleep(0.05)
+    tc.start()  # chat arrives AFTER analysis-2 started waiting
+    time.sleep(0.2)
+    gate.set()
+    for t in (t1, ta, tc):
+        t.join(5)
+    assert order == ["analysis-1", "chat", "analysis-2"]
