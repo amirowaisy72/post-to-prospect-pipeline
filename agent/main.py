@@ -917,7 +917,7 @@ def _join_recheck_loop():
     import join_flow
 
     while True:
-        time.sleep(600)
+        threading.Event().wait(600)
         try:
             with db._connect() as conn:
                 rows = [dict(r) for r in conn.execute("SELECT * FROM sources WHERE status='requested'").fetchall()]
@@ -1511,7 +1511,7 @@ def _comment_loop():
             idle = 0 if (work or monitor_due) else idle + 1
         except Exception as exc:  # noqa: BLE001
             agent_log(f"comment loop failed: {exc}")
-        time.sleep(15)
+        threading.Event().wait(15)
 
 
 def _ensure_comment_thread():
@@ -1822,7 +1822,7 @@ def _help_watcher_loop():
     """Detect by itself that the human has fixed PIN / login / checkpoint
     and carry on - no 'I fixed it' click needed."""
     while True:
-        time.sleep(20)
+        threading.Event().wait(20)  # not time.sleep: tests patch it
         info = help_requests.get_help()
         if not info:
             continue

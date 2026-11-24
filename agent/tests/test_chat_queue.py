@@ -200,11 +200,18 @@ class TestQueueLoop:
         assert selfheal.next_step("not signed in", 1)["action"] == "human"
 
     def test_a_normal_failure_does_not_end_the_batch(self, monkeypatch):
+        import selfheal
+
+        monkeypatch.setattr(selfheal, "OTHER_RETRY_SECONDS", 0)  # retry at once in the test
         main, calls, _ = self._main(
             monkeypatch, outcome={"thread-1": "message box not found"})
         chat.enqueue_starts(_payloads(2))
         main._start_queue_loop()
-        assert calls == ["thread-1", "thread-2"]
+        # thread-2 is NOT blocked by thread-1's trouble; thread-1 is retried (self-healing)
+        # and finally left Failed after the maximum number of tries
+        assert calls[:2] == ["thread-1", "thread-2"]
+        assert calls.count("thread-1") == selfheal.MAX_ATTEMPTS
+        assert db.get_chat_thread("thread-1")["status"] == "failed"
 
     def test_stop_before_start_sends_nothing(self, monkeypatch):
         main, calls, _ = self._main(monkeypatch)
