@@ -25,6 +25,7 @@ import {
   agentUnwatch,
   chatFirstMessage,
   chatForget,
+  chatStartBatch,
   chatHealth,
   chatStart,
   chatStop,
@@ -81,6 +82,18 @@ interface StoreValue {
   runAnalysis: (postIds: string[]) => svc.AnalysisResult;
   saveLeads: (leads: Lead[], postCount: number) => void;
   setLeadStatus: (leadId: string, status: LeadStatus) => void;
+  /** "Select All To Initiate Chat": start a chat with every lead that
+   * has none yet. The agent sends the opening messages one at a
+   * time with human pauses, inside the daily limit. */
+  initiateLeadChats: () => Promise<{
+    queued: number;
+    waitingForMessage: number;
+    alreadyChatted: number;
+    badLink: number;
+    error?: string;
+  }>;
+  /** Remove a wrongly picked lead from Leads (only when no chat exists). */
+  removeLead: (leadId: string) => boolean;
   /** Save the opening message you edited for a lead. */
   editLeadFirstMessage: (leadId: string, text: string) => void;
   /** Ask the local AI to write this lead's opening message again. */
@@ -436,6 +449,75 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       saveLeads: (leads, postCount) => {
         setState((s) => svc.addLeads(s, leads, activeId, postCount, nowIso()).state);
         window.setTimeout(() => void writeFirstMessages(), 0);
+      },
+      initiateLeadChats: async () => {
+        const s = stateRef.current;
+        const accountId = s.activeAccountId;
+        const account = s.accounts.find((a) => a.id === accountId);
+        const empty = { queued: 0, waitingForMessage: 0, alreadyChatted: 0, badLink: 0 };
+        if (!account) return { ...empty, error: "Create an account first." };
+        const plan = svc.planLeadChats(s, accountId);
+        const counts = {
+          waitingForMessage: plan.waitingForMessage,
+          alreadyChatted: plan.alreadyChatted,
+          badLink: plan.badLink,
+        };
+        if (plan.eligible.length === 0) return { queued: 0, ...counts };
+        const cap = svc.dailyChatLimit(account, nowIso());
+        if (cap <= 0) {
+          return {
+            queued: 0,
+            ...counts,
+            error: "This account is too new to send messages yet (daily limit is 0).",
+          };
+        }
+        const made = svc.createLeadChats(s, accountId, plan.eligible, newId, nowIso());
+        if (made.started.length === 0) return { queued: 0, ...counts };
+        setState(made.state);
+        const r = await chatStartBatch(
+          s.settings.agentUrl,
+          made.started.map(({ thread, messageId, lead }) => ({
+            accountId,
+            threadId: thread.id,
+            messageId,
+            profileUrl: thread.profileUrl,
+            profileName: thread.profileName,
+            sourceType: thread.sourceType,
+            sourceText: thread.sourceText,
+            firstMessage: lead.firstMessage ?? "",
+            dailyCap: cap,
+          })),
+        );
+        if (!r.ok) {
+          // Agent down: the chats stay in the Inbox as drafts you can send later.
+          setState((prev) => ({
+            ...prev,
+            chatMessages: prev.chatMessages.map((m) =>
+              made.started.some((x) => x.messageId === m.id) ? { ...m, delivery: "in-app" } : m,
+            ),
+          }));
+          return { queued: 0, ...counts, error: r.error };
+        }
+        const rejected = new Set(r.value.rejected.map((x) => x.threadId));
+        if (rejected.size > 0) {
+          setState((prev) => ({
+            ...prev,
+            chatMessages: prev.chatMessages.map((m) =>
+              made.started.some((x) => x.messageId === m.id && rejected.has(x.thread.id))
+                ? { ...m, delivery: "in-app" }
+                : m,
+            ),
+          }));
+        }
+        void value.sendChatWatch(); // so replies are answered
+        return { queued: r.value.queued, ...counts };
+      },
+      removeLead: (leadId) => {
+        const s = stateRef.current;
+        const next = svc.removeLead(s, leadId);
+        if (next === s) return false;
+        setState(next);
+        return true;
       },
       editLeadFirstMessage: (leadId, text) =>
         setState((s) => svc.setLeadFirstMessage(s, leadId, text, "ready")),

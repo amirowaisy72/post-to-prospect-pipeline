@@ -342,6 +342,83 @@ def _ensure_watch_thread():
     _watch_thread.start()
 
 
+_start_queue_thread = None
+_start_queue_lock = threading.Lock()
+
+
+def _sleep_interruptible(seconds: float) -> bool:
+    """Wait; False when Stop was pressed meanwhile."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if chat.stop_requested():
+            return False
+        threading.Event().wait(min(1.0, max(0.0, deadline - time.monotonic())))
+    return not chat.stop_requested()
+
+
+def _start_queue_loop():
+    """Run the queued first messages ONE AT A TIME, like a person:
+    a random pause between two chats, the daily cap checked before
+    each, and any sign of trouble (logged out, checkpoint, blocked,
+    cap reached) ends the whole batch instead of retrying on and on."""
+    global _chat_start_busy, _chat_start_thread_id
+    first = True
+    fatal = ""
+    while True:
+        payload = chat.pop_start()
+        if payload is None:
+            return
+        thread_id = payload.get("threadId") or ""
+        if chat.stop_requested():
+            chat.fail_start(payload, "stopped - nothing was sent")
+            continue
+        if chat.thread_forgotten(thread_id):
+            continue
+        if fatal:
+            chat.fail_start(payload, fatal)
+            continue
+        account_id = payload.get("accountId") or ""
+        cap = int(payload.get("dailyCap") or 0)
+        if chat.count_sent_today(account_id) >= cap:
+            fatal = f"daily limit reached ({cap} messages today) - not sent"
+            chat.fail_start(payload, fatal)
+            continue
+        if not first and not _sleep_interruptible(chat.start_gap_seconds()):
+            chat.fail_start(payload, "stopped - nothing was sent")
+            continue
+        # The browser is shared: wait until no scraping job / other start has it.
+        got = False
+        while not chat.stop_requested() and not chat.thread_forgotten(thread_id):
+            with _lock:
+                if _running_job_id is None and not _chat_start_busy:
+                    _chat_start_busy = True
+                    _chat_start_thread_id = thread_id
+                    got = True
+            if got:
+                break
+            threading.Event().wait(2.0)
+        if not got:
+            if not chat.thread_forgotten(thread_id):
+                chat.fail_start(payload, "stopped - nothing was sent")
+            continue
+        _run_chat_start(payload)  # clears the busy flag when done
+        first = False
+        row = db.get_chat_thread(thread_id) or {}
+        if row.get("status") == "failed" and chat.is_fatal_start_error(
+            row.get("last_error") or ""
+        ):
+            fatal = row.get("last_error") or "stopped after a problem"
+
+
+def _ensure_start_queue_thread():
+    global _start_queue_thread
+    with _start_queue_lock:
+        if _start_queue_thread is not None and _start_queue_thread.is_alive():
+            return
+        _start_queue_thread = threading.Thread(target=_start_queue_loop, daemon=True)
+        _start_queue_thread.start()
+
+
 def _run_chat_start(payload):
     """Background thread for one chat start; clears the busy flag.
 
@@ -691,6 +768,71 @@ async def chat_start_endpoint(request: Request):
     return JSONResponse(
         status_code=202, content={"threadId": thread_id, "status": "starting"}
     )
+
+
+@app.post("/chat/start-batch")
+async def chat_start_batch_endpoint(request: Request):
+    """Queue the first message for MANY leads at once.
+
+    Body: {items: [<same fields as POST /chat/start>]}. The agent
+    sends them one at a time with a human pause in between, inside
+    the daily cap (checked before every start); any sign of trouble
+    ends the batch. Returns {queued, rejected: [{threadId, reason}]}.
+    The first-message text is sent exactly as written (the owner
+    can edit it per lead) - the AI never rewrites it here.
+    """
+    body = await request.json() if request.headers.get("content-length") else {}
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items:
+        return JSONResponse(status_code=400, content={"detail": "items must be a non-empty list"})
+    payloads, rejected = [], []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        thread_id = (it.get("threadId") or "").strip()
+        first_message = (it.get("firstMessage") or "").strip()
+        profile_url = (it.get("profileUrl") or "").strip()
+        if not thread_id:
+            continue
+        if not first_message or not profile_url:
+            rejected.append({"threadId": thread_id, "reason": "profileUrl and firstMessage are required"})
+            continue
+        if not _valid_facebook_url(profile_url):
+            rejected.append({"threadId": thread_id, "reason": "profileUrl is not a valid Facebook URL"})
+            continue
+        existing = db.get_chat_thread(thread_id)
+        if existing and existing.get("status") == "active":
+            rejected.append({"threadId": thread_id, "reason": "this chat already started"})
+            continue
+        try:
+            daily_cap = int(it.get("dailyCap") or 0)
+        except (TypeError, ValueError):
+            daily_cap = 0
+        payloads.append(
+            {
+                "accountId": it.get("accountId") or "",
+                "threadId": thread_id,
+                "messageId": it.get("messageId") or "",
+                "profileUrl": profile_url,
+                "profileName": it.get("profileName") or "",
+                "sourceType": it.get("sourceType") or "comment",
+                "sourceText": it.get("sourceText") or "",
+                "firstMessage": first_message,
+                "aiFirst": False,
+                "script": {},
+                "geminiKey": "",
+                "model": "",
+                "provider": "ollama",
+                "ollamaUrl": "",
+                "dailyCap": daily_cap,
+            }
+        )
+    if payloads:
+        chat.clear_stop()
+    queued = chat.enqueue_starts(payloads) if payloads else 0
+    if queued:
+        _ensure_start_queue_thread()
+    return {"queued": queued, "rejected": rejected}
 
 
 @app.post("/chat/first-message")

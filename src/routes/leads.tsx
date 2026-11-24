@@ -1,15 +1,18 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Check, ExternalLink, Search, X } from "lucide-react";
+import { Check, ExternalLink, MessageSquarePlus, Search, Trash2, X } from "lucide-react";
 import { useMemo, useState } from "react";
+import { toast } from "sonner";
 
 import { LeadStatusBadge, PriorityBadge } from "@/components/badges";
 import { LeadDetailSheet } from "@/components/lead-detail-sheet";
+import { Badge } from "@/components/ui/badge";
 import { EmptyState, PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { leadHasChat, planLeadChats } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { LeadPriority, LeadStatus } from "@/lib/types";
 
@@ -28,8 +31,10 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, setLeadStatus } = useStore();
-  const { leads } = useActiveAccountData();
+  const { state, setLeadStatus, initiateLeadChats, removeLead } = useStore();
+  const { leads, accountId } = useActiveAccountData();
+  const [starting, setStarting] = useState(false);
+  const plan = useMemo(() => planLeadChats(state, accountId), [state, accountId]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
   const [status, setStatus] = useState<"all" | LeadStatus>("all");
   const [q, setQ] = useState("");
@@ -45,6 +50,32 @@ function LeadsPage() {
     );
   }, [leads, priority, status, q]);
 
+  const initiate = async () => {
+    if (starting || plan.eligible.length === 0) return;
+    const ok = window.confirm(
+      `Start a chat with ${plan.eligible.length} lead${plan.eligible.length === 1 ? "" : "s"}?
+
+` +
+        "The opening messages go out one by one with human pauses, and never past this account's daily limit. " +
+        "You can press Stop all chatting in the Inbox at any time.",
+    );
+    if (!ok) return;
+    setStarting(true);
+    try {
+      const r = await initiateLeadChats();
+      if (r.error) toast.error(r.error);
+      else if (r.queued > 0)
+        toast.success(`${r.queued} chat${r.queued === 1 ? "" : "s"} queued — see the Inbox. Messages go out one by one.`);
+      const notes: string[] = [];
+      if (r.waitingForMessage) notes.push(`${r.waitingForMessage} still waiting for their opening message`);
+      if (r.alreadyChatted) notes.push(`${r.alreadyChatted} already had a chat`);
+      if (r.badLink) notes.push(`${r.badLink} without a usable profile link`);
+      if (notes.length) toast(`Skipped: ${notes.join(", ")}.`);
+    } finally {
+      setStarting(false);
+    }
+  };
+
   const postLabel = (postId: string) => {
     const post = state.posts.find((p) => p.id === postId);
     if (!post) return { title: "—", url: null as string | null };
@@ -57,6 +88,12 @@ function LeadsPage() {
       <PageHeader
         title="Leads"
         description="Everyone the analysis flagged for this account. Each person appears only once across all accounts."
+        actions={
+          <Button onClick={() => void initiate()} disabled={starting || plan.eligible.length === 0}>
+            <MessageSquarePlus /> {starting ? "Starting…" : "Select All To Initiate Chat"}
+            {plan.eligible.length > 0 && !starting ? ` (${plan.eligible.length})` : ""}
+          </Button>
+        }
       />
 
       <Card className="shadow-card">
@@ -82,6 +119,7 @@ function LeadsPage() {
                 <SelectItem value="new">New</SelectItem>
                 <SelectItem value="shortlisted">Shortlisted</SelectItem>
                 <SelectItem value="rejected">Rejected</SelectItem>
+                <SelectItem value="completed">Completed</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -101,6 +139,7 @@ function LeadsPage() {
                   <TableHead>Reason</TableHead>
                   <TableHead>Source post</TableHead>
                   <TableHead>Status</TableHead>
+                  <TableHead>Chat</TableHead>
                   <TableHead className="pr-6 text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -130,6 +169,15 @@ function LeadsPage() {
                         ) : post.title}
                       </TableCell>
                       <TableCell><LeadStatusBadge status={l.status} /></TableCell>
+                      <TableCell>
+                        {leadHasChat(state, l) ? (
+                          <Badge variant="info">In Inbox</Badge>
+                        ) : l.firstMessageState === "pending" ? (
+                          <span className="text-xs text-muted-foreground">Writing message…</span>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">Not started</span>
+                        )}
+                      </TableCell>
                       <TableCell className="pr-6" onClick={(e) => e.stopPropagation()}>
                         <div className="flex justify-end gap-1.5">
                           <Button size="sm" variant={l.status === "shortlisted" ? "secondary" : "default"} disabled={l.status === "shortlisted"} onClick={() => setLeadStatus(l.id, "shortlisted")} aria-label={`Shortlist ${l.name}`}>
@@ -137,6 +185,18 @@ function LeadsPage() {
                           </Button>
                           <Button size="sm" variant="outline" disabled={l.status === "rejected"} onClick={() => setLeadStatus(l.id, "rejected")} aria-label={`Reject ${l.name}`}>
                             <X /> <span className="hidden xl:inline">Reject</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={leadHasChat(state, l)}
+                            title={leadHasChat(state, l) ? "A chat already started — manage it in the Inbox" : "Remove this lead from the list"}
+                            onClick={() => {
+                              if (removeLead(l.id)) toast.success(`${l.name} removed from Leads`);
+                            }}
+                            aria-label={`Remove ${l.name}`}
+                          >
+                            <Trash2 /> <span className="hidden xl:inline">Remove</span>
                           </Button>
                         </div>
                       </TableCell>

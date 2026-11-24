@@ -120,6 +120,21 @@ export async function chatStart(
   }, 20000);
 }
 
+export type ChatStartItem = Omit<ChatStartInput, "aiFirst" | "script" | "geminiKey" | "model" | "provider" | "ollamaUrl">;
+
+/** Queue many first messages at once. The agent sends them one at a
+ * time with a human pause between two chats, inside the daily cap. */
+export async function chatStartBatch(
+  agentUrl: string,
+  items: ChatStartItem[],
+): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[] }>> {
+  return call(agentUrl, "/chat/start-batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+  }, 30000);
+}
+
 export interface FirstMessageInput {
   name: string;
   where: "post" | "comment";

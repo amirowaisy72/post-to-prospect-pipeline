@@ -27,7 +27,8 @@ export function SourceStatusBadge({ status }: { status: SourceStatus }) {
 }
 
 export function LeadStatusBadge({ status }: { status: LeadStatus }) {
-  const variant = status === "shortlisted" ? "accent" : status === "rejected" ? "danger" : "outline";
+  const variant =
+    status === "shortlisted" ? "accent" : status === "rejected" ? "danger" : status === "completed" ? "success" : "outline";
   return (
     <Badge variant={variant} className="capitalize">
       {status}

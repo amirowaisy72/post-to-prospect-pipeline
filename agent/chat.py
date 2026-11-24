@@ -420,10 +420,17 @@ def request_stop() -> None:
     message check this between steps."""
     _STOP.set()
     clear_watch()
+    clear_start_queue("stopped - nothing was sent")
 
 
 def stop_requested() -> bool:
     return _STOP.is_set()
+
+
+def clear_stop() -> None:
+    """A new batch started by the owner is a fresh start: forget an
+    old Stop (the owner pressed it earlier, for earlier work)."""
+    _STOP.clear()
 
 
 # Threads the app deleted (POST /chat/forget). A forgotten thread's
@@ -444,6 +451,8 @@ def mark_thread_forgotten(thread_id: str) -> None:
         return
     with _FORGOTTEN_LOCK:
         _FORGOTTEN_THREADS.add(thread_id)
+    with _START_LOCK:
+        _START_QUEUE[:] = [p for p in _START_QUEUE if p.get("threadId") != thread_id]
     with _WATCH_LOCK:
         _WATCH["threads"] = [
             t for t in (_WATCH.get("threads") or []) if t.get("threadId") != thread_id
@@ -506,6 +515,119 @@ def _new_id(prefix: str) -> str:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# ----------------------------------------------------------------------
+# First-message queue (many chats started at once from Leads)
+#
+# "Initiate chat" for many leads must look human and stay inside the
+# account's limits, so the agent - not the page - runs the queue:
+# one chat start at a time, a random pause between two starts,
+# the daily cap checked before EVERY start, and a stop / ban-sign
+# (logged out, checkpoint, blocked) ends the whole batch at once.
+# Kept in memory only: a restart forgets it, and the app shows the
+# unsent messages as drafts with a "Send to Messenger now" retry.
+# ----------------------------------------------------------------------
+START_GAP_SECONDS = (25, 60)  # human pause between two chat starts
+_START_QUEUE: list[dict] = []
+_START_LOCK = threading.Lock()
+
+# Reasons that end a whole batch (hammering a blocked account is unsafe).
+_FATAL_MARKERS = (
+    "daily limit",
+    "not signed in",
+    "checkpoint",
+    "blocked the agent",
+    "needs your help",
+    "page did not load",
+)
+
+
+def start_gap_seconds() -> float:
+    import random
+
+    lo, hi = START_GAP_SECONDS
+    return float(random.randint(lo, hi))
+
+
+def is_fatal_start_error(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(m in low for m in _FATAL_MARKERS)
+
+
+def enqueue_starts(payloads: list[dict]) -> int:
+    """Queue chat starts. Each is recorded right away as a pending
+    message in stage "queued", so the app shows it honestly."""
+    n = 0
+    for payload in payloads:
+        thread_id = payload.get("threadId") or ""
+        message_id = payload.get("messageId") or ""
+        if not thread_id or thread_forgotten(thread_id):
+            continue
+        with _START_LOCK:
+            if any(p.get("threadId") == thread_id for p in _START_QUEUE):
+                continue
+            _START_QUEUE.append(payload)
+        db.upsert_chat_thread(
+            thread_id,
+            payload.get("accountId") or "",
+            payload.get("profileUrl") or "",
+            payload.get("profileName") or "",
+            payload.get("sourceType") or "comment",
+            payload.get("sourceText") or "",
+            status="starting",
+        )
+        if message_id:
+            db.save_chat_message(
+                message_id,
+                thread_id,
+                "agent",
+                payload.get("firstMessage") or "",
+                "pending-messenger",
+            )
+            set_send_stage(message_id, "queued")
+        n += 1
+    return n
+
+
+def pop_start() -> dict | None:
+    with _START_LOCK:
+        return _START_QUEUE.pop(0) if _START_QUEUE else None
+
+
+def start_queue_size() -> int:
+    with _START_LOCK:
+        return len(_START_QUEUE)
+
+
+def fail_start(payload: dict, reason: str) -> None:
+    """Mark one queued start as failed (not sent) with a plain reason."""
+    thread_id = payload.get("threadId") or ""
+    message_id = payload.get("messageId") or ""
+    if not thread_id or thread_forgotten(thread_id):
+        return
+    set_send_stage(message_id, "failed", reason)
+    if message_id:
+        db.save_chat_message(
+            message_id,
+            thread_id,
+            "agent",
+            payload.get("firstMessage") or "",
+            "failed",
+            sent_at=None,
+            created_at=_now_iso(),
+        )
+    db.set_chat_thread(thread_id, status="failed", last_error=reason)
+
+
+def clear_start_queue(reason: str = "stopped") -> int:
+    """Drop every queued start (Stop all chatting). Nothing is sent."""
+    with _START_LOCK:
+        dropped = list(_START_QUEUE)
+        _START_QUEUE.clear()
+    for payload in dropped:
+        fail_start(payload, reason)
+    return len(dropped)
 
 
 # ----------------------------------------------------------------------

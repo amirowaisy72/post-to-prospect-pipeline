@@ -67,7 +67,7 @@ export interface PostData {
 }
 
 export type LeadPriority = "rich-beginner" | "rich-experienced" | "other";
-export type LeadStatus = "new" | "shortlisted" | "rejected";
+export type LeadStatus = "new" | "shortlisted" | "rejected" | "completed";
 
 export interface Lead {
   id: string;

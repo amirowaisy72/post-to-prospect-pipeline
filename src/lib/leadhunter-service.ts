@@ -832,6 +832,106 @@ export function addLeads(
   return { state: next, added: accepted.length, skipped: leads.length - accepted.length };
 }
 
+/** Does this person already have a chat (active OR finished)? A lead
+ * with any chat is never started a second time from Leads. */
+export function leadHasChat(state: AppState, lead: Lead): boolean {
+  return state.threads.some(
+    (t) => t.accountId === lead.accountId && sameUrl(t.profileUrl, lead.profileUrl),
+  );
+}
+
+export interface LeadChatPlan {
+  /** Leads that can start a chat right now. */
+  eligible: Lead[];
+  /** Skipped: the opening message is still being written. */
+  waitingForMessage: number;
+  /** Skipped: a chat with this person already exists. */
+  alreadyChatted: number;
+  /** Skipped: no usable Facebook profile link. */
+  badLink: number;
+}
+
+/** Which of this account's leads would "Select All To Initiate Chat"
+ * start? Rejected and completed leads are never started. */
+export function planLeadChats(state: AppState, accountId: string): LeadChatPlan {
+  const plan: LeadChatPlan = { eligible: [], waitingForMessage: 0, alreadyChatted: 0, badLink: 0 };
+  for (const lead of state.leads) {
+    if (lead.accountId !== accountId) continue;
+    if (lead.status === "rejected" || lead.status === "completed") continue;
+    if (leadHasChat(state, lead)) {
+      plan.alreadyChatted += 1;
+      continue;
+    }
+    if (!isFacebookProfileUrl(lead.profileUrl.trim())) {
+      plan.badLink += 1;
+      continue;
+    }
+    if (lead.firstMessageState === "pending" || !lead.firstMessage?.trim()) {
+      plan.waitingForMessage += 1;
+      continue;
+    }
+    plan.eligible.push(lead);
+  }
+  return plan;
+}
+
+export interface StartedLeadChat {
+  thread: ChatThread;
+  messageId: string;
+  lead: Lead;
+}
+
+/** Create a chat thread (first message = the lead's own message,
+ * delivery pending-messenger) for every eligible lead. Pure: the
+ * store then hands the batch to the agent, which sends them one at
+ * a time with human pauses inside the daily cap. */
+export function createLeadChats(
+  state: AppState,
+  accountId: string,
+  leads: Lead[],
+  newId: (prefix: string) => string,
+  now: string,
+): { state: AppState; started: StartedLeadChat[]; failed: number } {
+  let next = state;
+  const started: StartedLeadChat[] = [];
+  let failed = 0;
+  for (const lead of leads) {
+    const messageId = newId("msg");
+    const r = createChatThread(
+      next,
+      {
+        id: newId("thread"),
+        profileUrl: lead.profileUrl,
+        profileName: lead.name,
+        sourceType: lead.quoteWhere === "post" ? "post" : "comment",
+        sourceText: lead.quotedComment,
+        sourceUrl: lead.sourcePostUrl ?? "",
+        shortlistNote: lead.category ?? "",
+        firstMessageDelivery: "pending-messenger",
+        ...(lead.firstMessage ? { firstMessageText: lead.firstMessage } : {}),
+      },
+      accountId,
+      messageId,
+      now,
+    );
+    if (!r.ok) {
+      failed += 1;
+      continue;
+    }
+    next = r.value.state;
+    started.push({ thread: r.value.thread, messageId, lead });
+  }
+  return { state: next, started, failed };
+}
+
+/** Remove a lead from Leads (a wrong pick). Only when no chat exists
+ * with this person - a started chat lives on in the Inbox. */
+export function removeLead(state: AppState, leadId: string): AppState {
+  const lead = state.leads.find((l) => l.id === leadId);
+  if (!lead || leadHasChat(state, lead)) return state;
+  return { ...state, leads: state.leads.filter((l) => l.id !== leadId) };
+}
+
 /** Store the opening message for a lead. `ready` also covers a message
  * you edited yourself. A message the AI finishes later never
  * overwrites one you already edited (only "pending" leads accept it). */
@@ -1085,6 +1185,9 @@ export interface CreateThreadInput {
    * only); the store passes "pending-messenger" when it hands the
    * message to the chat agent. */
   firstMessageDelivery?: ChatDelivery;
+  /** Use this exact first message (e.g. the one written for a lead)
+   * instead of composing one from the script template. */
+  firstMessageText?: string;
 }
 
 export interface CreateThreadResult {
@@ -1183,7 +1286,7 @@ export function createChatThread(
     id: messageId,
     threadId: thread.id,
     role: "agent",
-    text: composeFirstMessage(state.chatScript, thread),
+    text: input.firstMessageText?.trim() || composeFirstMessage(state.chatScript, thread),
     createdAt: now,
     delivery: input.firstMessageDelivery ?? "in-app",
   };

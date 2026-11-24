@@ -1,0 +1,236 @@
+"""Many chats started at once from Leads: one at a time, human
+pauses, daily cap before every start, stop / trouble ends the batch."""
+
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+AGENT_DIR = Path(__file__).resolve().parent.parent
+if str(AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENT_DIR))
+
+import chat  # noqa: E402
+import db  # noqa: E402
+
+ACCOUNT = "acc-1"
+
+
+@pytest.fixture(autouse=True)
+def fresh(tmp_path, monkeypatch):
+    try:
+        import main  # noqa: F401
+    except ImportError:
+        pass
+    db.init_db(tmp_path / "q.db")
+    chat.clear_watch()
+    chat._STOP.clear()
+    chat._FORGOTTEN_THREADS.clear()
+    chat._SEND_STAGE.clear()
+    chat._SEND_STAGE_HISTORY.clear()
+    chat._START_QUEUE.clear()
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    yield
+    chat._START_QUEUE.clear()
+    chat._STOP.clear()
+    chat._FORGOTTEN_THREADS.clear()
+
+
+def _item(n, cap=45, **over):
+    d = {
+        "accountId": ACCOUNT, "threadId": f"thread-{n}", "messageId": f"msg-{n}",
+        "profileUrl": f"https://www.facebook.com/person{n}", "profileName": f"Person {n}",
+        "sourceType": "comment", "sourceText": "where do I start?",
+        "firstMessage": f"Hi Person {n}! I read your comment.", "dailyCap": cap,
+    }
+    d.update(over)
+    return d
+
+
+def _payloads(n, **kw):
+    return [dict(_item(i, **kw), aiFirst=False) for i in range(1, n + 1)]
+
+
+def test_enqueue_records_pending_message_and_queued_stage():
+    assert chat.enqueue_starts(_payloads(2)) == 2
+    assert chat.start_queue_size() == 2
+    row = db.get_chat_thread("thread-1")
+    assert row["status"] == "starting"
+    msgs = db.list_chat_messages("thread-1")
+    assert msgs[0]["delivery"] == "pending-messenger"
+    assert msgs[0]["text"].startswith("Hi Person 1")
+    assert chat.get_send_stage("msg-1")["stage"] == "queued"
+
+
+def test_enqueue_ignores_duplicates_and_forgotten():
+    chat.enqueue_starts(_payloads(1))
+    assert chat.enqueue_starts(_payloads(1)) == 0
+    chat.mark_thread_forgotten("thread-9")
+    assert chat.enqueue_starts([_item(9)]) == 0
+
+
+def test_stop_clears_the_queue_and_nothing_is_sent():
+    chat.enqueue_starts(_payloads(3))
+    chat.request_stop()
+    assert chat.start_queue_size() == 0
+    for n in (1, 2, 3):
+        assert db.get_chat_thread(f"thread-{n}")["status"] == "failed"
+        assert db.list_chat_messages(f"thread-{n}")[0]["delivery"] == "failed"
+        assert chat.get_send_stage(f"msg-{n}")["stage"] == "failed"
+
+
+def test_forgetting_a_thread_removes_it_from_the_queue():
+    chat.enqueue_starts(_payloads(2))
+    chat.mark_thread_forgotten("thread-1")
+    assert [p["threadId"] for p in chat._START_QUEUE] == ["thread-2"]
+
+
+def test_gap_is_human_range():
+    for _ in range(30):
+        g = chat.start_gap_seconds()
+        assert chat.START_GAP_SECONDS[0] <= g <= chat.START_GAP_SECONDS[1]
+    assert chat.START_GAP_SECONDS[0] >= 20  # never rapid-fire
+
+
+def test_fatal_markers():
+    assert chat.is_fatal_start_error("Facebook session is not signed in - please sign in")
+    assert chat.is_fatal_start_error("daily limit reached (12 messages today)")
+    assert chat.is_fatal_start_error("Facebook is asking for a checkpoint")
+    assert not chat.is_fatal_start_error("message box not found")
+
+
+class TestQueueLoop:
+    def _main(self, monkeypatch, outcome=None):
+        import main
+
+        calls, gaps = [], []
+
+        def fake_run(payload):
+            calls.append(payload["threadId"])
+            try:
+                if outcome and outcome.get(payload["threadId"]):
+                    db.set_chat_thread(payload["threadId"], status="failed",
+                                       last_error=outcome[payload["threadId"]])
+                else:
+                    db.set_chat_thread(payload["threadId"], status="active")
+            finally:
+                main._chat_start_busy = False
+                main._chat_start_thread_id = ""
+
+        monkeypatch.setattr(main, "_run_chat_start", fake_run)
+        monkeypatch.setattr(chat, "start_gap_seconds", lambda: (gaps.append(1) or 0.0))
+        monkeypatch.setattr(main, "_sleep_interruptible", lambda s: True)
+        main._chat_start_busy = False
+        return main, calls, gaps
+
+    def test_runs_in_order_one_at_a_time_with_pauses(self, monkeypatch):
+        main, calls, gaps = self._main(monkeypatch)
+        chat.enqueue_starts(_payloads(3))
+        main._start_queue_loop()
+        assert calls == ["thread-1", "thread-2", "thread-3"]
+        assert len(gaps) == 2  # a pause BEFORE the 2nd and 3rd, not before the 1st
+
+    def test_cap_zero_sends_nothing(self, monkeypatch):
+        main, calls, _ = self._main(monkeypatch)
+        chat.enqueue_starts(_payloads(2, cap=0))
+        main._start_queue_loop()
+        assert calls == []
+        assert db.get_chat_thread("thread-1")["status"] == "failed"
+        assert "daily limit" in db.get_chat_thread("thread-2")["last_error"]
+
+    def test_cap_reached_mid_batch_stops_the_rest(self, monkeypatch):
+        import main
+
+        calls = []
+        today = datetime.now(timezone.utc).date().isoformat()
+
+        def fake_run(payload):
+            calls.append(payload["threadId"])
+            # the real start records one sent message
+            db.save_chat_message(f"sent-{payload['threadId']}", payload["threadId"],
+                                 "agent", "hi", "sent",
+                                 sent_at=f"{today}T00:00:00+00:00",
+                                 created_at=f"{today}T00:00:00+00:00")
+            db.set_chat_thread(payload["threadId"], status="active")
+            main._chat_start_busy = False
+
+        monkeypatch.setattr(main, "_run_chat_start", fake_run)
+        monkeypatch.setattr(main, "_sleep_interruptible", lambda s: True)
+        main._chat_start_busy = False
+        chat.enqueue_starts(_payloads(4, cap=2))
+        main._start_queue_loop()
+        assert calls == ["thread-1", "thread-2"]  # cap 2 -> exactly two go out
+        for n in (3, 4):
+            row = db.get_chat_thread(f"thread-{n}")
+            assert row["status"] == "failed"
+            assert "daily limit" in row["last_error"]
+
+    def test_trouble_ends_the_whole_batch(self, monkeypatch):
+        main, calls, _ = self._main(
+            monkeypatch,
+            outcome={"thread-1": "Facebook session is not signed in - please sign in"},
+        )
+        chat.enqueue_starts(_payloads(3))
+        main._start_queue_loop()
+        assert calls == ["thread-1"]  # the others were never tried
+        for n in (2, 3):
+            assert "not signed in" in db.get_chat_thread(f"thread-{n}")["last_error"]
+
+    def test_a_normal_failure_does_not_end_the_batch(self, monkeypatch):
+        main, calls, _ = self._main(
+            monkeypatch, outcome={"thread-1": "message box not found"})
+        chat.enqueue_starts(_payloads(2))
+        main._start_queue_loop()
+        assert calls == ["thread-1", "thread-2"]
+
+    def test_stop_before_start_sends_nothing(self, monkeypatch):
+        main, calls, _ = self._main(monkeypatch)
+        chat.enqueue_starts(_payloads(2))
+        chat._STOP.set()  # stop pressed after queueing but before the loop got there
+        main._start_queue_loop()
+        assert calls == []
+        assert db.get_chat_thread("thread-2")["status"] == "failed"
+
+
+class TestBatchEndpoint:
+    def _client(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        monkeypatch.setattr(main, "_ensure_start_queue_thread", lambda: None)
+        return TestClient(main.app), main
+
+    def test_validation(self, monkeypatch):
+        c, _ = self._client(monkeypatch)
+        assert c.post("/chat/start-batch", json={}).status_code == 400
+        assert c.post("/chat/start-batch", json={"items": []}).status_code == 400
+
+    def test_queues_valid_and_rejects_bad(self, monkeypatch):
+        c, _ = self._client(monkeypatch)
+        items = [
+            _item(1), _item(2, profileUrl="https://example.com/x"),
+            _item(3, firstMessage=""),
+        ]
+        r = c.post("/chat/start-batch", json={"items": items})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["queued"] == 1
+        assert {x["threadId"] for x in body["rejected"]} == {"thread-2", "thread-3"}
+        assert chat.start_queue_size() == 1
+
+    def test_already_started_chat_is_not_queued_again(self, monkeypatch):
+        c, _ = self._client(monkeypatch)
+        db.upsert_chat_thread("thread-1", ACCOUNT, "u", "P", "comment", "x", status="active")
+        r = c.post("/chat/start-batch", json={"items": [_item(1)]}).json()
+        assert r["queued"] == 0
+        assert r["rejected"][0]["threadId"] == "thread-1"
+
+    def test_new_batch_after_stop_is_a_fresh_start(self, monkeypatch):
+        c, _ = self._client(monkeypatch)
+        chat._STOP.set()
+        c.post("/chat/start-batch", json={"items": [_item(1)]})
+        assert not chat.stop_requested()
