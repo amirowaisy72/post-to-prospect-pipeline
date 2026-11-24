@@ -25,7 +25,7 @@ import safety
 
 # Bump when the prompt / validation changes: the app regenerates older,
 # not hand-edited opening messages just before a chat starts.
-PROMPT_VERSION = "fm3"
+PROMPT_VERSION = "fm4"
 
 _SCRIPT_LIMIT = 1500
 
@@ -84,8 +84,8 @@ def build_prompt(
         example = "你好小明！我看到了你关于频道没有增长的评论。我可以帮你解决这个问题。你平时主要做什么类型的视频？"
     else:
         example = (
-            "Hi Sana! I saw your comment about your channel not growing. I can help you with that. "
-            "What kind of videos do you make?"
+            "Hi Sana! I saw your comment about needing a tool for AI videos. I can help you with that. "
+            "What kind of videos do you want to make?"
         )
     lines = [
         "You are a helpful expert writing the FIRST Messenger message to a person who ASKED FOR HELP. "
@@ -119,11 +119,15 @@ def build_prompt(
     lines += [
         "",
         "Default format (unless the script above says otherwise), 3 short sentences:",
-        f"1) Greet them by name and say you saw their {kind} and what they need (your own words, short).",
+        f"1) Greet them by name and say you saw their {kind} about NEEDING <the thing they asked for>, "
+        "in a few plain words.",
         "2) OFFER HELP: say you can help with it.",
         "3) Ask ONE small question about THEIR situation (for example what kind of videos / what they have tried / what they need exactly).",
         "You are the one who helps. NEVER ask them for advice, tips, ideas, opinions or what they think. "
         "Never ask 'what do you think'. No links, no emojis, no long dashes.",
+        "Mention ONLY their NEED (the thing or help they asked for). NEVER describe, paraphrase or guess their "
+        "feelings or emotions (not sad, frustrated, stressed, struggling, worried, overwhelmed, feeling anything). "
+        "Do not say how they feel. If the comment only asks for a tool, say you saw they need that tool.",
         f"Example of the style: “{example}”",
         "",
         safety.SAFETY_RULES,
@@ -163,6 +167,20 @@ _OFFER = re.compile(
 )
 
 
+# Round 3: the opener may mention only the person's NEED - never feelings or guessed emotions.
+_EMOTION = re.compile(
+    r"(\bfeel(s|ing)?\b|\bsad(ness)?\b|\bfrustrat\w*|\bstress\w*|\bupset\b|\bworr(y|ied|ying)\b|\banxi\w*|"
+    r"\blonely\b|\bdepress\w*|\boverwhelm\w*|\bdiscourag\w*|\bdisappoint\w*|\bhopeless\b|\bstruggl\w*|"
+    r"\bhurt(ing)?\b|\bexhaust\w*|\btired of\b|\bsounds like you\b|\byou seem\b|\bi can tell you\b|\bemotion\w*|"
+    r"感到|觉得你|难过|沮丧|焦虑|压力)",
+    re.I,
+)
+
+
+def mentions_feelings(text: str) -> bool:
+    return bool(_EMOTION.search(text or ""))
+
+
 def seeks_advice(text: str) -> bool:
     return bool(_ADVICE.search(text or ""))
 
@@ -179,7 +197,13 @@ def acceptable(text: str, language: str = "english", has_script: bool = False) -
     n = len(text)
     if not (12 <= n <= (900 if has_script else 600)):
         return False
-    if _BAD.search(text) or _NON_LATIN.search(text) or seeks_advice(text) or safety.violates_safety(text):
+    if (
+        _BAD.search(text)
+        or _NON_LATIN.search(text)
+        or seeks_advice(text)
+        or mentions_feelings(text)
+        or safety.violates_safety(text)
+    ):
         return False
     if language == "chinese":
         if not _CJK.search(text):

@@ -23,6 +23,7 @@ CANNOT_CONFIRM = "cannot-confirm"  # wrong/unsure chat -> stricter open
 MAYBE_SENT = "maybe-sent"  # send may have gone through -> check first
 CAP = "cap"  # our own daily cap
 STOPPED = "stopped"
+UNAVAILABLE = "unavailable"  # this person cannot be messaged
 OTHER = "other"
 
 _HUMAN_MARKERS = (
@@ -50,6 +51,8 @@ def classify_failure(detail: str) -> str:
         return OTHER
     if any(m in low for m in _RATE_MARKERS):
         return RATE_LIMIT
+    if "cannot be messaged" in low or "can't be messaged" in low:
+        return UNAVAILABLE
     if "daily limit" in low:
         return CAP
     if low.startswith("stopped") or "stopped before" in low:
@@ -79,7 +82,7 @@ def human_kind(detail: str) -> str:
 BACKOFF_SECONDS = (20, 60, 180)
 # An unknown failure keeps the item queued and tries again later.
 OTHER_RETRY_SECONDS = 600
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 3  # Round 3: at most 3 tries in total, then the chat is a Problem
 
 
 def backoff_for(attempt: int) -> int:
@@ -96,19 +99,17 @@ def next_step(detail: str, attempt: int) -> dict:
         return {"action": "human", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
     if kind == RATE_LIMIT:
         return {"action": "pause", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
-    if kind in (CAP, STOPPED):
+    if kind in (CAP, STOPPED, UNAVAILABLE):
         return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": False}
+    if kind == CANNOT_CONFIRM:
+        # The ladder in chat_open already tried 3 different ways once each.
+        return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
     if attempt >= MAX_ATTEMPTS:
         return {"action": "fail", "kind": kind, "wait": 0, "strict": True, "check_sent": True}
     if kind == EMPTY_PAGE:
         return {
             "action": "retry", "kind": kind, "wait": backoff_for(attempt),
             "strict": False, "check_sent": False, "relaunch": True,
-        }
-    if kind == CANNOT_CONFIRM:
-        return {
-            "action": "retry", "kind": kind, "wait": backoff_for(attempt),
-            "strict": True, "check_sent": False,
         }
     # MAYBE_SENT and OTHER: look for the text before anything is re-sent.
     return {
@@ -204,3 +205,38 @@ def inbox_row_has_text(rows: list, name: str, text: str) -> str | None:
             if not first or first in nm:
                 return r["thread_url"]
     return None
+
+
+def problem_kind(detail: str) -> str:
+    """Short label of what is wrong with a chat that failed for good."""
+    k = classify_failure(detail)
+    return {
+        UNAVAILABLE: "unavailable",
+        CANNOT_CONFIRM: "cannot-open",
+        EMPTY_PAGE: "page-not-loading",
+        CAP: "cap",
+    }.get(k, "other")
+
+
+def plain_error(detail: str) -> str:
+    """A complete, readable error text for the UI (no cut-off, no jargon)."""
+    d = (detail or "").strip()
+    low = d.lower()
+    k = classify_failure(d)
+    if k == UNAVAILABLE:
+        return "This person cannot be messaged (privacy settings, or not available on Messenger)."
+    if k == CANNOT_CONFIRM:
+        m = re.search(r"chat is with '([^']+)'", d)
+        who = f" with {m.group(1)}" if m else ""
+        return f"Could not open the right chat{who}. The agent tried 3 ways and did not type anything."
+    if k == EMPTY_PAGE:
+        return "Facebook did not load. The agent tried again several times."
+    if k == RATE_LIMIT:
+        return "Facebook's message request limit was reached. New chats are paused."
+    if k == CAP:
+        return "The daily limit was reached (today's sending limit). Nothing was sent."
+    if k == MAYBE_SENT:
+        return "The message may have been sent but could not be verified. It was not sent twice."
+    if "message box not found" in low:
+        return "The chat opened but Facebook showed no message box."
+    return d[:240] if len(d) > 240 else d

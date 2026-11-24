@@ -864,7 +864,7 @@ export function leadHasChat(state: AppState, lead: Lead): boolean {
 
 /** Current opening-message prompt version (must equal
  * first_message.PROMPT_VERSION in the agent; a test checks it). */
-export const FIRST_MESSAGE_VERSION = "fm3";
+export const FIRST_MESSAGE_VERSION = "fm4";
 
 /** A lead that is still to be worked: no chat yet and not set aside
  * by an older Reject. Leads with a chat live in "In Inbox". */
@@ -1066,6 +1066,18 @@ export function startNotStartedChats(
     started.push({ thread: updated, messageId, lead });
   }
   return { state: next, started };
+}
+
+/** A Problem chat is reached through a comment instead: it becomes a comment-channel chat and the
+ * unsent first message goes away (nothing was sent). */
+export function switchToCommentChannel(state: AppState, threadId: string): AppState {
+  return {
+    ...state,
+    threads: state.threads.map((t) => (t.id === threadId ? { ...t, status: "active" as const, channel: "comment" as const } : t)),
+    chatMessages: state.chatMessages.filter(
+      (m) => m.threadId !== threadId || m.role !== "agent" || m.delivery === "sent",
+    ),
+  };
 }
 
 /** Put a thread back to "Not started" (the agent could not start it): no message stays behind. */
@@ -1813,8 +1825,12 @@ export interface LiveChatThread {
   channel?: "messenger" | "comment";
   /** Sent, but its Messenger link is not visible yet (recovered in the background). */
   linkPending?: boolean;
-  /** Timeline lines: "Commented on post 10:15", "Reply received" ... */
-  events?: { id: string; kind: string; text: string; createdAt: string }[];
+  /** Timeline lines: "Commented on post 10:15", "Reply received" ... (shot = screenshot file of a problem). */
+  events?: { id: string; kind: string; text: string; createdAt: string; shot?: string }[];
+  /** Round 3: what is wrong with this chat ('' = nothing), a plain sentence, and browser-help state. */
+  problem?: string;
+  problemText?: string;
+  assist?: boolean;
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;

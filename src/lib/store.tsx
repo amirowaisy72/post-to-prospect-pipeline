@@ -108,6 +108,8 @@ interface StoreValue {
     threadIds: string[],
     way: "messenger" | "comment",
   ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; error?: string }>;
+  /** Round 3: reach a Problem chat through a comment instead (the group must be Joined). */
+  reachViaComment: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
   /** Live per-chat info from the agent (not saved): timeline, comment flow, link recovery. */
   liveInfo: Record<string, LiveInfo>;
   /** New chats paused? (Facebook's message-request limit) - for the banner. */
@@ -196,7 +198,11 @@ interface StoreValue {
 export interface LiveInfo {
   channel: "messenger" | "comment";
   linkPending: boolean;
-  events: { id: string; kind: string; text: string; createdAt: string }[];
+  /** Round 3: '' = fine; otherwise the kind of problem, with a plain sentence. */
+  problem: string;
+  problemText: string;
+  assist: boolean;
+  events: { id: string; kind: string; text: string; createdAt: string; shot?: string }[];
   comment: LiveChatThread["comment"] | null;
 }
 
@@ -647,6 +653,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           noLink: noLink + rejected.filter((x) => /re-sync/i.test(x.reason)).length,
         };
       },
+      reachViaComment: async (threadId) => {
+        const s0 = stateRef.current;
+        const t = s0.threads.find((x) => x.id === threadId);
+        if (!t) return { ok: false, error: "Chat not found" };
+        const lead = svc.leadForThread(s0, t);
+        const commentUrl = t.commentUrl || lead?.commentUrl || "";
+        const postUrl = lead?.sourcePostUrl || t.sourceUrl || "";
+        if (!commentUrl && !postUrl) return { ok: false, error: "No comment link stored — re-sync the source first." };
+        const out = svc.outreachSettings(s0.settings);
+        const r = await commentStartBatch(
+          s0.settings.agentUrl,
+          [
+            {
+              threadId: t.id,
+              accountId: s0.activeAccountId,
+              profileUrl: t.profileUrl,
+              profileName: t.profileName,
+              commentUrl,
+              postUrl,
+              sourceType: t.sourceType,
+              sourceText: t.sourceText,
+              topic: t.topic ?? "",
+              endGoal: t.endGoal ?? "",
+            },
+          ],
+          { review: out.commentReview, commentCap: out.commentCap },
+        );
+        if (!r.ok) return { ok: false, error: r.error };
+        if (r.value.rejected.length > 0) return { ok: false, error: r.value.rejected[0]!.reason };
+        setState((prev) => svc.switchToCommentChannel(prev, threadId));
+        return { ok: true };
+      },
       liveInfo,
       limits,
       approveComment: async (threadId, text) => {
@@ -853,6 +891,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             info[t.threadId] = {
               channel: t.channel ?? "messenger",
               linkPending: !!t.linkPending,
+              problem: t.problem ?? "",
+              problemText: t.problemText ?? "",
+              assist: !!t.assist,
               events: t.events ?? [],
               comment: t.comment ?? null,
             };

@@ -907,7 +907,17 @@ _POST_JS = r"""
     if (label_time) head = head.slice(0, head.length - label_time.length).trim();
     head = head.replace(/\s+to\s+.+?'s?\s+comment$/i, '').trim();
     const name = head;
-    comments.push({isReply, name, url: person(a, name), time: label_time, text: leaf(a, name)});
+    // Round 3 (seen on the real page): the comment's timestamp link already holds the ids -
+    // .../posts/<post>/?comment_id=<id>  and, for a reply, &reply_comment_id=<id>.
+    let cid = '', rid = '';
+    for (const l of a.querySelectorAll('a[href*="comment_id="]')) {
+      if (l.closest('[role="article"]') !== a) continue;
+      const h = l.getAttribute('href') || '';
+      const m1 = /[?&]comment_id=(\d+)/.exec(h);
+      const m2 = /[?&]reply_comment_id=(\d+)/.exec(h);
+      if (m1) { cid = m1[1]; rid = m2 ? m2[1] : ''; break; }
+    }
+    comments.push({isReply, name, url: person(a, name), time: label_time, text: leaf(a, name), cid, rid});
   }
   const rootEl = dlgTop || main || document.body;
   const cm = /(\d[\d.,]*\s*[KM]?)\s+comments?\b/i.exec(rootEl.innerText || '');
@@ -988,6 +998,20 @@ _SCROLL_ALL_JS = r"""
 """
 
 
+_COMMENT_COUNT_JS = (
+    "() => document.querySelectorAll('[role=\"article\"][aria-label^=\"Comment by\"], "
+    "[role=\"article\"][aria-label^=\"Reply by\"]').length"
+)
+
+
+def too_small(old_n, data):
+    """A fresh read that holds far fewer comments than we already have must never
+    replace the old snapshot (Facebook sometimes loads only part of the page)."""
+    if data["expected"] and data["got"] < data["expected"] * 0.7 and old_n <= data["expected"]:
+        return True
+    return old_n >= 4 and data["got"] < old_n * 0.5
+
+
 def extract_post(page, url, note=None):
     """Open one post and return its full data (comments in the order
     Facebook shows them, replies under their comment). Raises
@@ -1002,7 +1026,12 @@ def extract_post(page, url, note=None):
             n = 0
         if n == 0:
             idle += 1
-            if idle >= 3:
+            try:
+                seen = page.evaluate(_COMMENT_COUNT_JS) or 0
+            except Exception:
+                seen = 0
+            # Comments load lazily: with none on screen yet, wait longer before giving up.
+            if idle >= 3 and (seen > 0 or idle >= 7):
                 break
             # Posts opened in a dialog scroll inside the dialog, not the
             # window: scroll every scrollable box so lazy comments load.
@@ -1027,6 +1056,9 @@ def extract_post(page, url, note=None):
             "text": c.get("text") or "",
             "posted_at": approx_time(c.get("time"), collected),
             "posted_at_label": c.get("time") or "",
+            # the comment's / reply's OWN id (a reply also knows its parent comment's id)
+            "fb_comment_id": c.get("rid") or c.get("cid") or "",
+            "fb_parent_comment_id": (c.get("cid") or "") if c.get("rid") else "",
         }
         if c.get("isReply") and out_comments:
             out_comments[-1].setdefault("replies", []).append(item)
@@ -1417,6 +1449,23 @@ def _save(db, source_id, account_id, data, synced):
     )
 
 
+def _read_status_here(worker, page, db, src, note):
+    """The agent is on the source's page: read the REAL status from it
+    (Joined / Join group / Cancel request / Follow / Following) and update
+    the app. Never raises."""
+    if not src:
+        return
+    try:
+        import join_flow
+
+        reader = getattr(worker, "read_membership", None)
+        real = reader(page, src.get("type") or "group") if callable(reader) else ""
+        if real and join_flow.apply_status(db, src, real):
+            note(f"status of {src.get('name')} read from the page: {join_flow.STATUS_LABELS.get(real, real)}")
+    except Exception as exc:  # noqa: BLE001
+        note(f"could not read the status: {exc}")
+
+
 def run_scrape(worker, page, db, job, should_stop, note=None):
     job_id = job["id"]
     note = _note_fn(note)
@@ -1445,7 +1494,10 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
         )
         links = feed_post_links(page, url, known, limit, note, should_stop)
         note(f"{len(links)} new post links found")
+        _read_status_here(worker, page, db, src, note)
         done = failed = 0
+        comments_done = 0
+        db.update_job(job_id, posts_total=len(links), posts_processed=0, comments_done=0)
         problems = []
         stopped = False
         for link in links:
@@ -1459,6 +1511,7 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
                 data = extract_post(page, link, note)
                 _save(db, source_id, account_id, data, None)
                 done += 1
+                comments_done += data["got"]
                 if data["expected"] and data["got"] < data["expected"] * 0.5:
                     problems.append(f"{data['got']}/{data['expected']} comments")
             except EngineError as exc:
@@ -1467,7 +1520,7 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
                 if "logged out" in str(exc) or "checkpoint" in str(exc):
                     _fail(db, job_id, exc)
                     return
-            db.update_job(job_id, posts_processed=done + failed, new_posts=done)
+            db.update_job(job_id, posts_processed=done + failed, new_posts=done, comments_done=comments_done)
             _pause(2.0, 4.5)
         if source_id:
             db.touch_source_scraped(source_id, _iso(_now()))
@@ -1492,6 +1545,28 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
         _fail(db, job_id, exc)
 
 
+def _key(c):
+    return ((c.get("author_url") or c.get("author_name") or "").strip().lower(), (c.get("text") or "").strip()[:60].lower())
+
+
+def carry_ids(old_comments, fresh_comments):
+    """Old snapshot kept: copy the comment / reply ids the fresh read found
+    onto the matching old comments (same author + same start of text)."""
+    ids = {}
+    for c in fresh_comments or []:
+        if c.get("fb_comment_id"):
+            ids[_key(c)] = (c["fb_comment_id"], c.get("fb_parent_comment_id") or "")
+        for r in c.get("replies") or []:
+            if r.get("fb_comment_id"):
+                ids[_key(r)] = (r["fb_comment_id"], r.get("fb_parent_comment_id") or c.get("fb_comment_id") or "")
+    for c in old_comments or []:
+        for item in [c] + list(c.get("replies") or []):
+            got = ids.get(_key(item))
+            if got and not item.get("fb_comment_id"):
+                item["fb_comment_id"], item["fb_parent_comment_id"] = got
+    return old_comments
+
+
 def run_sync(worker, page, db, job, should_stop, note=None):
     job_id = job["id"]
     note = _note_fn(note)
@@ -1505,8 +1580,10 @@ def run_sync(worker, page, db, job, should_stop, note=None):
         if not posts:
             return _fail(db, job_id, "post not found")
         done = 0
+        comments_done = 0
         stopped = False
         notes = []
+        db.update_job(job_id, posts_total=len(posts), posts_processed=0, comments_done=0)
         for old in posts:
             _safe_point(job)
             if should_stop():
@@ -1522,17 +1599,24 @@ def run_sync(worker, page, db, job, should_stop, note=None):
             old_n = sum(
                 1 + len(c.get("replies") or []) for c in old.get("comments") or []
             )
-            if (
-                data["expected"]
-                and data["got"] < data["expected"] * 0.7
-                and old_n <= data["expected"]
-            ):
+            if too_small(old_n, data):
+                # one more careful try before giving up on this post
+                _pause(4.0, 7.0)
+                try:
+                    again = extract_post(page, old["post_url"], note)
+                    if again["got"] > data["got"]:
+                        data = again
+                except EngineError:
+                    pass
+            if too_small(old_n, data):
                 # Facebook showed fewer comments this time: keep the
                 # richer old snapshot, only mark the post as synced.
+                fresh = data["comments"]
                 data["comments"] = [
                     {**c, "replies": [dict(r) for r in c.get("replies") or []]}
                     for c in old.get("comments") or []
                 ]
+                carry_ids(data["comments"], fresh)  # keep the old text, add the exact ids
                 notes.append("few comments seen, kept the old data")
             if not data["text"]:
                 data["text"] = old.get("text") or ""
@@ -1548,7 +1632,8 @@ def run_sync(worker, page, db, job, should_stop, note=None):
                 _iso(_now()),
             )
             done += 1
-            db.update_job(job_id, posts_processed=done, new_posts=0)
+            comments_done += data["got"]
+            db.update_job(job_id, posts_processed=done, new_posts=0, comments_done=comments_done)
             _pause(2.0, 4.0)
         msg = f"{done} posts synced" + (
             f" ({'; '.join(sorted(set(notes)))})" if notes else ""

@@ -73,6 +73,8 @@ export interface AgentJob {
   status: string;
   postsProcessed: number;
   newPosts: number;
+  postsTotal?: number;
+  commentsDone?: number;
   startedAt: string | null;
   finishedAt: string | null;
   error: string | null;
@@ -224,3 +226,11 @@ export const stopJob = (url: string, jobId: string) =>
   call<{ jobId: string; status: string }>(url, "/stop", post({ jobId }));
 
 export const listJobs = (url: string) => call<{ jobs: AgentJob[] }>(url, "/jobs", undefined, 8000);
+
+/** Set a source's status by hand (when the agent cannot read it). */
+export const setSourceStatus = (url: string, sourceId: string, status: "not-joined" | "requested" | "joined" | "following") =>
+  call<{ ok: boolean; status: string }>(url, `/sources/${encodeURIComponent(sourceId)}/status`, post({ status }));
+
+/** Make the agent open the group / page and read its real status. */
+export const checkSourceStatus = (url: string, sourceId: string, accountId: string) =>
+  call<{ jobId: string }>(url, `/sources/${encodeURIComponent(sourceId)}/check-status`, post({ accountId }));

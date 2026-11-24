@@ -70,7 +70,18 @@ const KIND_LABEL: Record<string, string> = {
   collect: "Finding new groups/pages",
   scrape: "Scraping posts",
   sync: "Syncing posts",
+  join: "Checking / joining a group",
 };
+
+/** Real progress text: "5 / 23 posts · 312 comments". */
+export function jobProgress(job: AgentJob): string {
+  if (job.kind === "collect") return `${job.postsProcessed} checked, ${job.newPosts} found`;
+  if (job.kind === "join") return "";
+  const total = job.postsTotal ?? 0;
+  const posts = total > 0 ? `${job.postsProcessed} / ${total} posts` : `${job.postsProcessed} posts`;
+  const comments = (job.commentsDone ?? 0) > 0 ? ` · ${job.commentsDone} comments` : "";
+  return job.status === "queued" ? "" : posts + comments;
+}
 
 /** Banner for the running job, with a Stop button. Stop finishes
  * the post in progress first, then stops. */
@@ -94,11 +105,7 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
         <Loader2 className="size-4 animate-spin text-primary" />
         <span className="font-medium">{KIND_LABEL[job.kind] ?? "The agent is working"}</span>
         <span className="text-muted-foreground">
-          {job.kind === "collect"
-            ? `${job.postsProcessed} checked, ${job.newPosts} found`
-            : job.kind === "scrape"
-              ? `${job.newPosts} new posts saved`
-              : ""}
+          {jobProgress(job)}
         </span>
         {queued && <span className="text-muted-foreground">{tr("· waiting in the queue")}</span>}
         {stopping && !queued && (

@@ -8,6 +8,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
+import { translateAgentText } from "./i18n-agent";
 import { ZH } from "./i18n-zh";
 
 export type Lang = "en" | "zh";
@@ -77,3 +78,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
 export const useLang = () => useContext(LangContext);
 /** In a component: `const t = useT()`, then call t with the English text. */
 export const useT = () => useContext(LangContext).t;
+
+export { translateAgentText } from "./i18n-agent";
+/** Translate a sentence written by the agent (timeline line, problem text). English stays as is. */
+export const tAgent = (text: string): string => translateAgentText(text, currentLang);

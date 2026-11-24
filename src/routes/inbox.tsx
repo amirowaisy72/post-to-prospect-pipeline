@@ -24,7 +24,7 @@ import { AgentHelpCard } from "@/components/agent-help-card";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
 import { FbLink } from "@/components/fb-link";
-import { commentEligibility } from "@/lib/chat-client";
+import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, shotUrl } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,8 +40,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/page-header";
-import { useLang, useT } from "@/lib/i18n";
-import { leadForThread, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
+import { tAgent, useLang, useT } from "@/lib/i18n";
+import { dailyChatLimit, leadForThread, outreachSettings, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
 import { mockInboxReply } from "@/lib/mock-chat";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
@@ -137,6 +137,7 @@ function InboxPage() {
     approveComment,
     rejectComment,
     startChats,
+    reachViaComment,
   } = useStore();
   const t = useT();
   const { lang } = useLang();
@@ -253,6 +254,7 @@ function InboxPage() {
   };
 
   const rank = (th: ChatThread) => {
+    if (th.status === "not-started") return -1; // Not started chats stay at the TOP
     if (th.status !== "active") return 3;
     const last = lastOf(th.id);
     if (!last) return 2;
@@ -263,7 +265,11 @@ function InboxPage() {
   const sortedAll = useMemo(
     () =>
       [...allThreads].sort(
-        (a, b) => rank(a) - rank(b) || (lastOf(b.id)?.createdAt ?? "").localeCompare(lastOf(a.id)?.createdAt ?? ""),
+        (a, b) =>
+          rank(a) - rank(b) ||
+          (rank(a) === -1
+            ? (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
+            : (lastOf(b.id)?.createdAt ?? "").localeCompare(lastOf(a.id)?.createdAt ?? "")),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [allThreads, byThread],
@@ -300,8 +306,9 @@ function InboxPage() {
   // The comment flow needs the group to be Joined: ask the agent when a Not started chat is open.
   const selId = selected?.id ?? "";
   const selNotStarted = selected?.status === "not-started";
+  const selProblem = !!selLive?.problem && selected?.status === "active" && (selLive?.channel ?? "messenger") === "messenger";
   useEffect(() => {
-    if (!selNotStarted || !selId || !selPostUrl) return;
+    if (!(selNotStarted || selProblem) || !selId || !selPostUrl) return;
     let off = false;
     void commentEligibility(state.settings.agentUrl, [{ threadId: selId, postUrl: selPostUrl }]).then((r) => {
       if (!off && r.ok) setJoinedMap((m) => ({ ...m, [selId]: r.value.items[0]?.joined !== false }));
@@ -309,7 +316,52 @@ function InboxPage() {
     return () => {
       off = true;
     };
-  }, [selNotStarted, selId, selPostUrl, state.settings.agentUrl]);
+  }, [selNotStarted, selProblem, selId, selPostUrl, state.settings.agentUrl]);
+
+  // ---- Round 3: Problem chat helpers (Retry / comment way / browser help / screenshot viewer)
+  const [shotOpen, setShotOpen] = useState<string | null>(null);
+  const [problemBusy, setProblemBusy] = useState("");
+  const caps = () => ({
+    dailyCap: account ? dailyChatLimit(account, new Date().toISOString()) : 45,
+    newChatCap: outreachSettings(state.settings).newChatCap,
+  });
+  const retryProblem = async () => {
+    if (!selected) return;
+    setProblemBusy("retry");
+    const r = await chatRetry(state.settings.agentUrl, { threadId: selected.id, ...caps() });
+    setProblemBusy("");
+    if (!r.ok) toast.error(r.error);
+    else toast.success(t("Retrying — the agent tries 3 ways to open the chat. Nothing is sent twice."));
+  };
+  const commentInstead = async () => {
+    if (!selected) return;
+    setProblemBusy("comment");
+    const r = await reachViaComment(selected.id);
+    setProblemBusy("");
+    if (!r.ok) toast.error(r.error ?? t("Could not start the comment way"));
+    else toast.success(t("{n} comment(s) are being drafted — approve them in the Inbox.", { n: 1 }));
+  };
+  const openHelpBrowser = async () => {
+    if (!selected) return;
+    setProblemBusy("assist");
+    const r = await assistStart(state.settings.agentUrl, selected.id);
+    setProblemBusy("");
+    if (!r.ok) toast.error(r.error);
+    else toast(t("The agent's browser is open. Open this person's chat yourself, then press “I'm in the chat”."));
+  };
+  const inTheChat = async () => {
+    if (!selected) return;
+    setProblemBusy("confirm");
+    const r = await assistConfirm(state.settings.agentUrl, { threadId: selected.id, ...caps() });
+    setProblemBusy("");
+    if (!r.ok) toast.error(r.error);
+    else toast.success(t("Chat saved. The agent sends the message now."));
+  };
+  const cancelHelp = async () => {
+    setProblemBusy("cancel");
+    await assistCancel(state.settings.agentUrl);
+    setProblemBusy("");
+  };
   const messages = selected ? (byThread.get(selected.id) ?? []) : [];
   const shownMessages = messages.slice(-shown);
   const hiddenLocal = messages.length - shownMessages.length;
@@ -369,6 +421,10 @@ function InboxPage() {
     setShown((n) => n + PAGE_OF_MESSAGES);
   };
 
+  const captionOf = (m: ChatMessage) =>
+    m.role === "agent" && m.delivery === "failed" && m.sendStageDetail
+      ? `${t("Failed to send to Messenger")} — ${tAgent(m.sendStageDetail)}`
+      : t(sendStatusCaption(m, nowMs));
   const timeOf = (iso: string) =>
     new Date(iso).toLocaleTimeString(lang === "zh" ? "zh-CN" : [], { hour: "2-digit", minute: "2-digit" });
   const dateLabel = (iso: string) => {
@@ -505,7 +561,7 @@ function InboxPage() {
   // Messages and small system lines ("Commented on post 10:15") in one timeline.
   type TimelineRow =
     | { kind: "msg"; at: string; m: ChatMessage }
-    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string } };
+    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string } };
   const timeline: TimelineRow[] = [
     ...shownMessages.map((m): TimelineRow => ({ kind: "msg", at: m.createdAt, m })),
     ...(selLive?.events ?? []).map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
@@ -666,7 +722,18 @@ function InboxPage() {
                         <Avatar name={th.profileName} />
                         <span className="min-w-0 flex-1">
                           <span className="flex items-center justify-between gap-2">
-                            <span className={`truncate text-sm ${unread ? "font-bold" : "font-semibold"} text-foreground`}>{th.profileName}</span>
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span className={`truncate text-sm ${unread ? "font-bold" : "font-semibold"} text-foreground`}>{th.profileName}</span>
+                              {liveInfo[th.id]?.problem && th.status === "active" && (
+                                <span
+                                  className="grid size-4 shrink-0 place-items-center rounded-full bg-destructive text-[10px] font-bold leading-none text-destructive-foreground"
+                                  title={tAgent(liveInfo[th.id]?.problemText ?? "") || t("This chat has a problem")}
+                                  aria-label={t("This chat has a problem")}
+                                >
+                                  !
+                                </span>
+                              )}
+                            </span>
                             {last && <span className="shrink-0 text-[11px] text-muted-foreground tabular">{rowTime(last.createdAt)}</span>}
                           </span>
                           <span className="mt-0.5 flex items-center gap-1.5">
@@ -755,13 +822,13 @@ function InboxPage() {
                   >
                     <span className="truncate">{selected.profileName}</span> <ExternalLink className="size-3 shrink-0" />
                   </a>
-                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Badge variant={statusVariant(selected.status)}>{statusLabel(selected.status)}</Badge>
                     {channelBadge(selected)}
                     <span className="truncate">
                       {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
                     </span>
-                  </p>
+                  </div>
                 </div>
                 <Button
                   variant="ghost"
@@ -798,6 +865,59 @@ function InboxPage() {
                     <Button variant="outline" size="sm" disabled={olderBusy} onClick={() => void showOlder()}>
                       {olderBusy ? t("Loading…") : t("Show older messages")}
                     </Button>
+                  </div>
+                )}
+                {selProblem && selLive && (
+                  <div className="mx-auto max-w-xl space-y-2 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm" role="alert">
+                    <p className="flex items-start gap-2 font-semibold">
+                      <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                      <span>{tAgent(selLive.problemText) || t("This chat has a problem")}</span>
+                    </p>
+                    <p className="text-xs text-muted-foreground">{t("Nothing was typed in Facebook. Pick what to do:")}</p>
+                    <div className="flex flex-wrap gap-2">
+                      {selLive.assist ? (
+                        <>
+                          <Button size="sm" disabled={!!problemBusy} onClick={() => void inTheChat()}>
+                            <Check /> {problemBusy === "confirm" ? t("Saving…") : t("I'm in the chat")}
+                          </Button>
+                          <Button size="sm" variant="outline" disabled={!!problemBusy} onClick={() => void cancelHelp()}>
+                            {t("Cancel")}
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button size="sm" disabled={!!problemBusy} onClick={() => void retryProblem()}>
+                            {problemBusy === "retry" ? t("Retrying…") : t("Retry")}
+                          </Button>
+                          <span
+                            title={
+                              joinedMap[selected.id] === false
+                                ? t("The group is not Joined — the comment way is only possible in a group your account has joined. Use Messenger.")
+                                : !selCommentUrl && !selPostUrl
+                                  ? t("No comment link stored — re-sync the source first.")
+                                  : ""
+                            }
+                          >
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={!!problemBusy || joinedMap[selected.id] === false || (!selCommentUrl && !selPostUrl)}
+                              onClick={() => void commentInstead()}
+                            >
+                              {t("Reach via comment")}
+                            </Button>
+                          </span>
+                          <Button size="sm" variant="outline" disabled={!!problemBusy} onClick={() => void openHelpBrowser()}>
+                            {problemBusy === "assist" ? t("Opening…") : t("Open browser and help")}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                    {selLive.assist && (
+                      <p className="text-xs text-muted-foreground">
+                        {t("The agent's browser is paused. Open this person's chat there by hand, then press “I'm in the chat”.")}
+                      </p>
+                    )}
                   </div>
                 )}
                 {selected.status === "not-started" && (
@@ -881,8 +1001,25 @@ function InboxPage() {
                           </div>
                         )}
                         <p className="py-0.5 text-center text-[11px] text-muted-foreground">
-                          · {t(row.e.text)} · {timeOf(row.at)}
+                          · {tAgent(row.e.text)} · {timeOf(row.at)}
                         </p>
+                        {row.e.shot && (
+                          <div className="flex justify-center py-1">
+                            <button
+                              type="button"
+                              className="overflow-hidden rounded border bg-muted"
+                              onClick={() => setShotOpen(row.e.shot ?? null)}
+                              title={t("Open the screenshot")}
+                            >
+                              <img
+                                src={shotUrl(state.settings.agentUrl, row.e.shot)}
+                                alt={t("Screenshot of the problem")}
+                                className="h-14 w-24 cursor-zoom-in object-cover object-top"
+                                loading="lazy"
+                              />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   }
@@ -911,7 +1048,7 @@ function InboxPage() {
                           <p className={`flex items-center gap-1 text-[11px] text-muted-foreground tabular ${mine ? "justify-end" : ""}`}>
                             <DeliveryIcon m={m} />
                             <span>
-                              {sendStatusCaption(m, nowMs)} · {timeOf(m.createdAt)}
+                              {captionOf(m)} · {timeOf(m.createdAt)}
                             </span>
                           </p>
                           {mine && (m.delivery === "in-app" || m.delivery === "failed") && (
@@ -1139,6 +1276,15 @@ function InboxPage() {
       </div>
 
       {/* New chat (manual) */}
+      <Dialog open={!!shotOpen} onOpenChange={(o) => !o && setShotOpen(null)}>
+        <DialogContent className="max-h-[92vh] max-w-5xl overflow-auto">
+          <DialogHeader>
+            <DialogTitle>{t("Screenshot of the problem")}</DialogTitle>
+            <DialogDescription>{t("This is what the agent's browser showed when the problem happened.")}</DialogDescription>
+          </DialogHeader>
+          {shotOpen && <img src={shotUrl(state.settings.agentUrl, shotOpen)} alt={t("Screenshot of the problem")} className="w-full rounded border" />}
+        </DialogContent>
+      </Dialog>
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>

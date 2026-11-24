@@ -3747,8 +3747,37 @@ class FacebookWorker:
       return {questions: qs.slice(0, 8), boxes: boxes.length};
     }"""
 
+    _BUTTONS_JS = r"""() => {
+      const out = [];
+      for (const el of document.querySelectorAll('[role="button"], button, a[role="button"]')) {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height || r.top < 0 || r.top > 650) continue;
+        const t = ((el.innerText || '') || (el.getAttribute('aria-label') || '')).trim().replace(/\s+/g, ' ');
+        if (t && t.length < 40) out.push(t);
+      }
+      return out.slice(0, 60);
+    }"""
+
+    def read_membership(self, page, kind: str = "group") -> str:
+        """The REAL status shown on the open group / page: joined | requested |
+        not-joined | following, or '' when it cannot tell (Round 3, Part B)."""
+        import join_flow
+
+        try:
+            texts = page.evaluate(self._BUTTONS_JS) or []
+        except Exception:
+            texts = []
+        return join_flow.classify_membership(texts, kind)
+
     def _group_membership(self, page) -> str:
         """joined | requested | none, read from the group page."""
+        m = self.read_membership(page, "group")
+        if m == "requested":
+            return "requested"
+        if m == "joined":
+            return "joined"
+        if m == "not-joined":
+            return "none"
         try:
             body = page.inner_text("body")[:6000]
         except Exception:
@@ -3763,14 +3792,17 @@ class FacebookWorker:
         """Look again at a group/page: joined / following / requested."""
         try:
             if not self._load(page, url, ctx, "check_join"):
-                return {"state": "requested", "detail": "page did not load"}
+                return {"state": "", "detail": "page did not load"}
+            real = self.read_membership(page, kind)
+            if real:
+                return {"state": real}
             if kind == "page":
                 body = page.inner_text("body")[:4000]
                 return {"state": "following" if re.search(r"\bFollowing\b", body) else "not-joined"}
             m = self._group_membership(page)
             return {"state": {"joined": "joined", "requested": "requested"}.get(m, "not-joined")}
         except Exception as exc:  # noqa: BLE001
-            return {"state": "requested", "detail": str(exc)}
+            return {"state": "", "detail": str(exc)}
 
     def join_source(self, page, url: str, kind: str, answers: list, ctx) -> dict:
         """Join a group / follow a page. Returns {state, questions?, detail?}.

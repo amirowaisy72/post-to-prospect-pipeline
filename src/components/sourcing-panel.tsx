@@ -19,6 +19,8 @@ import { uncheckedCounts } from "@/lib/analysis-client";
 import { fmtDate, fmtNumber, shortUrl } from "@/lib/format";
 import {
   addManualSource,
+  checkSourceStatus,
+  setSourceStatus,
   listAgentSources,
   joinSource,
   removeSource,
@@ -163,7 +165,10 @@ export function SourcesPanel() {
                     <Badge variant="outline" className="capitalize">{s.type}</Badge>
                   </TableCell>
                   <TableCell className="hidden text-right tabular lg:table-cell">{s.memberCount ? fmtNumber(s.memberCount) : "—"}</TableCell>
-                  <TableCell><SourceStatusBadge status={s.status} /></TableCell>
+                  <TableCell>
+                    <SourceStatusBadge status={s.status} />
+                    <StatusPicker source={s} onChanged={() => void load()} />
+                  </TableCell>
                   <TableCell className="hidden whitespace-nowrap text-sm text-muted-foreground 2xl:table-cell">{fmtDate(s.lastScrapedAt)}</TableCell>
                   <TableCell className="text-right tabular">
                     {s.postCount > 0 ? (
@@ -300,7 +305,20 @@ function RowActions({
   const isPage = source.type === "page";
   // Joined / Not joined does not matter for Scrap or Sync All; a Join / Follow button
   // shows only while the source is not joined yet.
-  const canJoin = source.status === "not-joined" || source.status === "questions";
+  // The Join / Follow button stays while the source is Not joined or the request is only "sent"
+  // (a re-press never sends a second request: the agent first reads the real status).
+  const canJoin = source.status === "not-joined" || source.status === "questions" || source.status === "requested";
+  const [checkBusy, setCheckBusy] = useState(false);
+  const checkStatus = async () => {
+    setCheckBusy(true);
+    const r = await checkSourceStatus(state.settings.agentUrl, source.id, state.activeAccountId);
+    setCheckBusy(false);
+    if (!r.ok) toast.error(r.error);
+    else {
+      toast.success(tr("Checking the real status of {name} on Facebook…", { name: source.name }));
+      onStarted();
+    }
+  };
   const syncAll = async () => {
     setSyncBusy(true);
     const r = await startSyncSource(state.settings.agentUrl, { accountId: state.activeAccountId, sourceId: source.id });
@@ -374,6 +392,17 @@ function RowActions({
           {isPage ? tr("Follow") : tr("Join")}
         </Button>
       )}
+      {source.status !== "joined" && source.status !== "following" && (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={checkBusy || disabled}
+          onClick={() => void checkStatus()}
+          title={tr("The agent opens the group / page and reads its real status")}
+        >
+          {checkBusy ? tr("Checking…") : tr("Check status")}
+        </Button>
+      )}
       {source.status === "questions" && (
         <Button
           size="sm"
@@ -423,6 +452,31 @@ function RowActions({
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/** Set the status by hand when the agent cannot read it (it never overrides what you set until it reads the page again). */
+function StatusPicker({ source, onChanged }: { source: AgentSource; onChanged: () => void }) {
+  const { state } = useStore();
+  const isPage = source.type === "page";
+  const value = source.status === "questions" ? "not-joined" : source.status;
+  const change = async (next: "not-joined" | "requested" | "joined" | "following") => {
+    const r = await setSourceStatus(state.settings.agentUrl, source.id, next);
+    if (!r.ok) toast.error(r.error);
+    else onChanged();
+  };
+  return (
+    <select
+      aria-label={tr("Set status by hand")}
+      title={tr("Set status by hand")}
+      className="mt-1 block h-6 max-w-[9rem] rounded border bg-background px-1 text-[11px] text-muted-foreground"
+      value={value}
+      onChange={(e) => void change(e.target.value as "not-joined" | "requested" | "joined" | "following")}
+    >
+      <option value="not-joined">{tr("Not joined")}</option>
+      <option value="requested">{tr("Request sent")}</option>
+      <option value={isPage ? "following" : "joined"}>{isPage ? tr("Following") : tr("Joined")}</option>
+    </select>
   );
 }
 

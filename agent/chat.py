@@ -60,6 +60,7 @@ import first_message
 import followups
 import local_llm
 import selfheal
+import shots
 import questions
 import safety
 
@@ -618,6 +619,10 @@ def enqueue_starts(payloads: list[dict]) -> int:
             if any(p.get("threadId") == thread_id for p in _START_QUEUE):
                 continue
             _START_QUEUE.append(payload)
+        try:
+            db.queue_put(thread_id, payload, time.time())
+        except Exception:
+            pass
         db.upsert_chat_thread(
             thread_id,
             payload.get("accountId") or "",
@@ -657,6 +662,50 @@ _RETRY: list = []
 def schedule_retry(payload: dict, delay: float) -> None:
     with _START_LOCK:
         _RETRY.append((time.monotonic() + max(0.0, delay), payload))
+    try:
+        db.queue_put(payload.get("threadId") or "", payload, time.time() + max(0.0, delay))
+    except Exception:
+        pass
+
+
+def drop_queued(thread_id: str) -> None:
+    """Take one chat out of the queues (nothing is marked failed)."""
+    with _START_LOCK:
+        _START_QUEUE[:] = [p for p in _START_QUEUE if p.get("threadId") != thread_id]
+        _RETRY[:] = [(d, p) for d, p in _RETRY if p.get("threadId") != thread_id]
+    queue_done(thread_id)
+
+
+def queue_done(thread_id: str) -> None:
+    """The queued send finished for good (sent / Problem / deleted): forget it on disk."""
+    try:
+        db.queue_delete(thread_id)
+    except Exception:
+        pass
+
+
+def restore_queue() -> int:
+    """After a restart / power cut: put the saved queued sends back.
+    Every restored item is checked for an already-sent copy first
+    (checkSent), so nothing is ever typed twice."""
+    n = 0
+    for row in db.queue_list():
+        payload = dict(row["payload"])
+        thread_id = payload.get("threadId") or row["thread_id"]
+        t = db.get_chat_thread(thread_id)
+        if thread_forgotten(thread_id) or (t and t.get("status") in ("active", "done", "completed")):
+            queue_done(thread_id)
+            continue
+        with _START_LOCK:
+            if any(p.get("threadId") == thread_id for p in _START_QUEUE) or any(
+                p.get("threadId") == thread_id for _, p in _RETRY
+            ):
+                continue
+            payload["checkSent"] = True
+            _RETRY.append((time.monotonic() + 3.0, payload))
+        db.set_chat_thread(thread_id, status="starting", last_error="", problem="")
+        n += 1
+    return n
 
 
 def pop_due_retry() -> dict | None:
@@ -693,6 +742,7 @@ def fail_start(payload: dict, reason: str) -> None:
     if not thread_id or thread_forgotten(thread_id):
         return
     set_send_stage(message_id, "failed", reason)
+    queue_done(thread_id)
     if message_id:
         db.save_chat_message(
             message_id,
@@ -703,7 +753,7 @@ def fail_start(payload: dict, reason: str) -> None:
             sent_at=None,
             created_at=_now_iso(),
         )
-    db.set_chat_thread(thread_id, status="failed", last_error=reason)
+    db.set_chat_thread(thread_id, status="failed", last_error=reason, problem=selfheal.problem_kind(reason))
 
 
 def clear_start_queue(reason: str = "stopped") -> int:
@@ -1415,6 +1465,8 @@ def _find_already_sent(worker, page, ctx, payload, text):
 
 def _finish_already_sent(thread_id, message_id, account_id, text, thread_url, result):
     """The message is already there: mark Sent, send nothing."""
+    queue_done(thread_id)
+    db.set_chat_thread(thread_id, problem="")
     if not thread_forgotten(thread_id):
         db.save_chat_message(
             message_id or _new_id("msg"), thread_id, "agent", text, "sent",
@@ -1457,6 +1509,24 @@ def recover_links(worker, page, ctx, note=None) -> int:
             note(f"chat: recovered the chat link for {t.get('profile_name')}")
             fixed += 1
     return fixed
+
+
+def record_problem(thread_id, page, detail, message_id="", account_id=""):
+    """A chat could not be opened / sent: remember WHAT is wrong and attach a
+    screenshot of the browser at this moment to the chat's timeline."""
+    shot = ""
+    try:
+        if page is not None:
+            shot = shots.save(page, thread_id, "problem")
+    except Exception:
+        shot = ""
+    kind = selfheal.problem_kind(detail)
+    try:
+        db.set_chat_thread(thread_id, problem=kind)
+        db.add_chat_event(thread_id, "problem", selfheal.plain_error(detail), shot=shot)
+    except Exception:
+        pass
+    return shot
 
 
 def start_chat(worker, page, payload: dict, note=None) -> dict:
@@ -1576,16 +1646,25 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         if found_url is not None:
             return _finish_already_sent(thread_id, message_id, account_id, first_message, found_url, result)
     ctx["strict"] = bool(payload.get("strict"))
+    t_open = time.time()
     thread_url, detail = chat_open.open_chat(
         worker, page, profile_url, ctx,
         strict=bool(payload.get("strict")),
-        known_url=(db.get_chat_thread(thread_id) or {}).get("messenger_thread_url") or "",
+        known_url=payload.get("knownUrl") or (db.get_chat_thread(thread_id) or {}).get("messenger_thread_url") or "",
+        trusted=bool(payload.get("trusted")),
     )
+    open_ms = int((time.time() - t_open) * 1000)
+    note(f"chat: opened/verified the chat for {payload.get('profileName') or ''} in {open_ms} ms ({'ok' if thread_url else 'failed'})")
+    db.set_chat_thread(thread_id, open_ms=open_ms)
     if not thread_url:
         result["detail"] = f"could not open a chat: {detail}"
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        if selfheal.classify_failure(result["detail"]) in (
+            selfheal.CANNOT_CONFIRM, selfheal.UNAVAILABLE, selfheal.OTHER, selfheal.MAYBE_SENT,
+        ):
+            record_problem(thread_id, page, result["detail"], message_id)
         return result
     result["threadUrl"] = thread_url
     if not thread_url.startswith("compose:"):
@@ -1672,8 +1751,13 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        if selfheal.classify_failure(result["detail"]) in (selfheal.OTHER, selfheal.UNAVAILABLE):
+            record_problem(thread_id, page, result["detail"], message_id)
         return result
     set_send_stage(message_id, "sent")
+    db.set_chat_thread(thread_id, problem="")
+    queue_done(thread_id)
+    note(f"chat: first message to {payload.get('profileName') or ''} sent {int((time.time() - t_open) * 1000)} ms after the chat open started")
     now_iso = _now_iso()
     db.set_chat_thread(thread_id, first_sent_at=now_iso, channel="messenger")
     db.add_chat_event(thread_id, "sent", "First message sent on Messenger")

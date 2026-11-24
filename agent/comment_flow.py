@@ -35,10 +35,25 @@ MAX_ATTEMPTS = 3
 
 ACTIVE_STATES = ("posted", "followed-up", "replied")
 _LINK_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly)\b)", re.I)
+# Round 3 rule: the owner's chat script holds a link and a WhatsApp number. They may be used
+# ONLY in Messenger conversations - never in a public comment.
+_PHONE_RE = re.compile(r"(\+?\d[\d\s().\-]{7,}\d)")
+_CONTACT_RE = re.compile(r"\b(whats\s?app|wa\.me|telegram|t\.me|signal|viber|call me|my number)\b", re.I)
 _MONEY_RE = re.compile(
     r"(\$|€|£|rs\.?\s?\d|\busd\b|\bprice\b|\bpay(ment|ing)?\b|\bfee\b|\bcheap\b|\bdiscount\b|\bbuy\b|\bsell\b|\bearn\b|\bprofit\b)",
     re.I,
 )
+
+
+def strip_contacts(text: str) -> str:
+    """Remove links, phone numbers and 'WhatsApp ...' lines from an owner script before it is
+    shown to the model that writes a PUBLIC comment."""
+    out = []
+    for line in (text or "").splitlines():
+        if _CONTACT_RE.search(line) or _LINK_RE.search(line) or _PHONE_RE.search(line):
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def _now() -> datetime:
@@ -79,6 +94,8 @@ def acceptable_comment(text: str, previous: list[str] | None = None) -> tuple[bo
         return False, "more than 1-2 short lines"
     if _LINK_RE.search(t):
         return False, "contains a link"
+    if _PHONE_RE.search(t) or _CONTACT_RE.search(t):
+        return False, "contains a phone number or contact detail (those are for Messenger only)"
     if _MONEY_RE.search(t):
         return False, "money talk"
     if safety.violates_safety(t):
@@ -102,7 +119,10 @@ def build_comment_prompt(
         safety.SAFETY_RULES,
     ]
     if (topic or "").strip():
-        lines += ["The owner's instructions for this lead (follow them):", "<<<", topic.strip()[:1500], ">>>"]
+        safe_topic = strip_contacts(topic).strip()
+        if safe_topic:
+            lines += ["The owner's instructions for this lead (follow them):", "<<<", safe_topic[:1500], ">>>"]
+        lines.append("Never write any link, phone number, WhatsApp or other contact detail in the comment.")
     if (end_goal or "").strip():
         lines.append(f"Goal: {end_goal.strip()[:300]}")
     who = "their own post" if is_post_author else "their comment"

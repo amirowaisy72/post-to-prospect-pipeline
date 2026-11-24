@@ -542,3 +542,31 @@ export async function dashboardEvents(
     10000,
   );
 }
+
+// ---------------------------------------------------------------------
+// Round 3: Problem chats - Retry, screenshot, "Open browser and help"
+// ---------------------------------------------------------------------
+const jsonPost = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+/** Retry a Problem chat (3 ways to open it; never a duplicate message). */
+export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number }) =>
+  call<{ queued: number }>(agentUrl, "/chat/retry", jsonPost(b), 15000);
+
+/** Open the agent's own browser window on Messenger and pause all automation in it. */
+export const assistStart = (agentUrl: string, threadId: string) =>
+  call<{ ok: boolean; detail: string }>(agentUrl, "/chat/assist/start", jsonPost({ threadId }), 60000);
+
+/** "I'm in the chat": the agent reads the open chat's real link, saves it and sends the message. */
+export const assistConfirm = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number }) =>
+  call<{ ok: boolean; threadUrl: string; queued: number }>(agentUrl, "/chat/assist/confirm", jsonPost(b), 30000);
+
+export const assistCancel = (agentUrl: string) =>
+  call<{ ok: boolean }>(agentUrl, "/chat/assist/cancel", jsonPost({}), 60000);
+
+/** Address of a problem screenshot kept by the agent. */
+export const shotUrl = (agentUrl: string, name: string) =>
+  `${agentUrl.replace(/\/+$/, "")}/chat/shot/${encodeURIComponent(name)}`;

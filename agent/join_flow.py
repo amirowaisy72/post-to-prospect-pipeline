@@ -28,6 +28,56 @@ STATUS_LABELS = {
 }
 
 
+VALID_STATUS = ("not-joined", "requested", "joined", "following", "questions")
+
+
+def classify_membership(texts, kind: str = "group") -> str:
+    """Real status from the visible button texts at the top of a group / page:
+    joined | requested | not-joined | following, or '' when it cannot tell.
+    Group: "Joined" / "Join group" / "Cancel request". Page: "Following" / "Follow"."""
+    low = [" ".join(str(t or "").lower().split()) for t in (texts or [])]
+    low = [t for t in low if t]
+    if kind == "page":
+        if any(t.startswith("following") or t == "liked" for t in low):
+            return "following"
+        if any(t == "follow" or t.startswith("follow ") or t == "like" for t in low):
+            return "not-joined"
+        return ""
+    if any(t in ("cancel request", "cancel join request", "request sent", "requested") or t.startswith("cancel request") for t in low):
+        return "requested"
+    if any(t == "joined" or t.startswith("joined ") for t in low):
+        return "joined"
+    if any(t == "join group" or t.startswith("join group") for t in low):
+        return "not-joined"
+    if any(t == "join" for t in low):
+        return "not-joined"
+    return ""
+
+
+def apply_status(db, source: dict, new: str, now_iso: str | None = None) -> bool:
+    """Write a status that was READ from the page. A fresh 'requested' (the
+    owner pressed Join minutes ago) is not flipped back by a lagging page.
+    Returns True when the status changed."""
+    if new not in VALID_STATUS or not source:
+        return False
+    now_iso = now_iso or datetime.now(timezone.utc).isoformat()
+    old = source.get("status") or ""
+    fields = {"join_checked_at": now_iso}
+    changed = False
+    if new != old:
+        recent = False
+        try:
+            t = datetime.fromisoformat(source.get("join_requested_at") or "")
+            recent = (datetime.now(timezone.utc) - t).total_seconds() < 600
+        except ValueError:
+            pass
+        if not (old == "requested" and new == "not-joined" and recent):
+            fields["status"] = new
+            changed = True
+    db.set_source_fields(source["id"], **fields)
+    return changed
+
+
 def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -49,9 +99,12 @@ def joins_today(db) -> int:
 
 
 def needs_recheck(source: dict, now=None) -> bool:
-    """A 'requested' source is looked at again every few hours."""
-    if (source.get("status") or "") != "requested":
+    """A 'requested' source is looked at again every few hours, a 'not-joined'
+    one about once a day (low priority, rare)."""
+    status = source.get("status") or ""
+    if status not in ("requested", "not-joined"):
         return False
+    hours = RECHECK_HOURS if status == "requested" else 24
     last = source.get("join_checked_at") or source.get("join_requested_at")
     if not last:
         return True
@@ -60,7 +113,7 @@ def needs_recheck(source: dict, now=None) -> bool:
     except ValueError:
         return True
     now = now or datetime.now(timezone.utc)
-    return (now - t).total_seconds() >= RECHECK_HOURS * 3600
+    return (now - t).total_seconds() >= hours * 3600
 
 
 def parse_answers(raw) -> list[str]:
@@ -97,11 +150,11 @@ def run_join(worker, page, db, job, should_stop, note=None):
         return fail("Facebook session is not ready (" + state + ")")
     if mode == "check":
         res = worker.check_join_state(page, url, kind, ctx)
-        db.set_source_fields(source["id"], join_checked_at=now_iso)
-        new = res.get("state") or "requested"
-        if new in ("joined", "following"):
-            db.set_source_fields(source["id"], status=new)
-        db.update_job(job_id, status="done", finished_at=now_iso, message=f"state: {STATUS_LABELS.get(new, new)}")
+        new = res.get("state") or ""
+        if res.get("detail") and not new:
+            return fail("Could not read the status: " + str(res.get("detail")))
+        apply_status(db, source, new, now_iso)
+        db.update_job(job_id, status="done", finished_at=now_iso, message=f"Status: {STATUS_LABELS.get(new, new or 'unknown')}")
         return
     if joins_today(db) >= join_cap(db):
         return fail(f"daily join limit reached ({join_cap(db)}) - try tomorrow")

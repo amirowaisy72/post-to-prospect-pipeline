@@ -45,6 +45,10 @@ __all__ = [
     "count_agent_sent_on",
     "add_chat_event",
     "list_chat_events",
+    "queue_put",
+    "drop_unsent_agent_messages",
+    "queue_delete",
+    "queue_list",
     "count_new_chats_on",
     "get_setting",
     "set_setting",
@@ -136,7 +140,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     verification TEXT NOT NULL DEFAULT '[]',
     message TEXT,
-    result TEXT
+    result TEXT,
+    posts_total INTEGER NOT NULL DEFAULT 0,
+    comments_done INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments (post_id);
 CREATE INDEX IF NOT EXISTS idx_replies_comment_id ON replies (comment_id);
@@ -198,7 +204,8 @@ CREATE TABLE IF NOT EXISTS chat_events (
     thread_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'info',
     text TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    shot TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_chat_events_thread ON chat_events (thread_id);
 -- Round 2: the comment flow (reach a lead by commenting under their comment).
@@ -226,6 +233,13 @@ CREATE TABLE IF NOT EXISTS comment_actions (
     seen_reactions INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+-- Round 3: queued first messages survive an agent restart / power cut.
+CREATE TABLE IF NOT EXISTS send_queue (
+    thread_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL DEFAULT '{}',
+    due_at REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -256,6 +270,9 @@ def init_db(path=None) -> Path:
             conn.execute(
                 "ALTER TABLE jobs ADD COLUMN verification TEXT " "NOT NULL DEFAULT '[]'"
             )
+        for col in ("posts_total", "comments_done"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
         if "message" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN message TEXT")
         if "result" not in cols:
@@ -276,9 +293,14 @@ def init_db(path=None) -> Path:
             ("channel", "TEXT NOT NULL DEFAULT 'messenger'"),
             ("link_pending", "INTEGER NOT NULL DEFAULT 0"),
             ("first_sent_at", "TEXT"),
+            ("problem", "TEXT NOT NULL DEFAULT ''"),
+            ("open_ms", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
+        ecols = {r[1] for r in conn.execute("PRAGMA table_info(chat_events)")}
+        if "shot" not in ecols:
+            conn.execute("ALTER TABLE chat_events ADD COLUMN shot TEXT NOT NULL DEFAULT ''")
         scols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
         for col, ddl in (
             ("join_state", "TEXT NOT NULL DEFAULT ''"),
@@ -675,6 +697,8 @@ def set_chat_thread(thread_id, **fields):
         "channel",
         "link_pending",
         "first_sent_at",
+        "problem",
+        "open_ms",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -733,16 +757,54 @@ def list_chat_messages(thread_id):
     return [dict(r) for r in rows]
 
 
-def add_chat_event(thread_id, kind, text, created_at=None):
-    """One timeline line of a chat (system line, not a message)."""
+def add_chat_event(thread_id, kind, text, created_at=None, shot=""):
+    """One timeline line of a chat (system line, not a message).
+    ``shot`` = file name of a screenshot taken at that moment (Round 3)."""
     from datetime import datetime, timezone
 
     created_at = created_at or datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
         conn.execute(
-            "INSERT INTO chat_events (id, thread_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?)",
-            (_new_id(), thread_id, kind, text or "", created_at),
+            "INSERT INTO chat_events (id, thread_id, kind, text, created_at, shot) VALUES (?, ?, ?, ?, ?, ?)",
+            (_new_id(), thread_id, kind, text or "", created_at, shot or ""),
         )
+
+
+def drop_unsent_agent_messages(thread_id):
+    """Delete the agent's messages of a chat that never went out (failed / still pending)."""
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM chat_messages WHERE thread_id=? AND role='agent' AND delivery IN ('failed', 'pending-messenger')",
+            (thread_id,),
+        )
+
+
+def queue_put(thread_id, payload, due_at):
+    """Persist one queued first message (replaces an older row)."""
+    from datetime import datetime, timezone
+
+    with _connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO send_queue (thread_id, payload, due_at, created_at) VALUES (?, ?, ?, ?)",
+            (thread_id, json.dumps(payload), float(due_at), datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def queue_delete(thread_id):
+    with _connect() as conn:
+        conn.execute("DELETE FROM send_queue WHERE thread_id=?", (thread_id,))
+
+
+def queue_list():
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM send_queue ORDER BY created_at").fetchall()
+    out = []
+    for r in rows:
+        try:
+            out.append({"thread_id": r["thread_id"], "payload": json.loads(r["payload"]), "due_at": r["due_at"]})
+        except Exception:
+            continue
+    return out
 
 
 def list_chat_events(thread_id):
@@ -1051,6 +1113,8 @@ def update_job(job_id, **fields):
         "verification",
         "message",
         "result",
+        "posts_total",
+        "comments_done",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:

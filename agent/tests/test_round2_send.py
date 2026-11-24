@@ -162,16 +162,20 @@ def test_classify(detail, kind):
 
 def test_empty_page_relaunches_with_growing_backoff():
     waits = []
-    for attempt in (1, 2, 3):
+    for attempt in (1, 2):
         step = selfheal.next_step("page did not load (state: empty)", attempt)
         assert step["action"] == "retry" and step.get("relaunch")
         waits.append(step["wait"])
     assert waits == sorted(waits) and waits[0] < waits[-1]
+    # Round 3: three tries in total, then the chat is a Problem
+    assert selfheal.next_step("page did not load (state: empty)", 3)["action"] == "fail"
 
 
-def test_cannot_confirm_retries_strict_and_unknown_stays_queued():
+def test_cannot_confirm_is_a_problem_after_the_ladder_and_unknown_stays_queued():
     s = selfheal.next_step("cannot confirm the open chat", 1)
-    assert s["action"] == "retry" and s["strict"]
+    assert s["action"] == "fail" and s["kind"] == selfheal.CANNOT_CONFIRM  # the ladder already tried 3 ways
+    s = selfheal.next_step("this person cannot be messaged (privacy)", 1)
+    assert s["action"] == "fail" and s["kind"] == selfheal.UNAVAILABLE
     s = selfheal.next_step("weird failure", 1)
     assert s["action"] == "retry" and s["check_sent"]  # looks for the text first
     assert selfheal.next_step("weird failure", selfheal.MAX_ATTEMPTS)["action"] == "fail"
@@ -182,11 +186,14 @@ def test_human_and_rate_limit_do_not_retry_blindly():
     assert selfheal.next_step("Facebook message request limit reached", 1)["action"] == "pause"
 
 
-def test_strict_open_order_has_no_popup_and_starts_with_known_thread():
-    order = chat_open.attempt_order(True, THREAD_URL, "compose:X", "https://x/messages/t/9", ["5"])
-    assert [h for h, _ in order] == ["known thread", "Message button", "profile id", "messenger search"]
-    loose = chat_open.attempt_order(False, "", "compose:X", None, [])
-    assert loose[0][0] == "profile popup"
+def test_ladder_is_direct_id_then_button_then_search_max_three():
+    plan = chat_open.plan_attempts("", "100057570878161")
+    assert [h for h, _ in plan] == ["direct thread", "profile Message button", "messenger search"]
+    assert plan[0][1].endswith("/messages/t/100057570878161")
+    known = chat_open.plan_attempts(THREAD_URL, "5")
+    assert known[0][0] == "known thread" and len(known) == 3
+    noid = chat_open.plan_attempts("", "")
+    assert [h for h, _ in noid] == ["profile Message button", "messenger search"]
 
 
 # ---- 4. rate limit pause ---------------------------------------------------

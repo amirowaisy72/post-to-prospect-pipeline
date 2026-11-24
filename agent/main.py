@@ -50,6 +50,8 @@ import db
 import ai_models
 import questions
 import followups
+import assist
+import browser as _browser_mod
 import help_requests
 import selfheal
 import jobs
@@ -78,6 +80,12 @@ async def _lifespan(_app: FastAPI):
     Chromium's "Restore pages?" popup and no zombie Chromium holds
     the profile.
     """
+    try:
+        _browser_mod.PAUSE_CHECK = assist.active
+        if chat.restore_queue():  # queued first messages survive a restart / power cut
+            _ensure_start_queue_thread()
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"restoring the send queue failed: {exc}")
     yield
     BROWSER.shutdown()
 
@@ -162,6 +170,8 @@ def _job_view(row: dict) -> dict:
         "status": row["status"],
         "postsProcessed": row.get("posts_processed") or 0,
         "newPosts": row.get("new_posts") or 0,
+        "postsTotal": row.get("posts_total") or 0,
+        "commentsDone": row.get("comments_done") or 0,
         "startedAt": row.get("started_at"),
         "finishedAt": row.get("finished_at"),
         "error": row.get("error"),
@@ -456,6 +466,9 @@ def _start_queue_loop():
         while help_requests.get_help() and not chat.stop_requested():
             chat.set_send_stage(message_id, "queued", "waiting for you (see the banner)")
             threading.Event().wait(3.0)
+        while assist.active() and not chat.stop_requested() and not chat.thread_forgotten(thread_id):
+            chat.set_send_stage(message_id, "queued", "waiting: you are using the browser window")
+            threading.Event().wait(3.0)
         # New chats pause while Facebook's message-request limit is on,
         # and stop for today when our own new-chat cap is reached.
         limit = int(payload.get("newChatCap") or 0)
@@ -519,6 +532,9 @@ def _start_queue_loop():
                 except Exception as exc:  # noqa: BLE001
                     agent_log(f"browser relaunch failed: {exc}")
             _requeue_for_retry(payload, detail, step)
+        else:  # fail: this chat is a Problem now - the owner decides (Retry / comment / help)
+            chat.queue_done(thread_id)
+            db.set_chat_thread(thread_id, problem=selfheal.problem_kind(detail))
 
 
 def _ensure_start_queue_thread():
@@ -591,6 +607,11 @@ def _run_chat_start(payload):
     finally:
         _chat_start_busy = False
         _chat_start_thread_id = ""
+    if payload.get("assisted"):
+        try:
+            BROWSER.relaunch(_browser_account(payload.get("accountId") or ""))
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"back to the normal browser failed: {exc}")
 
 
 # ----------------------------------------------------------------------
@@ -908,6 +929,38 @@ async def source_join(source_id: str, request: Request):
     return JSONResponse(status_code=202, content={"jobId": job_id})
 
 
+@app.post("/sources/{source_id}/status")
+async def source_set_status(source_id: str, request: Request):
+    """Set a source's status by hand (when the agent cannot read it)."""
+    import join_flow
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    status = str(body.get("status") or "")
+    if status not in join_flow.VALID_STATUS or status == "questions":
+        return JSONResponse(status_code=400, content={"detail": "status must be not-joined, requested, joined or following"})
+    if not db.get_source_by_id(source_id):
+        return JSONResponse(status_code=404, content={"detail": "source not found"})
+    db.set_source_fields(source_id, status=status, join_checked_at=datetime.now(timezone.utc).isoformat())
+    return {"ok": True, "status": status}
+
+
+@app.post("/sources/{source_id}/check-status")
+async def source_check_status(source_id: str, request: Request):
+    """Make the agent open the group / page and read its real status."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    src = db.get_source_by_id(source_id)
+    if not src:
+        return JSONResponse(status_code=404, content={"detail": "source not found"})
+    job_id, _ = _start_job(
+        "join",
+        {"mode": "check"},
+        {"source_id": source_id, "account_id": body.get("accountId") or src.get("joined_by_account_id") or ""},
+    )
+    return JSONResponse(status_code=202, content={"jobId": job_id})
+
+
 _join_check_thread = None
 
 
@@ -920,9 +973,11 @@ def _join_recheck_loop():
         threading.Event().wait(600)
         try:
             with db._connect() as conn:
-                rows = [dict(r) for r in conn.execute("SELECT * FROM sources WHERE status='requested'").fetchall()]
+                rows = [dict(r) for r in conn.execute("SELECT * FROM sources WHERE status IN ('requested', 'not-joined')").fetchall()]
+            started = 0
             for r in rows:
-                if join_flow.needs_recheck(r):
+                if started < 3 and join_flow.needs_recheck(r):  # rare: a few sources per round
+                    started += 1
                     _start_job(
                         "join", {"mode": "check"},
                         {"source_id": r["id"], "account_id": r.get("joined_by_account_id") or ""},
@@ -1356,7 +1411,9 @@ def _message_stage_fields(message_id: str) -> dict:
     return {
         "sendStage": stage.get("stage"),
         "sendStageSince": stage.get("since"),
-        "sendStageDetail": stage.get("detail") or None,
+        "sendStageDetail": (
+            selfheal.plain_error(stage.get("detail") or "") if stage.get("stage") == "failed" else stage.get("detail")
+        ) or None,
     }
 
 
@@ -1446,6 +1503,12 @@ async def comment_start_batch(request: Request):
             rejected.append({"threadId": it.get("threadId"), "reason": "the group is not joined - use Messenger instead"})
             continue
         ok_items.append(it)
+    for it in ok_items:  # a Problem chat switching to the comment way leaves the Messenger queue
+        tid = str(it.get("threadId") or "")
+        if tid and db.get_chat_thread(tid):
+            chat.drop_queued(tid)
+            db.drop_unsent_agent_messages(tid)
+            db.set_chat_thread(tid, problem="", last_error="")
     res = comment_flow.enqueue(ok_items, review=bool(body.get("review", True)))
     res["rejected"] = rejected + res["rejected"]
     if res["queued"]:
@@ -1567,6 +1630,10 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "status": row.get("status") or "starting",
                 "messengerThreadUrl": row.get("messenger_thread_url"),
                 "lastError": row.get("last_error"),
+                "problem": row.get("problem") or "",
+                "problemText": selfheal.plain_error(row.get("last_error") or "") if row.get("problem") else "",
+                "openMs": row.get("open_ms") or 0,
+                "assist": bool((assist.info() or {}).get("threadId") == row["id"]),
                 "topic": row.get("topic") or "",
                 "endGoal": row.get("end_goal") or "",
                 # Reply queue: pending / drafting / ready (null = nothing waiting)
@@ -1576,7 +1643,8 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "linkPending": bool(row.get("link_pending")),
                 "comment": _comment_view(actions.get(row["id"])),
                 "events": [
-                    {"id": e["id"], "kind": e["kind"], "text": e["text"], "createdAt": e["created_at"]}
+                    {"id": e["id"], "kind": e["kind"], "text": e["text"], "createdAt": e["created_at"],
+                     "shot": e.get("shot") or ""}
                     for e in db.list_chat_events(row["id"])
                 ][-60:],
                 "messages": [_message_view(m) for m in messages],
@@ -2024,3 +2092,155 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("main:app", host="127.0.0.1", port=8001)
+
+
+# ----------------------------------------------------------------------
+# Round 3: Problem chats - Retry, screenshot, "Open browser and help"
+# ----------------------------------------------------------------------
+def _payload_for_thread(thread_id: str, body: dict) -> dict | None:
+    """Rebuild the send for a chat from what the agent saved (never a new text)."""
+    row = db.get_chat_thread(thread_id)
+    if not row:
+        return None
+    msgs = [m for m in db.list_chat_messages(thread_id) if m.get("role") == "agent"]
+    first = next((m for m in msgs if m.get("delivery") in ("failed", "pending-messenger")), None) or (msgs[0] if msgs else None)
+    text = ((body.get("firstMessage") or "").strip()) or (first or {}).get("text") or ""
+    if not text:
+        return None
+    return {
+        "accountId": row.get("account_id") or body.get("accountId") or "",
+        "threadId": thread_id,
+        "messageId": (first or {}).get("id") or "",
+        "profileUrl": row.get("profile_url") or "",
+        "profileName": row.get("profile_name") or "",
+        "sourceType": "comment",
+        "sourceText": "",
+        "firstMessage": text,
+        "aiFirst": False,
+        "script": {},
+        "model": "",
+        "provider": "ollama",
+        "ollamaUrl": "",
+        "topic": row.get("topic") or "",
+        "endGoal": row.get("end_goal") or "",
+        "dailyCap": _int(body.get("dailyCap"), 45) or 45,
+        "newChatCap": _int(body.get("newChatCap"), 12),
+        "checkSent": True,  # never type it twice
+        "attempt": 0,
+    }
+
+
+@app.post("/chat/retry")
+async def chat_retry_endpoint(request: Request):
+    """Retry a Problem chat: a fresh try (3 ways to open it), never a duplicate."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    thread_id = (body.get("threadId") or "").strip()
+    payload = _payload_for_thread(thread_id, body)
+    if not payload:
+        return JSONResponse(status_code=404, content={"detail": "no saved first message for this chat"})
+    if (db.get_chat_thread(thread_id) or {}).get("status") == "active":
+        return JSONResponse(status_code=409, content={"detail": "this chat already started"})
+    chat.drop_queued(thread_id)
+    db.set_chat_thread(thread_id, status="starting", last_error="", problem="")
+    db.add_chat_event(thread_id, "retry", "Retry started by you")
+    chat.clear_stop()
+    queued = chat.enqueue_starts([payload])
+    if queued:
+        _ensure_start_queue_thread()
+    return {"queued": queued}
+
+
+@app.get("/chat/shot/{name}")
+def chat_shot_endpoint(name: str):
+    import shots
+
+    path = shots.path_of(name)
+    if path is None:
+        return JSONResponse(status_code=404, content={"detail": "no such screenshot"})
+    return FileResponse(str(path), media_type="image/png")
+
+
+@app.get("/chat/assist")
+def chat_assist_status():
+    return {"assist": assist.info()}
+
+
+@app.post("/chat/assist/start")
+async def chat_assist_start(request: Request):
+    """Open the agent's own browser window on Messenger and PAUSE every
+    automation in it; the owner opens the person's chat by hand."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    thread_id = (body.get("threadId") or "").strip()
+    row = db.get_chat_thread(thread_id)
+    if not row:
+        return JSONResponse(status_code=404, content={"detail": "unknown chat"})
+    account = _browser_account(row.get("account_id") or body.get("accountId") or "")
+    chat.drop_queued(thread_id)
+    db.set_chat_thread(thread_id, status="failed")
+    try:
+        await asyncio.to_thread(BROWSER.open_for_signin, account, _MESSAGES_URL)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+    assist.start(thread_id, row.get("profile_name") or "", row.get("account_id") or "")
+    db.add_chat_event(thread_id, "assist", "Browser opened for you - open this person's chat by hand, then press I'm in the chat")
+    agent_log(f"assist: window open for {row.get('profile_name')}; automation paused")
+    return {"ok": True, "detail": "The agent's browser is open and paused. Open the chat with this person yourself, then press I'm in the chat."}
+
+
+@app.post("/chat/assist/cancel")
+async def chat_assist_cancel(request: Request):
+    old = assist.end()
+    if old:
+        try:
+            await asyncio.to_thread(BROWSER.relaunch, _browser_account(old.get("accountId") or ""))
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"assist cancel: relaunch failed: {exc}")
+    return {"ok": True}
+
+
+@app.post("/chat/assist/confirm")
+async def chat_assist_confirm(request: Request):
+    """"I'm in the chat": read the open chat's real thread URL, keep it for
+    this lead (also used for replies / follow-ups), send the message."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    cur = assist.info()
+    thread_id = (body.get("threadId") or (cur or {}).get("threadId") or "").strip()
+    row = db.get_chat_thread(thread_id)
+    if not row or not cur or cur.get("threadId") != thread_id:
+        return JSONResponse(status_code=409, content={"detail": "no browser help is running for this chat"})
+    account = _browser_account(row.get("account_id") or "")
+
+    def _read(page):
+        import chat_open
+
+        url = page.url or ""
+        return {"url": url, "canon": chat_open._canon(url), "viewer": chat_open._viewer_id(page)}
+
+    try:
+        got = await asyncio.to_thread(BROWSER.run_with_page, account, False, _read, priority=PRIORITY_CHAT, bypass_pause=True)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+    canon = got.get("canon")
+    if not canon:
+        return JSONResponse(status_code=400, content={"detail": "Open this person's chat in the agent's browser first (the address must be a Messenger chat)."})
+    import chat_open as _co
+
+    if _co._is_self(canon, got.get("viewer") or ""):
+        return JSONResponse(status_code=400, content={"detail": "That chat is with yourself. Open the person's chat."})
+    db.set_chat_thread(thread_id, messenger_thread_url=canon, problem="")
+    db.add_chat_event(thread_id, "info", "Chat found by you - saved, the agent sends the message now")
+    payload = _payload_for_thread(thread_id, body)
+    assist.end()
+    if not payload:  # nothing to send (e.g. only the link was needed)
+        return {"ok": True, "threadUrl": canon, "queued": 0}
+    payload.update({"knownUrl": canon, "trusted": True, "assisted": True})
+    chat.drop_queued(thread_id)
+    db.set_chat_thread(thread_id, status="starting", last_error="")
+    chat.clear_stop()
+    queued = chat.enqueue_starts([payload])
+    if queued:
+        _ensure_start_queue_thread()
+    return {"ok": True, "threadUrl": canon, "queued": queued}

@@ -60,3 +60,37 @@
 - Facebook DOM parts written without being able to test on real Facebook (best effort, covered by fake-Facebook tests only): `facebook.post_comment`, `read_comment_activity`, `join_source`/`check_join_state`, Spam-folder tab, `accept_message_request`, popup dismissal, comment id extraction. First real run: leave Review mode ON and watch one comment.
 - Timeline lines from the agent are English (Chinese only for the app's own texts).
 - Old stage-1 `stuck` help card is gone (report_stuck only logs + screenshot now).
+
+---
+
+# ROUND 3 (checklist) - fixes after the owner's real-Facebook test of Round 2
+- [x] A1 Opening a chat = a LADDER, max 3 ways, each once, next one at once (`chat_open.plan_attempts/open_chat`): (a) direct `messages/t/<id>` built from the profile id that is already inside the stored URL (`/user/<id>/`, `profile.php?id=`) - no profile page, no reload; (b) profile "Message" button; (c) Messenger search. A chat is VERIFIED before typing: thread id == the person's id, or header name, or profile link. Roughly why Luka / Maalik failed: the old code needed the header position to match and opened the profile popup first.
+- [x] A2 "This person cannot be messaged" detected (`chat_open.cannot_message`) -> ends the ladder at once, plain text, no retry.
+- [x] A3 Speed: no profile page when the direct way works, no fixed 2.5 s pace inside the open; time per chat logged ("opened/verified the chat for X in N ms", "first message to X sent N ms after..."), `chat_threads.open_ms`. Human delay stays BETWEEN people only.
+- [x] A4 Error texts are complete plain English (`selfheal.plain_error`); the cut-off `| seen:` tail is gone.
+- [x] A5 On a problem the agent takes a screenshot (`shots.py`, `agent/data/shots`, newest 200 / 14 days) and attaches it to the chat's timeline; the app shows a small thumbnail, a click opens it large (dialog). No big card on top of the page.
+- [x] A6 "!" next to the name of every chat with a problem (until resolved).
+- [x] A7 Problem chat buttons: Retry, Reach via comment (disabled with the reason when the group is not Joined), Open browser and help.
+- [x] A8 Open browser and help: agent opens ITS OWN window on Messenger and pauses all browser automation (`assist.py`, `browser.PAUSE_CHECK`, auto-expires after 30 min); owner opens the chat by hand and presses "I'm in the chat" -> agent reads the real thread URL, saves it for the lead (also used for replies/follow-ups), sends the message itself (never twice), goes back to the normal browser. A closed window is relaunched by the browser manager.
+- [x] A9 The blocking card stays only for PIN / login / captcha / checkpoint.
+- [x] A10 The send queue is saved in the database (`send_queue`), restored after a restart / power cut (`chat.restore_queue`), every restored item first looks for an earlier copy (`checkSent`). **Maalik Saad's first message is queued in the real database** (see decisions).
+- [x] B11 Reading the REAL group/page status when the agent opens it: Scrap (`sourcing_engine._read_status_here`), Join, Check status. Buttons are read, not body text (`join_flow.classify_membership`).
+- [x] B12 Manual status control on every source row + "Check status" button; rare low-priority re-check of "Request sent" (6 h) and "Not joined" (24 h, max 3 per round).
+- [x] B13 Join stays available for Not joined and Request sent (a re-press never sends a second request: the agent reads the real status first).
+- [x] B14 The comment way follows the real/manual status (Joined or Following only).
+- [x] C15 Real post inspected READ-ONLY. Finding: the comment's timestamp link already holds `?comment_id=<id>` and a reply adds `&reply_comment_id=<id>`; the commenter id is in `/groups/<gid>/user/<id>/`. The Round-2 extractor was written in the wrong file (`facebook.py` JS) - Sync All uses `sourcing_engine._POST_JS`, which read no ids at all. Fixed there.
+- [x] C16 Sanitized DOM fixture `agent/tests/fixtures/fb_post_comments.html` + `tests/test_round3_comment_links.py`.
+- [x] C17 Existing 23 posts re-synced (read-only): **658 of 658 comments and replies (100 %) now have their exact permalink**. Safety added: a fresh read with far fewer comments never replaces the old snapshot (`sourcing_engine.too_small`, one careful retry, `carry_ids`).
+- [x] C18 Commenter profile id = `/user/<id>/` in the stored author URL (used by A1).
+- [x] D19 Inbox list: Not started chats at the TOP (newest first). Buttons stay in the chat panel and the bulk bar.
+- [x] D20 First message mentions only the NEED, never feelings (`first_message.mentions_feelings`, new prompt, `PROMPT_VERSION = fm4`, same in `FIRST_MESSAGE_VERSION`).
+- [x] D21 Contact details only in Messenger: public comments reject links, phone numbers and "WhatsApp ..." (`comment_flow.acceptable_comment`), and lines with them are stripped from the owner's script before the comment prompt (`strip_contacts`).
+- [x] E22 Sourcing progress shows real counts "5 / 23 posts · 312 comments" (`jobs.posts_total/comments_done`).
+- [x] E23 Chinese mode: agent timeline lines, problem texts and send-stage details are translated (`src/lib/i18n-agent.ts`, pattern table; unknown lines stay English).
+- [x] 24 Tests: pytest, vitest, tsc, build; fake-Facebook smoke `agent/smoke/round3_server.py` + `round3_client.py` (28 checks).
+
+## Round 3 decisions / notes
+- Max 3 tries "in total" = the 3 ways of the ladder; after that the chat is a Problem and nothing hammers Facebook. "Page did not load" still retries up to 3 starts (browser relaunch, growing delay).
+- Maalik Saad: his old text said "feeling sad ..." (a guessed feeling). It was replaced by a need-only text ("...asking which tool to use for creating AI videos...") and saved in the queue; the agent sends it ONCE on its first start (it first looks for an earlier copy). The app may still show the old text for that one message.
+- `/sync-all` endpoints and other Round-2 notes unchanged. The old agent on port 8001 was not running when this round ended; start it with start.bat to load the new code.
+- Not tested on real Facebook (only fake world + one read-only look at a post): the direct-thread way, Message button way, search way, "cannot be messaged" wording, group Joined/Join/Cancel-request button names, human assist window.

@@ -57,6 +57,10 @@ PRIORITY_CHAT = 0
 PRIORITY_NORMAL = 5
 PRIORITY_BACKGROUND = 10
 
+# Round 3 (human assist): while this returns True the owner drives the
+# browser window by hand and NOTHING else may touch the page.
+PAUSE_CHECK: Callable[[], bool] = lambda: False
+
 _AGENT_DIR = Path(__file__).resolve().parent
 DEFAULT_ACCOUNT = "default"
 
@@ -403,7 +407,8 @@ class BrowserManager:
 
     def run_with_page(self, account_name: str, headed: bool,
                       fn: Callable[[Any], Any], fresh: bool = False,
-                      priority: int = PRIORITY_NORMAL) -> Any:
+                      priority: int = PRIORITY_NORMAL,
+                      bypass_pause: bool = False) -> Any:
         """Run ``fn(page)`` on the browser thread and return fn's result.
 
         ``fn`` receives the account's live, persistent Page. It must return
@@ -414,6 +419,9 @@ class BrowserManager:
         """
         if self._closed:
             raise RuntimeError("BrowserManager is shut down")
+        if not bypass_pause and not self._executor.on_worker_thread():
+            while PAUSE_CHECK() and not self._closed:
+                threading.Event().wait(1.0)
 
         def _run() -> Any:
             # Inline (a chat job run at a scrape safe point): never swap
