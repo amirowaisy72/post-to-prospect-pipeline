@@ -419,6 +419,21 @@ def _ensure_start_queue_thread():
         _start_queue_thread.start()
 
 
+_drafter_thread = None
+
+
+def _ensure_drafter_thread():
+    """The local model writes replies on its OWN thread, so the
+    browser thread (and the app) never wait for it."""
+    global _drafter_thread
+    if _drafter_thread is not None and _drafter_thread.is_alive():
+        return
+    _drafter_thread = threading.Thread(
+        target=lambda: chat.drafter_loop(note=agent_log), daemon=True
+    )
+    _drafter_thread.start()
+
+
 def _run_chat_start(payload):
     """Background thread for one chat start; clears the busy flag.
 
@@ -757,10 +772,12 @@ async def chat_start_endpoint(request: Request):
         "firstMessage": first_message,
         "aiFirst": bool(body.get("aiFirst")),
         "script": body.get("script") if isinstance(body.get("script"), dict) else {},
-        "geminiKey": (body.get("geminiKey") or "").strip(),
+        # The first message is written by the LOCAL model only (never a cloud one).
         "model": (body.get("model") or "").strip(),
-        "provider": (body.get("provider") or "gemini").strip(),
+        "provider": "ollama",
         "ollamaUrl": (body.get("ollamaUrl") or "").strip(),
+        "topic": (body.get("topic") or "").strip(),
+        "endGoal": (body.get("endGoal") or "").strip(),
         "dailyCap": daily_cap,
     }
     thread = threading.Thread(target=_run_chat_start, args=(payload,), daemon=True)
@@ -820,10 +837,11 @@ async def chat_start_batch_endpoint(request: Request):
                 "firstMessage": first_message,
                 "aiFirst": False,
                 "script": {},
-                "geminiKey": "",
                 "model": "",
                 "provider": "ollama",
                 "ollamaUrl": "",
+                "topic": (it.get("topic") or "").strip(),
+                "endGoal": (it.get("endGoal") or "").strip(),
                 "dailyCap": daily_cap,
             }
         )
@@ -866,11 +884,10 @@ async def chat_watch_endpoint(request: Request):
     """Start (or replace) the Messenger watcher.
 
     Body: {accountId, threads: [{threadId, profileUrl, profileName,
-    sourceType, sourceText}], script, geminiKey, model, dailyCap}.
-    The watch list IS the approval gate: only these threads are ever
-    opened or replied to. The Gemini key is held in memory only and
-    cleared on stop; it is never written to disk or logged. 400 when
-    the key is missing — without it the watcher cannot draft replies.
+    sourceType, sourceText, topic, endGoal}], script, model, ollamaUrl,
+    dailyCap}. The watch list IS the approval gate: only these threads
+    are ever opened or replied to. Replies are written by the LOCAL
+    model (Ollama) - no cloud key is needed or accepted.
     """
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
@@ -884,12 +901,6 @@ async def chat_watch_endpoint(request: Request):
     if not isinstance(threads, list):
         return JSONResponse(
             status_code=400, content={"detail": "threads must be a list"}
-        )
-    gemini_key = (body.get("geminiKey") or "").strip()
-    if not gemini_key and (body.get("provider") or "gemini") == "gemini":
-        return JSONResponse(
-            status_code=400,
-            content={"detail": "geminiKey is required to draft replies"},
         )
     script = body.get("script") or {}
     if not isinstance(script, dict):
@@ -911,6 +922,8 @@ async def chat_watch_endpoint(request: Request):
                 "profileName": (t.get("profileName") or "").strip(),
                 "sourceType": (t.get("sourceType") or "comment").strip(),
                 "sourceText": (t.get("sourceText") or "").strip(),
+                "topic": (t.get("topic") or "").strip(),
+                "endGoal": (t.get("endGoal") or "").strip(),
             }
         )
     # Rows for new threads (never reset an existing row's status).
@@ -925,6 +938,8 @@ async def chat_watch_endpoint(request: Request):
                 t["sourceText"],
                 status="starting",
             )
+        # The app is the owner's source of truth for the instructions.
+        db.set_chat_thread(t["threadId"], topic=t["topic"], end_goal=t["endGoal"])
     # Threads of THIS account that dropped out of the watch list
     # (marked done in the app) stop being watched.
     watched_ids = {t["threadId"] for t in clean_threads}
@@ -936,15 +951,54 @@ async def chat_watch_endpoint(request: Request):
             "accountId": account_id,
             "threads": clean_threads,
             "script": script,
-            "geminiKey": gemini_key,
-            "model": (body.get("model") or chat.DEFAULT_MODEL).strip(),
-            "provider": (body.get("provider") or "gemini").strip(),
+            "model": (body.get("model") or "").strip(),
+            "provider": (body.get("provider") or "ollama").strip(),
             "ollamaUrl": (body.get("ollamaUrl") or "").strip(),
             "dailyCap": daily_cap,
         }
     )
     _ensure_watch_thread()
+    _ensure_drafter_thread()
     return {"watching": True, "threads": len(clean_threads)}
+
+
+@app.post("/chat/instructions")
+async def chat_instructions_endpoint(request: Request):
+    """Save one chat's instructions: what to talk about and the end
+    goal. The model only talks inside them."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    if not isinstance(body, dict):
+        body = {}
+    thread_id = (body.get("threadId") or "").strip()
+    if not thread_id:
+        return JSONResponse(status_code=400, content={"detail": "threadId is required"})
+    if db.get_chat_thread(thread_id) is None:
+        return JSONResponse(status_code=404, content={"detail": "unknown chat"})
+    db.set_chat_thread(
+        thread_id,
+        topic=(body.get("topic") or "").strip(),
+        end_goal=(body.get("endGoal") or "").strip(),
+    )
+    return {"ok": True}
+
+
+@app.post("/chat/complete")
+async def chat_complete_endpoint(request: Request):
+    """Mark a chat Completed by hand (the owner decides the end goal
+    is met). The agent never writes to a completed chat again."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    if not isinstance(body, dict):
+        body = {}
+    thread_id = (body.get("threadId") or "").strip()
+    row = db.get_chat_thread(thread_id) if thread_id else None
+    if row is None:
+        return JSONResponse(status_code=404, content={"detail": "unknown chat"})
+    done = bool(body.get("completed", True))
+    db.set_chat_thread(thread_id, status="completed" if done else "active")
+    if done:
+        db.delete_reply(thread_id)
+        followups.clear(thread_id)
+    return {"ok": True, "status": "completed" if done else "active"}
 
 
 def _message_stage_fields(message_id: str) -> dict:
@@ -965,6 +1019,7 @@ def chat_threads_endpoint():
     messages (delivery per message id, so the app can match the
     first message it composed) and whether the watcher runs."""
     out = []
+    replies = {r["thread_id"]: r for r in db.list_replies()}
     for row in db.list_chat_threads():
         messages = db.list_chat_messages(row["id"])
         out.append(
@@ -976,6 +1031,11 @@ def chat_threads_endpoint():
                 "status": row.get("status") or "starting",
                 "messengerThreadUrl": row.get("messenger_thread_url"),
                 "lastError": row.get("last_error"),
+                "topic": row.get("topic") or "",
+                "endGoal": row.get("end_goal") or "",
+                # Reply queue: pending / drafting / ready (null = nothing waiting)
+                "replyState": (replies.get(row["id"]) or {}).get("state"),
+                "waitingSince": (replies.get(row["id"]) or {}).get("waiting_since"),
                 "messages": [
                     {
                         "id": m["id"],

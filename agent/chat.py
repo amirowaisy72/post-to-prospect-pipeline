@@ -1,32 +1,50 @@
-"""Inbox live-chat agent — Gemini drafting + Messenger watching.
+"""Inbox live-chat agent - local drafting (Ollama) + Messenger watching.
 
 The browser hands live in ``facebook.FacebookWorker`` (open a chat from
 a profile, read the inbox, read a thread, send + reload-verify). This
-module is the chat brain: it drafts replies with Gemini, enforces the
-safety rails, and runs one watcher pass at a time.
+module is the chat brain: it drafts replies with the LOCAL model
+(local_llm / Ollama - never a cloud model), enforces the safety
+rails, and runs one watcher pass at a time.
 
-Safety rails (hard, all enforced here — never only in the app):
+How a reply travels (three separate stages, so nothing waits on the
+slow part and the PC never hangs):
+
+1. READ (browser thread, quick, little risk): ``watch_once`` looks at
+   the inbox, reads only the threads with something new, saves the
+   person's messages and puts the thread in the reply queue
+   (db.chat_reply_queue). No AI, no waiting, no sending here.
+2. DRAFT (background thread, NOT the browser thread): the local model
+   writes the reply, one chat at a time, longest-waiting first, with
+   a small prompt / context and low CPU priority. The UI and the
+   browser never freeze while it works.
+3. SEND (browser thread): ready drafts go out one by one like a
+   person, longest-waiting first, with a human pause and the daily
+   cap checked before every message.
+
+Per-chat instructions: each chat can carry "what to talk about" and
+"the end goal" (chat_threads.topic / end_goal). The model only talks
+inside them. When the person has done what the end goal asks, the
+chat is marked "completed": the agent never writes to it again.
+
+Safety rails (hard, all enforced here - never only in the app):
 - Approval gate: the watcher only ever touches threads the app sent
   in the watch list (selected candidates). An inbox row with no
-  matching approved thread is ignored entirely — never read, never
+  matching approved thread is ignored entirely - never read, never
   replied to.
 - Daily cap: outbound agent messages per account per day, from the
   account-age bands (see ``DAILY_CAP_BANDS``). The cap is checked
   before EVERY send, against the agent's own DB count.
-- Stop: ``request_stop()`` halts the watcher mid-loop and aborts an
-  in-flight first message between steps. The watch config (threads,
-  script, Gemini key) is cleared on stop, so nothing can resume
+- Stop: ``request_stop()`` halts the watcher mid-loop, aborts an
+  in-flight first message between steps and clears the first-message
+  queue. The watch config is cleared on stop, so nothing can resume
   without the app re-sending it.
-- Gemini key: passed per request over localhost, held in memory
-  ONLY in ``_WATCH``. It is never written to disk, never logged, and
-  travels to Google only in the ``x-goog-api-key`` header — never in
-  a request body or a stored record.
+- Completed / done chats are never written to again.
 
-The watcher polls Messenger about every 90 seconds (see main.py).
+The watcher polls Messenger about every 10 seconds (see main.py).
 A candidate reply is answered only when the thread's last message
 is from them (side "them", or side unknown + text different from
 every agent-sent text in the thread) AND different from the last
-message already handled for that thread — so one reply is never
+message already handled for that thread - so one reply is never
 answered twice.
 """
 
@@ -36,11 +54,12 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-import ai_models
-import questions
+import first_message
 import followups
+import local_llm
+import questions
 
 import chat_open
 import db
@@ -59,13 +78,21 @@ __all__ = [
     "watch_once",
     "start_chat",
     "count_sent_today",
+    "goal_reached",
+    "draft_pending",
+    "drafter_loop",
 ]
 
-GEMINI_API_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/{model}" ":generateContent"
-)
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = local_llm.DEFAULT_CHAT_MODEL
 WATCH_POLL_SECONDS = 10
+# After the model fails to answer, wait before trying that chat again
+# (so a stopped Ollama cannot make the queue spin).
+DRAFT_RETRY_SECONDS = 60
+# A send that failed is tried again later, at most this many times.
+SEND_MAX_ATTEMPTS = 3
+SEND_RETRY_SECONDS = 300
+# One watcher pass sends for at most this long, then reads again.
+SEND_PASS_SECONDS = 150
 
 
 # Daily outbound cap by account age (days), from client-hunting's
@@ -119,50 +146,74 @@ def session_message(state: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# Gemini drafting (key in memory only, header only)
+# Local drafting (Ollama only)
 # ----------------------------------------------------------------------
+def _short(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "\u2026"
+
+
 def build_draft_prompt(
     script: dict,
     profile_name: str,
     source_type: str,
     source_text: str,
     history: list[dict],
+    topic: str = "",
+    end_goal: str = "",
+    max_history: int = 8,
+    fixed_rules: str = "",
 ) -> str:
-    """The exact prompt a Gemini call receives for the next reply.
-    Same shape as the app's ``inboxPrompt`` in src/lib/mock-chat.ts."""
+    """The prompt the local model receives for the next reply.
+    Kept small (recent history only, each message trimmed) so a CPU
+    answers in seconds. Same shape as ``inboxPrompt`` in
+    src/lib/mock-chat.ts, plus this chat's own instructions."""
     if not history:
-        history_text = (
-            "(No messages yet — this is the first reply " "after the opener.)"
-        )
+        history_text = "(No messages yet - this is the first reply after the opener.)"
     else:
         lines = []
-        for m in history:
+        for m in history[-max_history:]:
             who = (
                 "Me"
                 if m.get("role") == "agent"
                 else profile_name if m.get("role") == "candidate" else "Note"
             )
-            lines.append(f"{who}: {m.get('text', '')}")
+            lines.append(f"{who}: {_short(m.get('text', ''), 220)}")
         history_text = "\n".join(lines)
-    return "\n".join(
-        [
-            "You are a friendly DM assistant. Follow the script below exactly.",
+    # The part that is the SAME for every chat comes first (script +
+    # fixed rules): Ollama keeps that prefix in memory, so the next
+    # chat's reply continues after it instead of re-reading it.
+    lines = [
+        "You are a friendly DM assistant. Follow the script below exactly.",
+        "",
+        f"Goal: {script.get('goal', '')}",
+        f"Tone: {script.get('tone', '')}",
+        f"Rules:\n{script.get('rules', '')}",
+    ]
+    if fixed_rules:
+        lines.append(fixed_rules)
+    if (topic or "").strip() or (end_goal or "").strip():
+        lines += [
             "",
-            f"Goal: {script.get('goal', '')}",
-            f"Tone: {script.get('tone', '')}",
-            f"Rules:\n{script.get('rules', '')}",
-            "",
-            f"The person ({profile_name}) was shortlisted from this "
-            f"{source_type}: \u201c{source_text}\u201d.",
-            f"Introduction used: {script.get('introduction', '')}",
-            "",
-            "Conversation so far:",
-            history_text,
-            "",
-            "Write the next short message to send. Keep it under 3 short "
-            "sentences. Reply with the message text only.",
+            "The owner's instructions for THIS chat. Stay strictly inside them:",
+            f"What to talk about: {_short(topic, 400) or '(not set - follow the goal above)'}",
+            f"End goal of this chat: {_short(end_goal, 400) or '(not set)'}",
+            "Never talk about anything outside this. If the person asks about something "
+            "outside it, or you are unsure, reply with exactly: ASK_USER: <one-line question for the owner>",
         ]
-    )
+    lines += [
+        "",
+        f"The person ({profile_name}) was shortlisted from this "
+        f"{source_type}: \u201c{_short(source_text, 240)}\u201d.",
+        f"Introduction used: {_short(script.get('introduction', ''), 200)}",
+        "",
+        "Conversation so far:",
+        history_text,
+        "",
+        "Write the next short message to send. Keep it under 3 short "
+        "sentences. Reply with the message text only.",
+    ]
+    return "\n".join(lines)
 
 
 def _clean_draft(text: str) -> str:
@@ -190,115 +241,93 @@ def _clean_draft(text: str) -> str:
 
 
 def draft_reply(
-    gemini_key,
-    model,
     script,
     profile_name,
     source_type,
     source_text,
     history,
-    http_post=None,
-    provider="gemini",
+    model="",
     ollama_url="",
+    topic="",
+    end_goal="",
+    post=None,
 ):
-    prompt = build_draft_prompt(script, profile_name, source_type, source_text, history)
-    prompt += (
-        _EXTRA_RULES
-        + _SCHEDULE_RULE
-        + "\nCurrent local time: "
-        + time.strftime("%Y-%m-%d %H:%M, %A")
+    """Ask the LOCAL model for the next reply. Returns the message
+    text, or None when the call fails (the reply stays queued and is
+    tried again later - a failed draft never sends a fallback)."""
+    prompt = build_draft_prompt(
+        script,
+        profile_name,
+        source_type,
+        source_text,
+        history,
+        topic=topic,
+        end_goal=end_goal,
+        fixed_rules=_COMPACT_RULES + _SCHEDULE_RULE,
     )
-    print("chat: drafting with", provider, model)
-    text, err = ai_models.generate(
-        provider, model, gemini_key, ollama_url, prompt, http_post=http_post
+    prompt += "\nCurrent local time: " + time.strftime("%Y-%m-%d %H:%M, %A")
+    model = local_llm.resolve_model("ollama", model)
+    print("chat: drafting locally with", model)
+    text, err = local_llm.generate(
+        prompt,
+        model,
+        ollama_url,
+        num_ctx=2048,
+        num_predict=140,
+        temperature=0.5,
+        post=post,
     )
     if err:
-        print("chat: AI draft failed:", err)
+        print("chat: local draft failed:", err)
         return None
     return _clean_draft(text) or None
 
 
-def _draft_reply_old(
-    gemini_key: str,
-    model: str,
-    script: dict,
+def goal_reached(
+    end_goal: str,
     profile_name: str,
-    source_type: str,
-    source_text: str,
     history: list[dict],
-    http_post=None,
-) -> str | None:
-    """Ask Gemini for the next reply. Returns the message text, or
-    None when the call fails (the watcher skips that reply and
-    retries next pass — a failed draft never sends a fallback).
-
-    The key travels ONLY in the ``x-goog-api-key`` header. It is
-    never in the body, never logged, never stored. ``http_post`` is
-    injectable for tests (defaults to httpx.post).
-    """
-    if not (gemini_key or "").strip():
-        print("chat: Gemini key missing - the app did not send a key")
-        return None
-    import httpx
-
-    _p = http_post or httpx.post
-
-    def post(*a, **k):
-        try:
-            return _p(*a, **k)
-        except Exception as e:
-            print("chat: Gemini request error:", type(e).__name__, e)
-            raise
-
-    url = GEMINI_API_URL.format(
-        model=(
-            model if (model or "").strip().startswith("gemini") else DEFAULT_MODEL
-        ).strip()
-    )
-    try:
-        resp = post(
-            url,
-            headers={"x-goog-api-key": gemini_key, "Content-Type": "application/json"},
-            json={
-                "contents": [
-                    {
-                        "parts": [
-                            {
-                                "text": build_draft_prompt(
-                                    script,
-                                    profile_name,
-                                    source_type,
-                                    source_text,
-                                    history,
-                                )
-                            }
-                        ]
-                    }
-                ]
-            },
-            timeout=180,
+    model: str = "",
+    ollama_url: str = "",
+    post=None,
+) -> bool:
+    """Has the person clearly done / agreed to what the owner's end
+    goal asks? A tiny yes/no question to the local model (about 4
+    tokens back). Unsure or an error means NO - the chat goes on."""
+    if not (end_goal or "").strip():
+        return False
+    lines = []
+    for m in history[-10:]:
+        who = (
+            "Me"
+            if m.get("role") == "agent"
+            else profile_name if m.get("role") == "candidate" else "Note"
         )
-    except Exception:
-        return None
-    try:
-        if getattr(resp, "status_code", 0) != 200:
-            print(
-                "chat: Gemini HTTP",
-                getattr(resp, "status_code", "?"),
-                str(getattr(resp, "text", ""))[:200],
-            )
-            return None
-        data = resp.json()
-        parts = (data.get("candidates") or [{}])[0].get("content", {}).get(
-            "parts"
-        ) or []
-        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-        cleaned = _clean_draft(text)
-        if not cleaned:
-            print("chat: Gemini empty reply", str(data)[:300])
-        return cleaned or None
-    except Exception:
-        return None
+        lines.append(f"{who}: {_short(m.get('text', ''), 240)}")
+    prompt = "\n".join(
+        [
+            f"End goal of this chat: {_short(end_goal, 400)}",
+            "",
+            "Conversation:",
+            "\n".join(lines),
+            "",
+            f"Has {profile_name or 'the person'} clearly DONE or AGREED TO the end goal "
+            "(not merely asked about it, or said maybe)? Answer with one word: YES or NO.",
+        ]
+    )
+    text, err = local_llm.generate(
+        prompt,
+        local_llm.resolve_model("ollama", model),
+        ollama_url,
+        num_ctx=1024,
+        num_predict=4,
+        temperature=0.0,
+        post=post,
+    )
+    if err:
+        print("chat: goal check failed:", err)
+        return False
+    return (text or "").strip().upper().startswith("YES")
 
 
 # ----------------------------------------------------------------------
@@ -356,15 +385,18 @@ _WATCH: dict = {
     "account_id": "",
     "threads": [],  # [{threadId, profileUrl, profileName, sourceType, sourceText}]
     "script": None,
-    "gemini_key": None,
     "model": DEFAULT_MODEL,
+    "ollama_url": "",
     "daily_cap": 0,
 }
 _STOP = threading.Event()
+_WAKE = threading.Event()  # new work for the drafter
 
 
 def set_watch(config: dict) -> None:
-    """Replace the watch list + script + key (memory only)."""
+    """Replace the watch list + script (memory only). Replies are
+    always drafted by the local model; a cloud provider / model name
+    in the config is ignored."""
     with _WATCH_LOCK:
         _WATCH.update(
             {
@@ -372,18 +404,19 @@ def set_watch(config: dict) -> None:
                 "account_id": config.get("accountId") or "",
                 "threads": list(config.get("threads") or []),
                 "script": dict(config.get("script") or {}),
-                "gemini_key": config.get("geminiKey") or "",
-                "model": (config.get("model") or DEFAULT_MODEL).strip(),
-                "provider": config.get("provider") or "gemini",
+                "model": local_llm.resolve_model(
+                    config.get("provider") or "ollama", config.get("model") or ""
+                ),
                 "ollama_url": config.get("ollamaUrl") or "",
                 "daily_cap": int(config.get("dailyCap") or 0),
             }
         )
     _STOP.clear()
+    _WAKE.set()
 
 
 def clear_watch() -> None:
-    """Forget the watch list, script AND key. Called on stop."""
+    """Forget the watch list and script. Called on stop."""
     with _WATCH_LOCK:
         _WATCH.update(
             {
@@ -391,8 +424,8 @@ def clear_watch() -> None:
                 "account_id": "",
                 "threads": [],
                 "script": None,
-                "gemini_key": None,
                 "model": DEFAULT_MODEL,
+                "ollama_url": "",
                 "daily_cap": 0,
             }
         )
@@ -501,9 +534,7 @@ def _watch_snapshot() -> dict:
             "account_id": _WATCH.get("account_id") or "",
             "threads": [dict(t) for t in (_WATCH.get("threads") or [])],
             "script": dict(_WATCH.get("script") or {}),
-            "gemini_key": _WATCH.get("gemini_key") or "",
             "model": _WATCH.get("model") or DEFAULT_MODEL,
-            "provider": _WATCH.get("provider") or "gemini",
             "ollama_url": _WATCH.get("ollama_url") or "",
             "daily_cap": int(_WATCH.get("daily_cap") or 0),
         }
@@ -759,19 +790,17 @@ _STOP_RE = re.compile(
     r"unsubscribe|report you|block you)",
     re.I,
 )
-_EXTRA_RULES = "\n".join(
+_COMPACT_RULES = "\n".join(
     [
         "",
-        "Extra rules:",
-        "- There may be several unanswered messages from the person. Answer all of them naturally in ONE short reply.",
-        "- Read the whole conversation first. Never repeat a question or offer you already made.",
-        "- Ask at most one question per message. Write like a normal person texting. Never use long dashes.",
+        "Rules for your answer:",
+        "- Answer ALL the person's unanswered messages naturally in ONE short reply. Never repeat a question or offer you already made.",
+        "- At most one question. Write like a normal person texting. No long dashes.",
         "- If the person only says thanks, ok or an emoji and nothing needs an answer, reply with exactly: NO_REPLY",
         "- If you cannot answer from the script or are unsure, reply with exactly: ASK_USER: <the question for the human owner, one line>",
         "- If the person says they are not interested or want to be left alone, reply with exactly: END_CHAT",
-        "- Output ONLY the words of your next message. Never write 'Me:', any name with a colon, or any part of the conversation history.",
-        "- Never start with an intro such as 'Let's keep the conversation going' or 'Here's my next message'. Start directly with the message itself.",
-        "- If the person asks whether you are a bot, an AI or a real human, NEVER claim to be human. Say honestly that you are an AI assistant helping on behalf of the owner.",
+        "- Output ONLY the words of your next message. Never write 'Me:', a name with a colon, or any part of the history.",
+        "- If asked whether you are a bot, an AI or a human, NEVER claim to be human: say honestly you are an AI assistant helping on behalf of the owner.",
     ]
 )
 
@@ -829,23 +858,27 @@ def _human_wait(note, who):
         time.sleep(1)
 
 
-def _watch_thread(
+def _read_thread(
     worker, page, ctx, cfg, note, summary, thread_url, thread_id, row, inbox_row
 ):
-    set_activity("busy", "Reply: " + str(row.get("profile_name") or ""))
+    set_activity("busy", "Reading: " + str(row.get("profile_name") or ""))
     try:
-        return _watch_thread_inner(
+        return _read_thread_inner(
             worker, page, ctx, cfg, note, summary, thread_url, thread_id, row, inbox_row
         )
     finally:
         set_activity("idle")
 
 
-def _watch_thread_inner(
+def _read_thread_inner(
     worker, page, ctx, cfg, note, summary, thread_url, thread_id, row, inbox_row
 ):
+    """STAGE 1 for one thread: read what is new and queue a reply.
+    No AI call, no waiting, nothing is sent here."""
     name = row.get("profile_name") or ""
     ctx["profile_name"] = name
+    if thread_forgotten(thread_id) or row.get("status") in ("done", "completed"):
+        return
     owner_note = questions.take_answer(thread_id)
     if not owner_note and followups.take_due(thread_id):
         owner_note = "The time the person asked for has now arrived. Write a short, natural follow-up message that continues the conversation."
@@ -853,6 +886,9 @@ def _watch_thread_inner(
         return
     last_seen = row.get("last_seen_text") or ""
     last_text, mine = _row_text(inbox_row.get("last_text"))
+    queued = db.get_reply(thread_id)
+    if queued and queued.get("last_text") == last_text and not owner_note:
+        return  # already waiting for its reply: do not open the chat again
     first_pass = thread_id not in _HISTORY_DONE
     need_reply = (
         bool(last_text)
@@ -885,8 +921,6 @@ def _watch_thread_inner(
             sent_at=_now_iso(),
             created_at=_now_iso(),
         )
-    if need_reply and not owner_note:
-        _human_wait(note, name)
     real = []
     if first_pass or need_reply:
         real = worker.read_thread_messages(page, thread_url, ctx)
@@ -916,86 +950,255 @@ def _watch_thread_inner(
     if batch and _STOP_RE.search(" ".join(batch)):
         note(f"chat: {name} declined - closing chat")
         db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
+        db.delete_reply(thread_id)
         return
-    existing = db.list_chat_messages(thread_id)
-    history = [{"role": m.get("role"), "text": m.get("text") or ""} for m in existing][
-        -30:
-    ]
-    if owner_note:
-        history.append(
-            {"role": "note", "text": f"The owner tells you how to answer: {owner_note}"}
+    if db.enqueue_reply(thread_id, batch or ([last_text] if last_text else []), last_text, owner_note):
+        summary["queued"] = summary.get("queued", 0) + 1
+        note(f"chat: {name} is waiting for a reply (queued)")
+        _WAKE.set()
+
+
+def _draft_one(note=None) -> str:
+    """STAGE 2: write ONE waiting reply with the local model (the one
+    waiting longest). Runs on the drafter thread, never on the
+    browser thread. Returns 'none' (queue empty), 'drafted',
+    'handled' (no message needed: done / completed / ask / no reply)
+    or 'failed' (model did not answer - retried later)."""
+    note = note or (lambda msg: None)
+    cfg = _watch_snapshot()
+    if not cfg["active"] or stop_requested():
+        return "none"
+    row = db.claim_next_reply()
+    if row is None:
+        return "none"
+    thread_id = row["thread_id"]
+    version = row["version"]
+    thread = db.get_chat_thread(thread_id)
+    if (
+        thread is None
+        or thread_forgotten(thread_id)
+        or thread.get("status") in ("done", "completed")
+    ):
+        db.delete_reply(thread_id)
+        return "handled"
+    name = thread.get("profile_name") or ""
+    last_text = row.get("last_text") or ""
+    set_activity("busy", "Writing reply: " + name)
+    try:
+        existing = db.list_chat_messages(thread_id)
+        history = [
+            {"role": m.get("role"), "text": m.get("text") or ""} for m in existing
+        ][-30:]
+        topic = (thread.get("topic") or "").strip()
+        end_goal = (thread.get("end_goal") or "").strip()
+        # Did the person just do what the end goal asks? Then the chat
+        # is Completed and nothing more is ever written to it.
+        if end_goal and row.get("batch"):
+            if goal_reached(
+                end_goal, name, history, cfg["model"], cfg["ollama_url"]
+            ):
+                note(f"chat: {name} reached the end goal - completed")
+                db.set_chat_thread(
+                    thread_id, status="completed", last_seen_text=last_text
+                )
+                db.delete_reply(thread_id)
+                followups.clear(thread_id)
+                return "handled"
+        if row.get("owner_note"):
+            history.append(
+                {
+                    "role": "note",
+                    "text": f"The owner tells you how to answer: {row['owner_note']}",
+                }
+            )
+        draft = draft_reply(
+            cfg["script"],
+            name,
+            thread.get("source_type") or "comment",
+            thread.get("source_text") or "",
+            history,
+            model=cfg["model"],
+            ollama_url=cfg["ollama_url"],
+            topic=topic,
+            end_goal=end_goal,
         )
-    draft = draft_reply(
-        cfg["gemini_key"],
-        cfg["model"],
-        cfg["script"],
-        name,
-        row.get("source_type") or "comment",
-        row.get("source_text") or "",
-        history,
-        provider=cfg.get("provider", "gemini"),
-        ollama_url=cfg.get("ollama_url", ""),
-    )
-    if not draft:
-        summary["skipped"] += 1
-        note("chat: AI draft failed - retrying next pass")
-        return
-    up = draft.strip().upper()
-    if up.startswith("SCHEDULE"):
-        parsed = followups.parse(draft)
-        if not parsed:
-            note(f"chat: could not understand {name}'s schedule - skipping")
+        if not draft:
+            retry = (
+                datetime.now(timezone.utc) + timedelta(seconds=DRAFT_RETRY_SECONDS)
+            ).strftime("%Y-%m-%dT%H:%M:%S.%f")
+            db.fail_draft(thread_id, version, retry)
+            note("chat: AI draft failed - will try again soon")
+            return "failed"
+        up = draft.strip().upper()
+        if up.startswith("SCHEDULE"):
+            parsed = followups.parse(draft)
+            if not parsed:
+                note(f"chat: could not understand {name}'s schedule - skipping")
+                db.set_chat_thread(thread_id, last_seen_text=last_text)
+                db.delete_reply(thread_id)
+                return "handled"
+            followups.save(thread_id, name, parsed[0])
+            note(f"chat: follow-up with {name} scheduled for {parsed[0]}")
+            draft = parsed[1]
+        elif up.startswith("NO_REPLY"):
+            note(f"chat: {name} does not need a reply")
             db.set_chat_thread(thread_id, last_seen_text=last_text)
-            return
-        followups.save(thread_id, name, parsed[0])
-        note(f"chat: follow-up with {name} scheduled for {parsed[0]}")
-        draft = parsed[1]
-    if up.startswith("NO_REPLY"):
-        note(f"chat: {name} does not need a reply")
-        db.set_chat_thread(thread_id, last_seen_text=last_text)
-        return
-    if up.startswith("END_CHAT"):
-        note(f"chat: {name} wants to end the chat")
-        db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
-        return
-    if up.startswith("ASK_USER"):
-        q = draft.split(":", 1)[1].strip() if ":" in draft else ""
-        questions.ask(
-            thread_id, name, batch or [last_text], q or "What should I reply to this?"
-        )
-        note(f"chat: asking you about {name}")
-        db.set_chat_thread(thread_id, last_seen_text=last_text)
-        return
-    sent_any = False
-    last_part = ""
-    for part in split_messages(draft):
+            db.delete_reply(thread_id)
+            return "handled"
+        elif up.startswith("END_CHAT"):
+            note(f"chat: {name} wants to end the chat")
+            db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
+            db.delete_reply(thread_id)
+            return "handled"
+        elif up.startswith("ASK_USER"):
+            q = draft.split(":", 1)[1].strip() if ":" in draft else ""
+            questions.ask(
+                thread_id,
+                name,
+                row.get("batch") or [last_text],
+                q or "What should I reply to this?",
+            )
+            note(f"chat: asking you about {name}")
+            db.set_chat_thread(thread_id, last_seen_text=last_text)
+            db.delete_reply(thread_id)
+            return "handled"
+        if not db.finish_draft(thread_id, version, draft):
+            return "handled"  # newer messages arrived: it will be written again
+        return "drafted"
+    finally:
+        set_activity("idle")
+
+
+def draft_pending(limit: int | None = None, note=None) -> dict:
+    """Write queued replies until the queue is empty (or ``limit``).
+    Used by the drafter thread and by tests."""
+    counts = {"drafted": 0, "handled": 0, "failed": 0}
+    n = 0
+    while limit is None or n < limit:
         if stop_requested():
             break
+        r = _draft_one(note)
+        if r == "none":
+            break
+        counts[r] += 1
+        n += 1
+    return counts
+
+
+def drafter_loop(note=None) -> None:
+    """Background loop (own thread): keep writing queued replies one
+    at a time while the watcher is on. Sleeps when the queue is
+    empty and wakes the moment new work is queued."""
+    db.reset_drafting()
+    while is_watching() and not stop_requested():
+        try:
+            r = _draft_one(note)
+        except Exception as exc:  # noqa: BLE001 - one bad draft must not kill the loop
+            print("chat: drafter error:", exc, flush=True)
+            r = "none"
+        if r == "none" or r == "failed":
+            _WAKE.wait(5.0)
+            _WAKE.clear()
+
+
+def _send_ready(worker, page, ctx, cfg, note, summary):
+    """STAGE 3: send the drafts that are ready, ONE by ONE like a
+    person, the longest-waiting chat first. The daily cap is checked
+    before every message and a human pause comes before every chat."""
+    started = time.monotonic()
+    approved = {t.get("threadId") for t in cfg["threads"]}
+    now_key = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    for item in db.list_ready_replies():  # oldest waiting_since first
+        if stop_requested():
+            break
+        if time.monotonic() - started > SEND_PASS_SECONDS:
+            break  # read the inbox again before sending more
+        thread_id = item["thread_id"]
+        row = db.get_chat_thread(thread_id)
+        if (
+            row is None
+            or thread_forgotten(thread_id)
+            or row.get("status") in ("done", "completed")
+        ):
+            db.delete_reply(thread_id)
+            continue
+        if thread_id not in approved:
+            continue  # approval gate: only watched (approved) chats
+        if (item.get("retry_after") or "") > now_key:
+            continue  # a failed send waits a while before the next try
+        thread_url = row.get("messenger_thread_url")
+        if not thread_url:
+            continue
+        name = row.get("profile_name") or ""
         if count_sent_today(cfg["account_id"]) >= cfg["daily_cap"]:
             summary["skipped"] += 1
-            break
-        ok, detail = worker.send_thread_message(page, thread_url, part, ctx)
-        db.save_chat_message(
-            _new_id("msg"),
+            note(f"chat: daily limit reached ({cfg['daily_cap']}) - not replying to {name}")
+            break  # nothing more may go out today
+        ctx["profile_name"] = name
+        set_activity("busy", "Sending: " + name)
+        try:
+            _human_wait(note, name)
+            if stop_requested():
+                break
+            sent_any = False
+            last_part = ""
+            fail_detail = ""
+            for part in split_messages(item.get("draft") or ""):
+                if stop_requested():
+                    break
+                if count_sent_today(cfg["account_id"]) >= cfg["daily_cap"]:
+                    summary["skipped"] += 1
+                    break
+                ok, detail = worker.send_thread_message(page, thread_url, part, ctx)
+                db.save_chat_message(
+                    _new_id("msg"),
+                    thread_id,
+                    "agent",
+                    part,
+                    "sent" if ok else "failed",
+                    sent_at=_now_iso() if ok else None,
+                    created_at=_now_iso(),
+                )
+                if not ok:
+                    fail_detail = detail
+                    summary["errors"].append(f"send failed for {name}: {detail}")
+                    break
+                sent_any = True
+                last_part = part
+            if sent_any:
+                summary["replied"] += 1
+                db.set_chat_thread(thread_id, last_seen_text=last_part)
+                db.delete_reply(thread_id)
+            elif fail_detail:
+                _send_failed(thread_id, item, fail_detail, note)
+        finally:
+            set_activity("idle")
+
+
+def _send_failed(thread_id, item, detail, note):
+    """A send failed: try again later (not at once - hammering a chat
+    that will not open is unsafe); after a few tries give up on this
+    message so the queue moves on."""
+    attempts = int(item.get("attempts") or 0) + 1
+    if attempts >= SEND_MAX_ATTEMPTS:
+        note(f"chat: giving up on this reply after {attempts} tries ({detail})")
+        db.set_chat_thread(
             thread_id,
-            "agent",
-            part,
-            "sent" if ok else "failed",
-            sent_at=_now_iso() if ok else None,
-            created_at=_now_iso(),
+            last_seen_text=item.get("last_text") or "",
+            last_error=f"reply not sent: {detail}",
         )
-        if not ok:
-            summary["errors"].append(f"send failed for {name}: {detail}")
-            break
-        sent_any = True
-        last_part = part
-    if sent_any:
-        summary["replied"] += 1
-        db.set_chat_thread(thread_id, last_seen_text=last_part)
+        db.delete_reply(thread_id)
+        return
+    retry = (datetime.now(timezone.utc) + timedelta(seconds=SEND_RETRY_SECONDS)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%f"
+    )
+    db.defer_reply(thread_id, retry)
 
 
 def watch_once(worker, page, note=None) -> dict:
-    """One human-like Messenger check."""
+    """One human-like Messenger check: READ what is new and queue it,
+    then SEND the replies the drafter has ready. Drafting itself runs
+    on its own thread (drafter_loop) - never here."""
     global _LAST_HB
     _s = _watch_snapshot()
     hb = (_s["active"], len(_s["threads"]))
@@ -1023,13 +1226,18 @@ def watch_once(worker, page, note=None) -> dict:
         summary["errors"].append(session_message(state))
         return summary
     summary["ok"] = True
+    db.purge_finished_replies()  # nothing is ever written to done / completed chats
     approved = {t.get("threadId"): t for t in cfg["threads"] if t.get("threadId")}
     if not approved:
         return summary
     stored = {}
     for thread_id in approved:
         row = db.get_chat_thread(thread_id)
-        if row and row.get("messenger_thread_url") and row.get("status") != "done":
+        if (
+            row
+            and row.get("messenger_thread_url")
+            and row.get("status") not in ("done", "completed")
+        ):
             stored[row["messenger_thread_url"]] = (thread_id, row)
     if not stored:
         return summary
@@ -1061,6 +1269,7 @@ def watch_once(worker, page, note=None) -> dict:
             stored[new] = stored.pop(su)
             rows_by_url[new] = hits[0]
             note(f"chat: watch re-linked {nm} -> {new}")
+    # STAGE 1 - read (quick): every chat with something new joins the queue.
     for thread_url, (thread_id, row) in list(stored.items()):
         if stop_requested():
             break
@@ -1069,7 +1278,7 @@ def watch_once(worker, page, note=None) -> dict:
             continue
         summary["checked"] += 1
         try:
-            _watch_thread(
+            _read_thread(
                 worker,
                 page,
                 ctx,
@@ -1084,230 +1293,13 @@ def watch_once(worker, page, note=None) -> dict:
         except Exception as exc:  # noqa: BLE001
             summary["errors"].append(f"{row.get('profile_name')}: {exc}")
             note(f"chat: thread error {exc}")
-    return summary
-
-
-def _watch_once_old(worker, page, note=None) -> dict:
-    """One Messenger check. Returns a summary dict; never raises.
-
-    Only threads in the watch list (approved candidates) are ever
-    opened or replied to. A candidate reply is answered once: the
-    thread's last message must be from them and different from the
-    last message already handled for that thread.
-    """
-    summary = {"ok": False, "checked": 0, "replied": 0, "skipped": 0, "errors": []}
-    cfg = _watch_snapshot()
-    if not cfg["active"] or stop_requested():
-        return summary
-    note = note or (lambda msg: None)
-    ctx = {
-        "should_stop": lambda: stop_requested(),
-        "pace": lambda: time.sleep(2.5),
-        "note": note,
-    }
-    try:
-        state = worker.verify_session(
-            page, ctx, target_url="https://www.facebook.com/messages"
-        )
-    except Exception as exc:  # noqa: BLE001
-        summary["errors"].append(f"session check failed: {exc}")
-        return summary
-    if state != "ok":
-        summary["errors"].append(session_message(state))
-        return summary
-    summary["ok"] = True
-
-    approved = {t.get("threadId"): t for t in cfg["threads"] if t.get("threadId")}
-    if not approved:
-        return summary
-    # Thread URLs come from the DB (learned at chat start) — the
-    # watcher matches inbox rows by exact thread URL, never by name.
-    stored = {}
-    for thread_id in approved:
-        row = db.get_chat_thread(thread_id)
-        if row and row.get("messenger_thread_url"):
-            stored[row["messenger_thread_url"]] = (thread_id, row)
-    if not stored:
-        return summary
-
-    rows = worker.read_messenger_threads(page, ctx, "inbox")
-    note(
-        f"chat: watch inbox rows={len(rows)} names={[(r.get('name'), (r.get('thread_url') or '')[-22:]) for r in rows[:6]]} stored={list(stored)}"
-    )
-    rows_by_url = {r.get("thread_url"): r for r in rows if r.get("thread_url")}
-    # Approved threads missing from the inbox may sit in Message
-    # Requests (a stranger's first reply lands there until accepted).
-    missing = [u for u in stored if u not in rows_by_url]
-    if missing:
-        req_rows = worker.read_messenger_threads(page, ctx, "message_requests")
-        for r in req_rows:
-            if r.get("thread_url") in stored:
-                rows_by_url[r["thread_url"]] = r
-
-    for su in list(stored):
-        if su in rows_by_url:
-            continue
-        tid, srow = stored[su]
-        nm = (srow.get("profile_name") or "").strip().lower()
-        hits = [
-            r
-            for r in rows
-            if nm
-            and (r.get("name") or "").strip()
-            and r.get("thread_url") not in stored
-            and (
-                nm in (r.get("name") or "").lower()
-                or (r.get("name") or "").lower() in nm
-            )
-        ]
-        if len(hits) == 1:
-            new = hits[0]["thread_url"]
-            db.set_chat_thread(tid, messenger_thread_url=new)
-            stored[new] = stored.pop(su)
-            rows_by_url[new] = hits[0]
-            note(f"chat: watch re-linked {nm} -> {new}")
-
-    for thread_url, (thread_id, row) in stored.items():
-        if stop_requested():
-            break
-        inbox_row = rows_by_url.get(thread_url)
-        note(f"chat: watch row for {thread_url} -> {inbox_row}")
-        if inbox_row is None:
-            continue  # thread not visible right now — skip quietly
-        summary["checked"] += 1
-        last_seen = row.get("last_seen_text") or ""
-        last_text = (inbox_row.get("last_text") or "").strip()
-        last_text = re.sub(
-            r"\s*·\s*\d+\s*(s|m|h|d|w|y|min|hr)\w*$", "", last_text
-        ).strip()
-        mine = last_text.startswith("You:")
-        if mine:
-            last_text = last_text[4:].strip()
-        agent_texts = {
-            m["text"]
-            for m in db.list_chat_messages(thread_id)
-            if m.get("role") == "agent" and m.get("delivery") == "sent"
-        }
-        # Cheap skip: the row snippet matches what we already handled
-        # and the thread is not marked unread.
-        if (
-            thread_id in _HISTORY_DONE
-            and not inbox_row.get("unread")
-            and last_text
-            and (mine or last_text == last_seen or last_text in agent_texts)
-        ):
-            continue
-        messages = []
-        real = False
-        if thread_id not in _HISTORY_DONE:
-            messages = worker.read_thread_messages(page, thread_url, ctx)
-            real = bool(messages)
-            _HISTORY_DONE.add(thread_id)
-        ok_row = bool(last_text) and not last_text.startswith(
-            "Messages and calls are secured"
-        )
-        if ok_row and (
-            not messages
-            or (
-                real
-                and not mine
-                and (messages[-1].get("text") or "").strip() != last_text
-            )
-        ):
-            messages = messages + [
-                {"text": last_text, "side": "me" if mine else "them"}
-            ]
-        note(
-            f"chat: watch read {len(messages)} msgs, last={messages[-1] if messages else None}"
-        )
-        if real:
-            _import_history(thread_id, messages)
-            _HISTORY_DONE.add(thread_id)
-        if stop_requested():
-            break
-        if not messages:
-            continue
-        last = messages[-1]
-        last_msg_text = (last.get("text") or "").strip()
-        if not last_msg_text or last_msg_text == last_seen:
-            continue  # already handled
-        side = last.get("side") or "unknown"
-        if side == "me" or last_msg_text in agent_texts:
-            # Our own message is last — record it and move on.
-            db.set_chat_thread(thread_id, last_seen_text=last_msg_text)
-            continue
-        if side not in ("them", "unknown"):
-            continue
-        # Candidate replied — record it (dedupe by text: one stored
-        # copy of the latest candidate message is enough).
-        existing = db.list_chat_messages(thread_id)
-        if not any(
-            m.get("role") == "candidate" and m.get("text") == last_msg_text
-            for m in existing
-        ):
-            db.save_chat_message(
-                _new_id("msg"),
-                thread_id,
-                "candidate",
-                last_msg_text,
-                "received",
-                sent_at=_now_iso(),
-                created_at=_now_iso(),
-            )
-        # Cap: checked before EVERY send.
-        if count_sent_today(cfg["account_id"]) >= cfg["daily_cap"]:
-            summary["skipped"] += 1
-            note(
-                f"chat: daily limit reached ({cfg['daily_cap']}) — "
-                f"skipping reply to {row.get('profile_name')}"
-            )
-            db.set_chat_thread(thread_id, last_seen_text=last_msg_text)
-            continue
-        history = [
-            {"role": m.get("role"), "text": m.get("text") or ""} for m in existing
-        ]
-        history.append({"role": "candidate", "text": last_msg_text})
-        draft = draft_reply(
-            cfg["gemini_key"],
-            cfg["model"],
-            cfg["script"],
-            row.get("profile_name") or "",
-            row.get("source_type") or "comment",
-            row.get("source_text") or "",
-            history,
-            provider=cfg.get("provider", "gemini"),
-            ollama_url=cfg.get("ollama_url", ""),
-        )
-        if not draft:
-            summary["skipped"] += 1
-            note("chat: Gemini draft failed — will retry next pass")
-            continue
-        sent_any = False
-        for part in split_messages(draft):
-            if stop_requested():
-                break
-            if count_sent_today(cfg["account_id"]) >= cfg["daily_cap"]:
-                summary["skipped"] += 1
-                break
-            ok, detail = worker.send_thread_message(page, thread_url, part, ctx)
-            db.save_chat_message(
-                _new_id("msg"),
-                thread_id,
-                "agent",
-                part,
-                "sent" if ok else "failed",
-                sent_at=_now_iso() if ok else None,
-                created_at=_now_iso(),
-            )
-            if not ok:
-                summary["errors"].append(
-                    f"send failed for {row.get('profile_name')}: {detail}"
-                )
-                break
-            sent_any = True
-        if sent_any:
-            summary["replied"] += 1
-        db.set_chat_thread(thread_id, last_seen_text=last_msg_text)
+    # STAGE 3 - send what the drafter has ready, longest-waiting first.
+    if not stop_requested():
+        try:
+            _send_ready(worker, page, ctx, cfg, note, summary)
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"].append(f"sending: {exc}")
+            note(f"chat: send error {exc}")
     return summary
 
 
@@ -1315,39 +1307,24 @@ def _watch_once_old(worker, page, note=None) -> dict:
 # First message (chat start)
 # ----------------------------------------------------------------------
 def _ai_first_message(payload, fallback, note):
-    """Unique opener per person, written by the chosen AI."""
-    s = payload.get("script") or {}
-    prompt = "\n".join(
-        [
-            "You write the FIRST direct message to a person on Messenger.",
-            f"Goal of the whole conversation: {s.get('goal', '')}",
-            f"Tone: {s.get('tone', '')}",
-            f"Rules:\n{s.get('rules', '')}",
-            f"About me (introduce briefly): {s.get('introduction', '')}",
-            f"Style example (do NOT copy word for word): {s.get('firstMessageTemplate', '')}",
-            "",
-            f"The person: {payload.get('profileName', '')}. They wrote this "
-            f"{payload.get('sourceType', 'comment')}: \u201c{payload.get('sourceText', '')}\u201d.",
-            "",
-            "Write a warm, natural, unique opener that refers to what they wrote, "
-            "introduces me in one short line and ends with one easy question. "
-            "Max 3 short sentences. No links. Never use dashes like the long dash. Reply with the message text only.",
-        ]
+    """Unique opener per person, written by the LOCAL model."""
+    script = payload.get("script") or {}
+    result = first_message.generate(
+        payload.get("profileName") or "",
+        payload.get("sourceType") or "comment",
+        payload.get("sourceText") or "",
+        script,
+        model=payload.get("model") or "",
+        provider=payload.get("provider") or "ollama",
+        ollama_url=payload.get("ollamaUrl") or "",
     )
-    provider = payload.get("provider") or "gemini"
-    text, err = ai_models.generate(
-        provider,
-        payload.get("model") or DEFAULT_MODEL,
-        payload.get("geminiKey") or "",
-        payload.get("ollamaUrl") or "",
-        prompt,
-    )
-    text = _clean_draft(text)
-    if err or not text:
-        note(f"chat: AI first message failed ({err or 'empty'}) - using template")
+    if result.get("source") != "ai":
+        note(
+            f"chat: AI first message failed ({result.get('error') or 'empty'}) - using template"
+        )
         return fallback
-    print("chat: first message written by", provider, payload.get("model"))
-    return text
+    print("chat: first message written locally")
+    return result["text"]
 
 
 def start_chat(worker, page, payload: dict, note=None) -> dict:
@@ -1391,6 +1368,12 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         payload.get("sourceText") or "",
         status="starting",
     )
+    if payload.get("topic") or payload.get("endGoal"):
+        db.set_chat_thread(
+            thread_id,
+            topic=(payload.get("topic") or "").strip(),
+            end_goal=(payload.get("endGoal") or "").strip(),
+        )
 
     def _record_failed_first_message() -> None:
         """Save the first message as failed under the app's message

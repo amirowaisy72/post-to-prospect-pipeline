@@ -43,6 +43,17 @@ __all__ = [
     "save_chat_message",
     "list_chat_messages",
     "count_agent_sent_on",
+    "enqueue_reply",
+    "claim_next_reply",
+    "finish_draft",
+    "fail_draft",
+    "defer_reply",
+    "list_ready_replies",
+    "get_reply",
+    "list_replies",
+    "delete_reply",
+    "reset_drafting",
+    "purge_finished_replies",
 ]
 
 _DEFAULT_PATH = Path(__file__).resolve().parent / "leadhunter.db"
@@ -132,8 +143,27 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     messenger_thread_url TEXT,
     last_seen_text TEXT,
     last_error TEXT,
+    topic TEXT NOT NULL DEFAULT '',
+    end_goal TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+-- Replies waiting to be written / sent. One row per thread: reading
+-- Messenger only ADDS to this queue (fast, no AI), the local model
+-- writes drafts in the background, and sending takes the ready ones
+-- longest-waiting first. waiting_since is when the person's message
+-- first arrived - it never moves forward, so nobody waits forever.
+CREATE TABLE IF NOT EXISTS chat_reply_queue (
+    thread_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'pending',   -- pending | drafting | ready
+    waiting_since TEXT NOT NULL,
+    batch TEXT NOT NULL DEFAULT '[]',        -- their unanswered messages (JSON list)
+    last_text TEXT NOT NULL DEFAULT '',      -- inbox text this entry answers
+    owner_note TEXT NOT NULL DEFAULT '',
+    draft TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,      -- bumps when newer messages arrive
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_after TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS chat_messages (
     id TEXT PRIMARY KEY,
@@ -177,6 +207,14 @@ def init_db(path=None) -> Path:
             conn.execute("ALTER TABLE jobs ADD COLUMN message TEXT")
         if "result" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN result TEXT")
+        # Per-chat instructions (what to talk about / the end goal).
+        tcols = {r[1] for r in conn.execute("PRAGMA table_info(chat_threads)")}
+        if "topic" not in tcols:
+            conn.execute("ALTER TABLE chat_threads ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        if "end_goal" not in tcols:
+            conn.execute("ALTER TABLE chat_threads ADD COLUMN end_goal TEXT NOT NULL DEFAULT ''")
+        # A draft that was being written when the agent stopped starts over.
+        conn.execute("UPDATE chat_reply_queue SET state='pending' WHERE state='drafting'")
     return _DB_PATH
 
 
@@ -530,7 +568,14 @@ def set_chat_thread(thread_id, **fields):
     are ignored. Always refreshes updated_at."""
     from datetime import datetime, timezone
 
-    allowed = {"status", "messenger_thread_url", "last_seen_text", "last_error"}
+    allowed = {
+        "status",
+        "messenger_thread_url",
+        "last_seen_text",
+        "last_error",
+        "topic",
+        "end_goal",
+    }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return
@@ -548,6 +593,7 @@ def delete_chat_thread(thread_id):
     the app). Returns True when a thread row was removed."""
     with _connect() as conn:
         conn.execute("DELETE FROM chat_messages WHERE thread_id=?", (thread_id,))
+        conn.execute("DELETE FROM chat_reply_queue WHERE thread_id=?", (thread_id,))
         cur = conn.execute("DELETE FROM chat_threads WHERE id=?", (thread_id,))
         return cur.rowcount > 0
 
@@ -598,6 +644,161 @@ def count_agent_sent_on(account_id, date_iso):
             (account_id or "", date_iso),
         ).fetchone()
     return int(row["n"]) if row else 0
+
+
+# ----------------------------------------------------------------------
+# Reply queue (see chat.py: read -> draft in background -> send)
+# ----------------------------------------------------------------------
+def _ts():
+    """Sortable UTC timestamp (fixed width, so text order = time order)."""
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+
+def _reply_row(row):
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["batch"] = json.loads(d.get("batch") or "[]")
+    except Exception:
+        d["batch"] = []
+    return d
+
+
+def enqueue_reply(thread_id, batch, last_text, owner_note="", now=None):
+    """Add (or extend) the waiting reply for a thread. Newer messages
+    merge into the same entry and send it back to 'pending' (an old
+    draft no longer answers everything); the same message twice does
+    nothing; waiting_since keeps the FIRST arrival time."""
+    now = now or _ts()
+    batch = [b for b in (batch or []) if (b or "").strip()]
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM chat_reply_queue WHERE thread_id=?", (thread_id,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO chat_reply_queue (thread_id, state, waiting_since, "
+                "batch, last_text, owner_note) VALUES (?, 'pending', ?, ?, ?, ?)",
+                (thread_id, now, json.dumps(batch), last_text or "", owner_note or ""),
+            )
+            return True
+        old = _reply_row(row)
+        if old["last_text"] == (last_text or "") and not owner_note:
+            return False  # nothing new
+        merged = list(old["batch"])
+        for b in batch:
+            if b not in merged:
+                merged.append(b)
+        note = " ".join(x for x in (old["owner_note"], owner_note) if x).strip()
+        conn.execute(
+            "UPDATE chat_reply_queue SET state='pending', batch=?, last_text=?, "
+            "owner_note=?, draft='', version=version+1, retry_after='' "
+            "WHERE thread_id=?",
+            (json.dumps(merged), last_text or "", note, thread_id),
+        )
+        return True
+
+
+def claim_next_reply(now=None):
+    """Take the longest-waiting 'pending' reply that may be tried now
+    (state -> drafting). Returns the row or None."""
+    now = now or _ts()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM chat_reply_queue WHERE state='pending' "
+            "AND (retry_after='' OR retry_after<=?) "
+            "ORDER BY waiting_since LIMIT 1",
+            (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE chat_reply_queue SET state='drafting' WHERE thread_id=?",
+            (row["thread_id"],),
+        )
+        return _reply_row(row)
+
+
+def finish_draft(thread_id, version, draft):
+    """Store a finished draft - unless newer messages arrived while it
+    was being written (version changed): then it is thrown away and
+    the entry stays 'pending' to be written again."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE chat_reply_queue SET state='ready', draft=?, attempts=0, retry_after='' "
+            "WHERE thread_id=? AND version=? AND state='drafting'",
+            (draft, thread_id, version),
+        )
+        return cur.rowcount > 0
+
+
+def fail_draft(thread_id, version, retry_after):
+    """The model did not answer: back to 'pending', try again later
+    (so one dead model cannot make the queue spin)."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE chat_reply_queue SET state='pending', attempts=attempts+1, "
+            "retry_after=? WHERE thread_id=? AND version=? AND state='drafting'",
+            (retry_after, thread_id, version),
+        )
+
+
+def defer_reply(thread_id, retry_after):
+    """A send failed: keep the ready draft but wait before the next try."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE chat_reply_queue SET attempts=attempts+1, retry_after=? "
+            "WHERE thread_id=?",
+            (retry_after, thread_id),
+        )
+
+
+def list_ready_replies():
+    """Drafts ready to send, longest-waiting first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chat_reply_queue WHERE state='ready' ORDER BY waiting_since"
+        ).fetchall()
+    return [_reply_row(r) for r in rows]
+
+
+def get_reply(thread_id):
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM chat_reply_queue WHERE thread_id=?", (thread_id,)
+        ).fetchone()
+    return _reply_row(row)
+
+
+def list_replies():
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chat_reply_queue ORDER BY waiting_since"
+        ).fetchall()
+    return [_reply_row(r) for r in rows]
+
+
+def delete_reply(thread_id):
+    with _connect() as conn:
+        conn.execute("DELETE FROM chat_reply_queue WHERE thread_id=?", (thread_id,))
+
+
+def purge_finished_replies():
+    """Drop queued replies of chats that are done / completed / gone:
+    nothing may ever be written to them."""
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM chat_reply_queue WHERE thread_id NOT IN "
+            "(SELECT id FROM chat_threads WHERE status NOT IN ('done', 'completed'))"
+        )
+
+
+def reset_drafting():
+    with _connect() as conn:
+        conn.execute("UPDATE chat_reply_queue SET state='pending' WHERE state='drafting'")
 
 
 # ----------------------------------------------------------------------

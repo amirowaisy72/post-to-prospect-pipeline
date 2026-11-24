@@ -255,6 +255,15 @@ def _worker():
     return FacebookWorker()
 
 
+def _two_passes(page):
+    """One watcher pass reads and queues, the drafter writes in the
+    background, the next pass sends: (first, drafted, second)."""
+    first = chat.watch_once(_worker(), page, note=lambda m: None)
+    drafted = chat.draft_pending()
+    second = chat.watch_once(_worker(), page, note=lambda m: None)
+    return first, drafted, second
+
+
 def _ctx():
     return {"should_stop": lambda: chat.stop_requested(),
             "pace": lambda: None,
@@ -283,16 +292,6 @@ def _watch_config(threads=None, cap=45):
         "model": "gemini-3.8-flash",
         "dailyCap": cap,
     }
-
-
-class _FakeGeminiResponse:
-    def __init__(self, status_code=200, text="Sure — happy to help!"):
-        self.status_code = status_code
-        self._text = text
-
-    def json(self):
-        return {"candidates": [{"content": {"parts": [
-            {"text": self._text}]}}]}
 
 
 # ----------------------------------------------------------------------
@@ -335,38 +334,65 @@ def test_draft_prompt_contains_script_and_history():
     assert "Sana Mirza: I have 20 lakh saved." in prompt
 
 
-def test_draft_reply_key_only_in_header():
+class _FakeOllamaResponse:
+    def __init__(self, status_code=200, text="Hello! Happy to help."):
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return {"response": self.text}
+
+
+def test_draft_reply_is_local_only():
     seen = {}
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, json=None, timeout=None):
         seen["url"] = url
-        seen["headers"] = headers or {}
         seen["body"] = json or {}
-        return _FakeGeminiResponse(text="Hello! Happy to help.")
+        return _FakeOllamaResponse(text="Hello! Happy to help.")
 
-    text = chat.draft_reply(FAKE_KEY, "gemini-3.8-flash", SCRIPT,
-                            "Sana Mirza", "comment", "where do I start?",
-                            [], http_post=fake_post)
+    text = chat.draft_reply(SCRIPT, "Sana Mirza", "comment", "where do I start?",
+                            [{"role": "candidate", "text": "hi"}],
+                            model="gemini-3.8-flash", post=fake_post)
     assert text == "Hello! Happy to help."
-    assert seen["headers"].get("x-goog-api-key") == FAKE_KEY
-    assert FAKE_KEY not in json.dumps(seen["body"])
-    assert "gemini-3.8-flash" in seen["url"]
+    assert seen["url"].startswith("http://127.0.0.1:11434")  # Ollama on this PC
+    body = seen["body"]
+    assert not body["model"].startswith("gemini")  # a cloud model name is never used
+    assert body["options"]["num_ctx"] <= 2048  # small context = fast on a CPU
+    assert body["options"]["num_predict"] <= 200  # short answer
+    assert "x-goog-api-key" not in str(body)
 
 
 def test_draft_reply_failure_returns_none():
-    def failing_post(url, headers=None, json=None, timeout=None):
-        return _FakeGeminiResponse(status_code=429, text="")
+    def failing_post(url, json=None, timeout=None):
+        return _FakeOllamaResponse(status_code=500, text="")
 
-    assert chat.draft_reply(FAKE_KEY, "gemini-3.8-flash", SCRIPT,
-                            "Sana Mirza", "comment", "x", [],
-                            http_post=failing_post) is None
-    assert chat.draft_reply("", "gemini-3.8-flash", SCRIPT,
-                            "Sana Mirza", "comment", "x", []) is None
+    assert chat.draft_reply(SCRIPT, "Sana Mirza", "comment", "x", [],
+                            post=failing_post) is None
+
+    def raising_post(url, json=None, timeout=None):
+        raise ConnectionError("ollama is not running")
+
+    assert chat.draft_reply(SCRIPT, "Sana Mirza", "comment", "x", [],
+                            post=raising_post) is None
 
 
-# ----------------------------------------------------------------------
-# Browser methods (real worker, fake page)
-# ----------------------------------------------------------------------
+def test_draft_prompt_is_small_and_has_instructions():
+    history = [{"role": "candidate", "text": "message %d " % i + "x" * 600}
+               for i in range(40)]
+    prompt = chat.build_draft_prompt(
+        SCRIPT, "Sana Mirza", "comment", "where do I start?", history,
+        topic="Only talk about the free YouTube starter guide",
+        end_goal="She joins the WhatsApp group")
+    assert "Only talk about the free YouTube starter guide" in prompt
+    assert "She joins the WhatsApp group" in prompt
+    assert "ASK_USER" in prompt  # outside the topic -> ask the owner
+    assert "message 39" in prompt and "message 5 " not in prompt  # recent history only
+    assert "message 31" not in prompt
+    assert "message 31" not in prompt
+    assert len(prompt) < 4500  # trimmed: 8 recent messages x 220 chars max
+
+
 def test_open_chat_with_profile_returns_thread_url():
     page = _FakeChatPage(message_button_url=THREAD_URL)
     url, detail = _worker().open_chat_with_profile(page, PROFILE_URL, _ctx())
@@ -526,9 +552,13 @@ def test_watch_ignores_unapproved_threads(monkeypatch):
     monkeypatch.setattr(chat, "draft_reply",
                         lambda *a, **k: "Great — here is the simple first step.")
     chat.set_watch(_watch_config())
-    summary = chat.watch_once(_worker(), page, note=lambda m: None)
+    first, drafted, second = _two_passes(page)
+    assert first["replied"] == 0  # reading never sends: the reply is only queued
+    assert first["queued"] == 1
+    assert drafted["drafted"] == 1
+    summary = second
     assert summary["replied"] == 1
-    assert summary["checked"] == 1  # only the approved thread was checked
+    assert first["checked"] == 1  # only the approved thread was checked
     messages = db.list_chat_messages("thread-1")
     assert [m["text"] for m in messages if m["role"] == "agent"] == [
         "Great, here is the simple first step."]
@@ -588,7 +618,7 @@ def test_watch_cap_blocks_send(monkeypatch):
     assert page.sent_texts == []
 
 
-def test_watch_gemini_failure_skips_without_sending(monkeypatch):
+def test_watch_draft_failure_sends_nothing_and_retries_later(monkeypatch):
     _seed_thread()
     page = _FakeChatPage(
         inbox_rows=[{"thread_url": THREAD_URL, "name": "Sana Mirza",
@@ -598,12 +628,14 @@ def test_watch_gemini_failure_skips_without_sending(monkeypatch):
             {"text": "yes tell me more", "side": "them"}]})
     monkeypatch.setattr(chat, "draft_reply", lambda *a, **k: None)
     chat.set_watch(_watch_config())
-    summary = chat.watch_once(_worker(), page, note=lambda m: None)
-    assert summary["replied"] == 0
-    assert summary["skipped"] == 1
+    first, drafted, second = _two_passes(page)
+    assert drafted["failed"] == 1
+    assert second["replied"] == 0
     assert page.sent_texts == []
-    # last_seen NOT advanced, so the next pass retries.
+    # last_seen NOT advanced, so the person is still waiting for an answer.
     assert db.get_chat_thread("thread-1")["last_seen_text"] in ("", None)
+    entry = db.get_reply("thread-1")
+    assert entry["state"] == "pending" and entry["retry_after"]  # tried again later, not at once
 
 
 def test_stop_halts_and_forgets_key_and_config(monkeypatch):
@@ -620,7 +652,7 @@ def test_stop_halts_and_forgets_key_and_config(monkeypatch):
     assert chat.is_watching() is True
     chat.request_stop()
     assert chat.is_watching() is False
-    assert chat._WATCH["gemini_key"] is None
+    assert chat._WATCH["script"] is None
     assert chat._WATCH["threads"] == []
     summary = chat.watch_once(_worker(), page, note=lambda m: None)
     assert summary["replied"] == 0
@@ -639,7 +671,7 @@ def test_watch_not_active_does_nothing():
     assert page.sent_texts == []
 
 
-def test_gemini_key_never_reaches_disk(tmp_path, monkeypatch):
+def test_no_cloud_key_is_kept_or_written(tmp_path, monkeypatch):
     page = _FakeChatPage(message_button_url=THREAD_URL)
     chat.start_chat(_worker(), page, _start_payload(), note=lambda m: None)
     _seed_thread(last_seen="yes tell me more")
@@ -651,8 +683,10 @@ def test_gemini_key_never_reaches_disk(tmp_path, monkeypatch):
             {"text": "yes tell me more", "side": "them"}]})
     monkeypatch.setattr(chat, "draft_reply",
                         lambda *a, **k: "reply text here")
-    chat.set_watch(_watch_config())
-    chat.watch_once(_worker(), page2, note=lambda m: None)
+    chat.set_watch(_watch_config())  # the config still carries an old cloud key
+    assert FAKE_KEY not in repr(chat._WATCH)  # ... which is ignored, never held
+    assert not chat._WATCH["model"].startswith("gemini")
+    _two_passes(page2)
     chat.request_stop()
     # The key must not appear in the agent DB file or any file the
     # agent wrote under the temp dir.
@@ -786,15 +820,15 @@ class TestChatEndpoints:
     def test_watch_validation(self):
         client, _main = self._client()
         assert client.post("/chat/watch", json={}).status_code == 400
+        # No cloud key is needed any more: replies are written locally.
         assert client.post(
             "/chat/watch",
             json={"accountId": ACCOUNT_ID, "threads": [],
-                  "script": SCRIPT}).status_code == 400
+                  "script": SCRIPT}).status_code == 200
         assert client.post(
             "/chat/watch",
-            json={"accountId": ACCOUNT_ID, "threads": [],
-                  "script": SCRIPT, "geminiKey": FAKE_KEY}
-        ).status_code == 200
+            json={"accountId": ACCOUNT_ID, "threads": [], "script": "x"}
+        ).status_code == 400
 
     def test_watch_then_threads_then_stop(self, monkeypatch):
         client, main = self._client()
