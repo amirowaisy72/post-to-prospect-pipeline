@@ -83,6 +83,16 @@ export interface Lead {
   sourcePostId: string;
   accountId: string;
   status: LeadStatus;
+  /** Where the quote came from: the person's own post or a comment. */
+  quoteWhere?: "post" | "comment";
+  /** Short context (the post the comment was under) for the first message. */
+  contextText?: string;
+  /** The opening message that travels with this lead (editable). */
+  firstMessage?: string;
+  /** pending = the local AI is still writing it; ready = written by
+   * the AI or edited by you; fallback = the AI was unavailable and a
+   * plain template was used (you can regenerate). */
+  firstMessageState?: "pending" | "ready" | "fallback";
 }
 
 export type AiProvider = "ollama" | "gemini";

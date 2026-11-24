@@ -33,6 +33,9 @@ export function toLead(m: AnalysisMatch, accountId: string): Lead {
     sourcePostTitle: m.postTitle,
     accountId,
     status: "new",
+    quoteWhere: m.where === "post" ? "post" : "comment",
+    contextText: (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
+    firstMessageState: "pending",
   };
 }
 

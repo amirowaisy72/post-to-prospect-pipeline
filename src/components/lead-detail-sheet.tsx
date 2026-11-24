@@ -1,15 +1,22 @@
-import { Check, ExternalLink, RotateCcw, X } from "lucide-react";
+import { Check, ExternalLink, RotateCcw, Sparkles, X } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { LeadStatusBadge, PriorityBadge } from "@/components/badges";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { fmtDate } from "@/lib/format";
+import { sameUrl } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 
 export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; onClose: () => void }) {
-  const { state, setLeadStatus } = useStore();
+  const { state, setLeadStatus, editLeadFirstMessage, regenerateLeadFirstMessage } = useStore();
   const lead = state.leads.find((l) => l.id === leadId);
+  const [msg, setMsg] = useState("");
+  // Follow the stored message (it arrives from the local AI after the lead is added).
+  useEffect(() => setMsg(lead?.firstMessage ?? ""), [lead?.id, lead?.firstMessage]);
+  const hasThread = !!lead && state.threads.some((t) => t.accountId === lead.accountId && sameUrl(t.profileUrl, lead.profileUrl));
   const post = lead && state.posts.find((p) => p.id === lead.sourcePostId);
   const source = post && state.sources.find((s) => s.id === post.sourceId);
 
@@ -42,6 +49,42 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
               <blockquote className="mt-1.5 rounded-md border-l-2 border-primary bg-muted/60 p-3 text-sm italic text-foreground">
                 “{lead.quotedComment}”
               </blockquote>
+            </section>
+
+            <section className="mt-6">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">First message</h3>
+              {lead.firstMessageState === "pending" ? (
+                <p className="mt-1.5 text-sm text-muted-foreground">The local AI is writing the opening message… (the agent must be running; it continues by itself.)</p>
+              ) : (
+                <>
+                  <Textarea
+                    aria-label="First message"
+                    className="mt-1.5"
+                    rows={4}
+                    value={msg}
+                    disabled={hasThread}
+                    onChange={(e) => setMsg(e.target.value)}
+                    placeholder="No opening message yet — press Write with AI."
+                  />
+                  {lead.firstMessageState === "fallback" && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      The AI was not available, so this is a plain template. Edit it or press Write with AI again.
+                    </p>
+                  )}
+                  {hasThread ? (
+                    <p className="mt-1 text-xs text-muted-foreground">A chat already started with this person — see Inbox.</p>
+                  ) : (
+                    <div className="mt-2 flex gap-2">
+                      <Button size="sm" disabled={!msg.trim() || msg.trim() === (lead.firstMessage ?? "")} onClick={() => editLeadFirstMessage(lead.id, msg)}>
+                        Save message
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => regenerateLeadFirstMessage(lead.id)}>
+                        <Sparkles /> Write with AI
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
             </section>
 
             {!post && lead.sourcePostUrl && (

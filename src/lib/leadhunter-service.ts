@@ -832,6 +832,39 @@ export function addLeads(
   return { state: next, added: accepted.length, skipped: leads.length - accepted.length };
 }
 
+/** Store the opening message for a lead. `ready` also covers a message
+ * you edited yourself. A message the AI finishes later never
+ * overwrites one you already edited (only "pending" leads accept it). */
+export function setLeadFirstMessage(
+  state: AppState,
+  leadId: string,
+  text: string,
+  firstMessageState: "ready" | "fallback",
+  onlyIfPending = false,
+): AppState {
+  const lead = state.leads.find((l) => l.id === leadId);
+  if (!lead) return state;
+  if (onlyIfPending && lead.firstMessageState !== "pending") return state;
+  const clean = text.trim();
+  if (!clean) return state;
+  if (lead.firstMessage === clean && lead.firstMessageState === firstMessageState) return state;
+  return {
+    ...state,
+    leads: state.leads.map((l) =>
+      l.id === leadId ? { ...l, firstMessage: clean, firstMessageState } : l,
+    ),
+  };
+}
+
+/** Ask for a fresh AI-written opening message for this lead. */
+export function requestLeadFirstMessage(state: AppState, leadId: string): AppState {
+  if (!state.leads.some((l) => l.id === leadId)) return state;
+  return {
+    ...state,
+    leads: state.leads.map((l) => (l.id === leadId ? { ...l, firstMessageState: "pending" } : l)),
+  };
+}
+
 export function setLeadStatus(
   state: AppState,
   leadId: string,

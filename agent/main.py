@@ -45,6 +45,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import chat
+import first_message
 import db
 import ai_models
 import questions
@@ -53,7 +54,7 @@ import help_requests
 import jobs
 import sourcing_engine
 from browser import BROWSER, profile_dir
-from fastapi import FastAPI, Request
+from fastapi import Body, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from facebook import FacebookWorker
@@ -689,6 +690,32 @@ async def chat_start_endpoint(request: Request):
     thread.start()
     return JSONResponse(
         status_code=202, content={"threadId": thread_id, "status": "starting"}
+    )
+
+
+@app.post("/chat/first-message")
+def chat_first_message_endpoint(body: dict = Body(default_factory=dict)):
+    """Write the opening message for one lead, from the person's own
+    comment/post, with the LOCAL model (Ollama) only. One short
+    request; falls back to a plain template when the model is down.
+    Body: {name, where, quote, postText, script, model, provider,
+    ollamaUrl}. Runs in the threadpool, so it never blocks the app."""
+    quote = (body.get("quote") or "").strip()
+    name = (body.get("name") or "").strip()
+    if not quote or not name:
+        return JSONResponse(
+            status_code=400, content={"detail": "name and quote are required"}
+        )
+    script = body.get("script") if isinstance(body.get("script"), dict) else {}
+    return first_message.generate(
+        name,
+        (body.get("where") or "comment").strip(),
+        quote,
+        script,
+        (body.get("postText") or "").strip(),
+        model=(body.get("model") or "").strip(),
+        provider=(body.get("provider") or "ollama").strip(),
+        ollama_url=(body.get("ollamaUrl") or "").strip(),
     )
 
 

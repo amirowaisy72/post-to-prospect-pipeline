@@ -23,6 +23,7 @@ import {
   agentSignin,
   agentStatus,
   agentUnwatch,
+  chatFirstMessage,
   chatForget,
   chatHealth,
   chatStart,
@@ -80,6 +81,10 @@ interface StoreValue {
   runAnalysis: (postIds: string[]) => svc.AnalysisResult;
   saveLeads: (leads: Lead[], postCount: number) => void;
   setLeadStatus: (leadId: string, status: LeadStatus) => void;
+  /** Save the opening message you edited for a lead. */
+  editLeadFirstMessage: (leadId: string, text: string) => void;
+  /** Ask the local AI to write this lead's opening message again. */
+  regenerateLeadFirstMessage: (leadId: string) => void;
   updateSettings: (settings: Settings) => boolean;
   /** Start a chat thread; the agent's first message is composed from the script. */
   createChatThread: (input: {
@@ -147,6 +152,56 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const stateRef = useRef(state);
   stateRef.current = state;
   const firstTemplates = useRef<Record<string, string>>({});
+
+  // Opening messages for new leads are written by the LOCAL model
+  // (Ollama via the agent), one lead at a time so the PC never
+  // hangs. The loop lives here (not in a page) so it keeps going
+  // when you leave the Leads / Analysis page. A lead stays
+  // "pending" until its message arrives; if the agent is down the
+  // loop stops and picks up again on the next save / reload.
+  const writingFirst = useRef(false);
+  const writeFirstMessages = useCallback(async (isRecheck = false) => {
+    if (writingFirst.current) return;
+    writingFirst.current = true;
+    let agentDown = false;
+    const tried = new Set<string>(); // each lead once per run: never loops forever
+    try {
+      for (;;) {
+        const s = stateRef.current;
+        const lead = s.leads.find((l) => l.firstMessageState === "pending" && !tried.has(l.id));
+        if (!lead) break;
+        tried.add(lead.id);
+        const r = await chatFirstMessage(s.settings.agentUrl, {
+          name: lead.name,
+          where: lead.quoteWhere ?? "comment",
+          quote: lead.quotedComment,
+          postText: lead.contextText ?? "",
+          script: s.chatScript,
+          provider: "ollama",
+          model: s.settings.provider === "ollama" ? s.settings.model : "",
+          ollamaUrl: s.settings.ollamaUrl,
+        });
+        if (!r.ok) {
+          agentDown = true; // leave it pending, try again later
+          break;
+        }
+        setState((prev) =>
+          svc.setLeadFirstMessage(
+            prev,
+            lead.id,
+            r.value.text,
+            r.value.source === "ai" ? "ready" : "fallback",
+            true,
+          ),
+        );
+      }
+    } finally {
+      writingFirst.current = false;
+      // A lead saved while the last request ran may not have been
+      // visible yet: look once more after a moment.
+      if (!agentDown && !isRecheck && tried.size > 0) window.setTimeout(() => void writeFirstMessages(true), 400);
+    }
+  }, []);
 
   // Load saved data after hydration (browser storage is not available during SSR).
   //
@@ -378,8 +433,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       runAnalysis: (postIds) =>
         svc.analysePosts(stateRef.current, postIds, activeId, () => newId("lead")),
-      saveLeads: (leads, postCount) =>
-        setState((s) => svc.addLeads(s, leads, activeId, postCount, nowIso()).state),
+      saveLeads: (leads, postCount) => {
+        setState((s) => svc.addLeads(s, leads, activeId, postCount, nowIso()).state);
+        window.setTimeout(() => void writeFirstMessages(), 0);
+      },
+      editLeadFirstMessage: (leadId, text) =>
+        setState((s) => svc.setLeadFirstMessage(s, leadId, text, "ready")),
+      regenerateLeadFirstMessage: (leadId) => {
+        setState((s) => svc.requestLeadFirstMessage(s, leadId));
+        window.setTimeout(() => void writeFirstMessages(), 0);
+      },
       setLeadStatus: (leadId, status) =>
         setState((s) => svc.setLeadStatus(s, leadId, status, nowIso())),
       updateSettings: (settings) => {
@@ -571,6 +634,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
   }, [state, hydrated, apply]);
+
+  // After a reload: finish any opening messages still pending.
+  useEffect(() => {
+    if (hydrated) void writeFirstMessages();
+  }, [hydrated, writeFirstMessages]);
 
   const activeKey = state.threads
     .filter((t) => t.status === "active")

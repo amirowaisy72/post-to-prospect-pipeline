@@ -120,6 +120,30 @@ export async function chatStart(
   }, 20000);
 }
 
+export interface FirstMessageInput {
+  name: string;
+  where: "post" | "comment";
+  quote: string;
+  postText?: string;
+  script?: ChatScript;
+  model?: string;
+  provider?: string;
+  ollamaUrl?: string;
+}
+
+/** Ask the local model (Ollama, via the agent) for one lead's opening
+ * message. Never a cloud model. A slow CPU can take ~10-30s. */
+export async function chatFirstMessage(
+  agentUrl: string,
+  input: FirstMessageInput,
+): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template"; error: string }>> {
+  return call(agentUrl, "/chat/first-message", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, 240000);
+}
+
 /** (Re)start the watcher with the approved threads + script + key. */
 export async function chatWatch(
   agentUrl: string,
