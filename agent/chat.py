@@ -1347,7 +1347,7 @@ def _ai_first_message(payload, fallback, note):
 
 
 def start_chat(worker, page, payload: dict, note=None) -> dict:
-    set_activity("busy", "Naya chat: " + str(payload.get("profileName") or ""))
+    set_activity("busy", "New chat: " + str(payload.get("profileName") or ""))
     try:
         return _start_chat_inner(worker, page, payload, note)
     finally:

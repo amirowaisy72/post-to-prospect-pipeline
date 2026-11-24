@@ -490,7 +490,9 @@ class BrowserManager:
             page = self._get_page(account_name, False)
             return self._browser_is_alive(page)
 
-        future = self._executor.submit(_relaunch)
+        # Closing the session mid-scrape would kill the scrape's page: queue it
+        # with the background work (it runs between two jobs, never at a safe point).
+        future = self._executor.submit(_relaunch, PRIORITY_BACKGROUND)
         return bool(future.result())
 
     def close(self, account_name: str) -> None:
@@ -501,7 +503,7 @@ class BrowserManager:
         def _close() -> None:
             self._close_session_locked(account_name)
 
-        future = self._executor.submit(_close)
+        future = self._executor.submit(_close, PRIORITY_BACKGROUND)
         future.result()
 
     def shutdown(self) -> None:

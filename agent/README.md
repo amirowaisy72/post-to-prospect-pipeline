@@ -189,6 +189,29 @@ delivery — `sent`, `failed`, `pending-messenger` (sending),
   thread dispatch, profile dir, sign-in window, no other app's
   profile anywhere in agent code)
 
+
+## Priorities, Sync All and the dashboard (newer)
+
+- **One browser, chat first.** `browser.PriorityExecutor` runs every
+  browser task by priority (`PRIORITY_CHAT` 0 < owner clicks 5 <
+  scraping/sync jobs 10). A scraping job calls `BROWSER.yield_to_priority()`
+  between two posts (`sourcing_engine._safe_point`): queued Inbox work
+  (first messages, reads, replies) runs right there, then scraping
+  resumes where it stopped. Jobs started while another runs wait with
+  status `queued` (`main._job_queue`).
+- **Sync All** — `POST /sync-all {accountId, limit}`, `GET /sync-all`,
+  `POST /sync-all/stop`: scrapes every joined source, one by one.
+- **One local AI request at a time** — `local_llm.background_slot()` /
+  `local_llm.generate()`: a waiting chat call always goes before AI
+  Analysis judging / embeddings.
+- **Language + safety** — `safety.py`: replies are English or Chinese
+  (anything else gets English); hard rules (no money/passwords, no
+  guaranteed returns, never claim to be human, stop on "no") are in code
+  and checked on every AI-written message.
+- **Dashboard** — `GET /dashboard/stats[?accountId=]` (`dashboard_api.py`).
+- **Inbox polling** — `GET /chat/threads?recent=3&open=<id>` (light) and
+  `GET /chat/messages?threadId=&before=&limit=` (older pages).
+
 ## Tests
 
 ```bat
