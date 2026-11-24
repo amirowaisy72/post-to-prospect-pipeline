@@ -382,13 +382,14 @@ def build_people(db, source_ids, own_name=""):
                     "time": p["collected_at"],
                     "post_id": p["id"],
                     "parent": "",
+                    "permalink": p.get("post_url") or "",
                 },
             )
         ids = list(by_id)
         for chunk in _chunks(ids):
             qq = ",".join("?" * len(chunk))
             for c in conn.execute(
-                "SELECT id, post_id, author_name, author_url, text, posted_at FROM comments "
+                "SELECT id, post_id, author_name, author_url, text, posted_at, permalink FROM comments "
                 f"WHERE post_id IN ({qq})",
                 chunk,
             ).fetchall():
@@ -403,10 +404,11 @@ def build_people(db, source_ids, own_name=""):
                         "time": c["posted_at"] or post.get("collected_at"),
                         "post_id": c["post_id"],
                         "parent": "",
+                        "permalink": c["permalink"] or "",
                     },
                 )
             for r in conn.execute(
-                "SELECT r.author_name, r.author_url, r.text, r.posted_at, c.post_id, "
+                "SELECT r.author_name, r.author_url, r.text, r.posted_at, r.permalink, c.post_id, "
                 "c.text AS parent_text FROM replies r JOIN comments c ON r.comment_id = c.id "
                 f"WHERE c.post_id IN ({qq})",
                 chunk,
@@ -422,6 +424,7 @@ def build_people(db, source_ids, own_name=""):
                         "time": r["posted_at"] or post.get("collected_at"),
                         "post_id": r["post_id"],
                         "parent": r["parent_text"] or "",
+                        "permalink": r["permalink"] or "",
                     },
                 )
 
@@ -790,6 +793,8 @@ def _reference(p, where):
         "sourceName": post.get("source_name") or "",
         "postUrl": post.get("post_url") or "",
         "postTitle": post.get("title") or "",
+        # exact link of the evidence itself ('' for old records: re-sync)
+        "commentUrl": where.get("permalink") or "",
     }
 
 
@@ -894,6 +899,7 @@ def _verdict(text, p, training=None):
         "postId": where["post_id"],
         "postUrl": post.get("post_url") or "",
         "postTitle": post.get("title") or "",
+        "commentUrl": where.get("permalink") or "",
         "who": who,
         "fit": fit,
         "wants_to_buy": seeker,
@@ -928,6 +934,7 @@ def _match_row(p, v):
         "postId": v["postId"],
         "postUrl": v["postUrl"],
         "postTitle": v["postTitle"],
+        "commentUrl": v.get("commentUrl") or "",
         "category": v.get("category") or "other",
         "reference": v.get("reference") or {},
         "lastActiveAt": p["last"],
@@ -957,6 +964,10 @@ def start_run(db, params: dict):
 
     The same query on the same data always reuses ONE record, so the user
     never ends up with duplicates; already judged people are remembered."""
+    # "stopAt": a limit set BEFORE the run starts (same effect as setting it live)
+    _stop_at = int(params.get("stopAt") or 0)
+    if _stop_at >= 1:
+        params = {**params, "quantity": _stop_at, "early": True}
     with _LOCK:
         if _ACTIVE:
             return (
@@ -972,7 +983,14 @@ def start_run(db, params: dict):
         ch = crit_hash(criteria)
         account = params.get("accountId") or ""
         quantity = max(1, int(params.get("quantity") or 20))
-        progress = json.dumps({"stage": "loading", "message": "Loading data…"})
+        progress = json.dumps(
+            {
+                "stage": "loading",
+                "message": "Loading data…",
+                # shows the limit badge from the very first poll
+                "stopAt": quantity if params.get("early") else 0,
+            }
+        )
         with db._connect() as conn:
             run_id = params.get("runId") or ""
             if not run_id:
@@ -1071,7 +1089,15 @@ def set_quantity(db, run_id, quantity: int):
             return False, "At least 1"
         st["quantity"] = quantity
         st["early"] = True
-    _save_run(db, run_id, quantity=quantity)
+    # Save the limit AND put it into the progress right now, so the badge
+    # shows the exact number at once (the worker only refreshes it later).
+    row = _get_row(db, run_id) or {}
+    try:
+        prog_now = json.loads(row.get("progress") or "{}")
+    except ValueError:
+        prog_now = {}
+    prog_now["stopAt"] = quantity
+    _save_run(db, run_id, quantity=quantity, progress=prog_now)
     return True, ""
 
 

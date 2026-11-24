@@ -24,7 +24,18 @@ export function AccountStatusBadge({ status }: { status: AccountStatus }) {
 }
 
 export function SourceStatusBadge({ status }: { status: SourceStatus }) {
-  return status === "joined" ? <Badge variant="success">{tr("Joined")}</Badge> : <Badge variant="neutral">{tr("Not joined")}</Badge>;
+  switch (status) {
+    case "joined":
+      return <Badge variant="success">{tr("Joined")}</Badge>;
+    case "following":
+      return <Badge variant="success">{tr("Following")}</Badge>;
+    case "requested":
+      return <Badge variant="info" title={tr("Waiting for an admin to approve — checked again from time to time")}>{tr("Request sent")}</Badge>;
+    case "questions":
+      return <Badge variant="warning">{tr("Join questions need your answer")}</Badge>;
+    default:
+      return <Badge variant="neutral">{tr("Not joined")}</Badge>;
+  }
 }
 
 export function LeadStatusBadge({ status }: { status: LeadStatus }) {

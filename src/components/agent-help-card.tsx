@@ -1,22 +1,24 @@
-import { Check, ExternalLink, KeyRound, LifeBuoy } from "lucide-react";
+import { ExternalLink, KeyRound, LifeBuoy, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
 interface HelpRequest {
-    kind: "pin" | "stuck";
+    kind: "pin" | "login" | "checkpoint" | "stuck";
     message: string;
     since: string;
 }
 
-/** Shows up only when the agent is stuck and needs the user: Messenger
- * PIN, or any unknown blocker. The user answers here (PIN), or opens
- * the agent window, fixes it by hand and presses "I fixed it"
- * — the agent then carries on with the same message. */
+/**
+ * A COMPACT banner, shown only for things that only a human can do:
+ * the Messenger PIN, a Facebook login, a captcha / security checkpoint.
+ * Everything else the agent fixes by itself. The agent notices on its
+ * own when you have fixed it and carries on — no "I fixed it" click.
+ * It never tries to get around a PIN, captcha or checkpoint.
+ */
 export function AgentHelpCard() {
     const { state } = useStore();
     const base = state.settings.agentUrl.replace(/\/+$/, "");
@@ -58,7 +60,7 @@ export function AgentHelpCard() {
             setNote(typeof data?.detail === "string" ? data.detail : null);
             if (res.ok && key === "pin") setPin("");
         } catch {
-            setNote("Could not reach the agent — check the run-agent.bat window.");
+            setNote(tr("Could not reach the agent — check the run-agent.bat window."));
         } finally {
             setBusy(null);
             void refresh();
@@ -67,61 +69,57 @@ export function AgentHelpCard() {
 
     if (!help) return null;
     const isPin = help.kind === "pin";
+    const title = isPin
+        ? tr("Messenger needs its PIN")
+        : help.kind === "checkpoint"
+            ? tr("Facebook asks for a security check")
+            : tr("Facebook needs you to sign in");
 
     return (
-        <Card className="mb-6 border-primary/50 bg-accent/60 shadow-card">
-            <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                    {isPin ? <KeyRound /> : <LifeBuoy />} {tr("The agent needs your help")}
-                </CardTitle>
-                <CardDescription>{help.message}</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-                {isPin && (
-                    <div className="flex flex-wrap items-center gap-2">
-                        <Input
-                            type="password"
-                            inputMode="numeric"
-                            autoComplete="off"
-                            maxLength={8}
-                            placeholder={tr("Messenger PIN")}
-                            value={pin}
-                            onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
-                            className="w-44 font-mono"
-                        />
-                        <Button
-                            onClick={() => post("pin", "/agent/help/pin", { pin })}
-                            disabled={busy !== null || pin.length < 4}
-                        >
-                            <KeyRound /> {busy === "pin" ? "Sending…" : "Send PIN"}
-                        </Button>
-                    </div>
-                )}
-                {!isPin && (
-                    <img
-                        src={`${base}/agent/help/screenshot?t=${encodeURIComponent(help.since)}`}
-                        alt={tr("This is what the agent sees")}
-                        className="max-h-64 rounded-lg border"
+        <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-primary/40 bg-accent/60 px-3 py-2 text-sm" role="status">
+            {isPin ? <KeyRound className="size-4 shrink-0" /> : <LifeBuoy className="size-4 shrink-0" />}
+            <span className="font-semibold">{title}</span>
+            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={help.message}>
+                {tr("Only you can do this. The agent continues by itself as soon as it is done.")}
+            </span>
+            {isPin && (
+                <>
+                    <Input
+                        type="password"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        maxLength={8}
+                        placeholder={tr("Messenger PIN")}
+                        aria-label={tr("Messenger PIN")}
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
+                        className="h-8 w-32 font-mono"
                     />
-                )}
-                <div className="flex flex-wrap gap-2">
-                    <Button
-                        variant="outline"
-                        onClick={() => post("open", "/agent/help/open-window", { accountId })}
-                        disabled={busy !== null}
-                    >
-                        <ExternalLink /> {busy === "open" ? "Opening…" : "Open the window — fix it yourself"}
+                    <Button size="sm" onClick={() => post("pin", "/agent/help/pin", { pin })} disabled={busy !== null || pin.length < 4}>
+                        {busy === "pin" ? tr("Sending…") : tr("Send PIN")}
                     </Button>
-                    <Button
-                        variant="outline"
-                        onClick={() => post("done", "/agent/help/resolved", { accountId })}
-                        disabled={busy !== null}
-                    >
-                        <Check /> {busy === "done" ? "Continuing…" : "I fixed it — Continue"}
-                    </Button>
-                </div>
-                {note && <p className="text-sm text-muted-foreground">{note}</p>}
-            </CardContent>
-        </Card>
+                </>
+            )}
+            {!isPin && (
+                <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => post("open", "/agent/help/open-window", { accountId })}
+                    disabled={busy !== null}
+                >
+                    <ExternalLink /> {busy === "open" ? tr("Opening…") : tr("Open the window")}
+                </Button>
+            )}
+            <Button
+                size="sm"
+                variant="ghost"
+                title={tr("The agent checks every few seconds by itself")}
+                onClick={() => post("check", "/agent/help/check", {})}
+                disabled={busy !== null}
+            >
+                <RefreshCw /> {busy === "check" ? tr("Checking…") : tr("Check now")}
+            </Button>
+            {note && <span className="w-full text-xs text-muted-foreground">{note}</span>}
+        </div>
     );
 }

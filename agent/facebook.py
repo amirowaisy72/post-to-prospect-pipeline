@@ -591,6 +591,25 @@ _EXTRACT_POST_JS = r"""() => {
    }
    return { label: label, exact: exact };
  }
+ // The comment's own id lives in its timestamp permalink
+ // (...?comment_id=123 or ...&reply_comment_id=456).
+ function commentIds(art) {
+   var out = { comment_id: null, reply_comment_id: null };
+   try {
+     var as = art.querySelectorAll('a[href*="comment_id="]');
+     for (var ci = 0; ci < as.length; ci++) {
+       var h = as[ci].getAttribute('href') || '';
+       var m1 = h.match(/[?&]comment_id=(\d+)/);
+       var m2 = h.match(/[?&]reply_comment_id=(\d+)/);
+       if (m1 || m2) {
+         out.comment_id = m1 ? m1[1] : null;
+         out.reply_comment_id = m2 ? m2[1] : null;
+         break;
+       }
+     }
+   } catch (e) {}
+   return out;
+ }
  function buildCommentTree(articles) {
    var roots = [];
    var flat = [];
@@ -608,6 +627,9 @@ _EXTRACT_POST_JS = r"""() => {
      var ts = timestampInfo(art);
      var node = { author_name: author.name, author_url: author.url, text: ctext,
                   posted_at_label: ts.label, posted_at_exact: ts.exact, replies: [] };
+     var cids = commentIds(art);
+     node.fb_comment_id = cids.reply_comment_id || cids.comment_id;
+     node.fb_parent_comment_id = cids.reply_comment_id ? cids.comment_id : null;
      if (kind.kind === 'reply') {
        var parent = null;
        for (var j = flat.length - 1; j >= 0; j--) {
@@ -2330,12 +2352,10 @@ class FacebookWorker:
             page.screenshot(path=os.path.join(here, "last_problem.png"))
         except Exception:
             pass
-        help_requests.raise_help(
-            "stuck",
-            f"The agent stopped: {what}. See in the screenshot below what the agent "
-            "is seeing. Press 'Open the window — fix it yourself', fix the problem yourself "
-            "(close the popup / enter the PIN), then press 'I fixed it — Continue'.",
-        )
+        # Round 2: this is NOT a human-only problem any more. The agent
+        # keeps the screenshot, logs it and retries by itself (see
+        # selfheal.py). The help card is only for PIN / login / checkpoint.
+        _note(ctx, f"stuck (will retry by itself): {what}")
 
     def read_messenger_threads(
         self, page: Page, ctx: dict | None, source: str = "inbox"
@@ -2349,7 +2369,7 @@ class FacebookWorker:
         """
         url = (
             f"{self.base_url}/messages/requests"
-            if source == "message_requests"
+            if source in ("message_requests", "spam")
             else f"{self.base_url}/messages"
         )
         if _should_stop(ctx):
@@ -2359,6 +2379,17 @@ class FacebookWorker:
                 return []
             if self.messenger_gate(page, ctx) != "clear":
                 return []
+            if source == "spam":
+                # Requests has a "Spam" tab; open it (best effort).
+                self._click_first_visible(page, (
+                    'div[role="tab"]:has-text("Spam")',
+                    'a:has-text("Spam")',
+                    'div[role="button"]:has-text("Spam")',
+                ))
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    time.sleep(1.5)
             self._scroll_and_collect(page, ctx, rounds=1, wait_ms=800)
             seen: dict[str, int] = {}
             out: list[dict] = []
@@ -2480,6 +2511,7 @@ class FacebookWorker:
                 time.sleep(2.5)
             if self._check_block(page, ctx):
                 return False, "blocked"
+            self.dismiss_known_popups(page, ctx)
             if self.messenger_gate(page, ctx) != "clear":
                 return False, "needs your help: Messenger PIN"
             # Chat page gone (deleted chat / stale link): find the person again.
@@ -2589,6 +2621,8 @@ class FacebookWorker:
                 page.wait_for_timeout(2500)
             except Exception:
                 time.sleep(2.5)
+            if self.message_limit_reached(page):
+                return False, "Facebook message request limit reached"
             if thread_url.startswith("compose:"):
                 import chat_open
 
@@ -2620,10 +2654,12 @@ class FacebookWorker:
                     if real:
                         self._goto(page, real, ctx, "after_send")
                 if not real:
-                    return (
-                        False,
-                        "message sent but its chat link was not found in the inbox",
-                    )
+                    # The message WENT OUT; a brand-new chat only shows up in
+                    # the Messenger list after a while. Report success and let
+                    # the agent recover the link later (never re-send).
+                    if ctx is not None:
+                        ctx["link_pending"] = True
+                    return True, "sent (chat link not visible yet - will be recovered later)"
                 thread_url = real
                 if ctx is not None:
                     ctx["new_thread_url"] = real
@@ -2659,6 +2695,201 @@ class FacebookWorker:
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"send message failed ({thread_url}): {exc}")
             return False, str(exc)
+
+    _POPUP_BUTTONS = (
+        'div[role="button"]:has-text("Not now")',
+        'button:has-text("Not now")',
+        'div[role="button"]:has-text("Maybe later")',
+        'div[role="button"]:has-text("Dismiss")',
+        'div[role="button"][aria-label="Close"]',
+    )
+
+    def dismiss_known_popups(self, page, ctx=None) -> int:
+        """Close harmless popups by themselves (Messenger "Not now",
+        restore-chats and notification prompts). Never touches PIN,
+        login, captcha or checkpoint screens. Returns how many closed."""
+        closed = 0
+        try:
+            if self.pin_screen_present(page):
+                return 0
+        except Exception:
+            pass
+        for _ in range(3):
+            hit = False
+            for sel in self._POPUP_BUTTONS:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        loc.click(timeout=2000)
+                        closed += 1
+                        hit = True
+                        try:
+                            page.wait_for_timeout(600)
+                        except Exception:
+                            time.sleep(0.6)
+                        break
+                except Exception:
+                    continue
+            if not hit:
+                break
+        if closed:
+            _note(ctx, f"closed {closed} popup(s) automatically")
+        return closed
+
+    def message_limit_reached(self, page) -> bool:
+        """True when Messenger shows the 24h message-request limit notice."""
+        try:
+            body = (page.inner_text("body") or "").lower().replace("\u2019", "'")
+        except Exception:
+            return False
+        return any(
+            m in body
+            for m in (
+                "reached the message request limit",
+                "message request limit",
+                "you've reached the limit for message requests",
+            )
+        )
+
+    # ---- Round 2: comment flow (best effort against Facebook's DOM) ----
+    _COMMENT_ARTICLES_JS = r"""(arg) => {
+      const name = (arg.name || '').toLowerCase();
+      const ours = (arg.ours || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(-40);
+      const arts = Array.from(document.querySelectorAll('div[role="article"]'));
+      let target = null, oursFound = false, replies = [], reactions = 0, bodyHit = false;
+      for (const a of arts) {
+        const label = (a.getAttribute('aria-label') || '').toLowerCase();
+        const text = (a.innerText || '').replace(/\s+/g, ' ').toLowerCase();
+        if (ours && text.indexOf(ours) !== -1 && /^(comment|reply) by/.test(label) && label.indexOf(name.split(' ')[0] || '~~') === -1) {
+          oursFound = true;
+          const m = text.match(/(\d+)\s*(reaction|like)/);
+          if (m) reactions = parseInt(m[1], 10);
+        }
+        if (!target && name && label.indexOf('comment by ' + name) !== -1) target = a;
+      }
+      if (target) {
+        const parentLabel = (target.getAttribute('aria-label') || '').toLowerCase();
+        for (const a of arts) {
+          const label = (a.getAttribute('aria-label') || '').toLowerCase();
+          const m = label.match(/^reply by (.+?) to (.+?)'s comment/);
+          if (m && m[2].indexOf(name) !== -1) {
+            const author = m[1];
+            const t = (a.innerText || '').replace(/\s+/g, ' ').trim();
+            if (ours && t.toLowerCase().indexOf(ours) !== -1) continue; // our own reply
+            replies.push({author: author, text: t.slice(0, 200)});
+          }
+        }
+      }
+      return {found: !!target, oursFound: oursFound, replies: replies, reactions: reactions};
+    }"""
+
+    def read_comment_activity(self, page, url: str, our_text: str, ctx) -> dict:
+        """Open the comment/post link and report: our comment present?, replies
+        under their comment, reactions on ours. Best effort; never raises."""
+        out = {"ours_found": False, "replies": [], "reactions": 0, "found": False}
+        try:
+            if not url or not self._load(page, url, ctx, "comment_activity"):
+                return out
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                time.sleep(2.5)
+            got = page.evaluate(self._COMMENT_ARTICLES_JS, {"name": (ctx or {}).get("profile_name") or "", "ours": our_text or ""}) or {}
+            out["ours_found"] = bool(got.get("oursFound"))
+            out["replies"] = got.get("replies") or []
+            out["reactions"] = int(got.get("reactions") or 0)
+            out["found"] = bool(got.get("found"))
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"read comment activity failed: {exc}")
+        return out
+
+    def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
+        """Reply under the lead's comment (or comment on their post, mentioning
+        them). Types like a person, then verifies the text is on the page.
+        Never raises. Returns (ok, detail)."""
+        if _should_stop(ctx):
+            return False, "stopped"
+        try:
+            _pace(ctx)
+            if not url or not self._load(page, url, ctx, "post_comment"):
+                return False, "page did not load"
+            if self._check_block(page, ctx):
+                return False, "blocked"
+            self.dismiss_known_popups(page, ctx)
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                time.sleep(2.5)
+            box = None
+            if not is_post_author:
+                # click "Reply" inside the lead's own comment
+                try:
+                    art = page.locator(f'div[role="article"][aria-label*="Comment by {name}" i]').first
+                    if art.count() > 0:
+                        btn = art.locator('div[role="button"]:has-text("Reply")').first
+                        if btn.count() > 0 and btn.is_visible():
+                            btn.click(timeout=4000)
+                            page.wait_for_timeout(1200)
+                            box = art.locator('div[contenteditable="true"]').last
+                except Exception:
+                    box = None
+            if box is None or box.count() == 0:
+                if not is_post_author:
+                    return False, "their comment was not found on the page"
+                try:
+                    cand = page.locator('div[role="textbox"][contenteditable="true"]').last
+                    if cand.count() > 0:
+                        box = cand
+                except Exception:
+                    box = None
+                if box is None or box.count() == 0:
+                    return False, "comment box not found"
+            box.click()
+            if is_post_author:
+                first = (name or "").split()[0] if (name or "").split() else ""
+                if first:
+                    page.keyboard.type("@" + first, delay=90)
+                    page.wait_for_timeout(1500)
+                    try:
+                        opt = page.locator('li[role="option"], div[role="option"]').first
+                        if opt.count() > 0 and opt.is_visible():
+                            opt.click(timeout=2000)
+                        else:
+                            page.keyboard.type(" ")
+                    except Exception:
+                        page.keyboard.type(" ")
+            try:
+                self._human_type(page, text)
+            except Exception:
+                page.keyboard.type(text, delay=70)
+            page.wait_for_timeout(900)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(3000)
+            probe = re.sub(r"\s+", " ", text).strip()[-40:].lower()
+            try:
+                body = re.sub(r"\s+", " ", page.inner_text("body") or "").lower()
+            except Exception:
+                body = ""
+            if probe and probe in body:
+                return True, "comment posted"
+            return False, "comment not found on the page after posting"
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"post comment failed: {exc}")
+            return False, str(exc)
+
+    def accept_message_request(self, page, thread_url: str, ctx) -> bool:
+        """Open a Message Request so we can reply (best effort)."""
+        try:
+            if not self._goto(page, thread_url, ctx, "accept_request"):
+                return False
+            self._click_first_visible(page, (
+                'div[role="button"]:has-text("Accept")',
+                'div[role="button"]:has-text("Reply")',
+                'button:has-text("Accept")',
+            ))
+            return True
+        except Exception:
+            return False
 
     def _find_sent_thread(self, page, ctx, text):
         """The chat we just wrote in: the inbox row whose last line is 'You: <our text>'."""
@@ -3504,6 +3735,107 @@ class FacebookWorker:
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"follow page failed ({page_url}): {exc}")
             return False
+
+    # ---- Round 2: join / follow with join-question handling -----------
+    _QUESTION_JS = r"""() => {
+      const dlg = document.querySelector('div[role="dialog"]');
+      if (!dlg) return {questions: [], boxes: 0};
+      const boxes = dlg.querySelectorAll('textarea, input[type="text"], div[contenteditable="true"]');
+      const txt = (dlg.innerText || '');
+      const lines = txt.split('\n').map(s => s.trim()).filter(s => s.length > 3 && s.length < 300);
+      const qs = lines.filter(l => /\?$/.test(l) || /^(please|why|what|how|do you|are you|tell us)/i.test(l));
+      return {questions: qs.slice(0, 8), boxes: boxes.length};
+    }"""
+
+    def _group_membership(self, page) -> str:
+        """joined | requested | none, read from the group page."""
+        try:
+            body = page.inner_text("body")[:6000]
+        except Exception:
+            return "none"
+        if re.search(r"\b(Cancel request|Request sent|Pending)\b", body):
+            return "requested"
+        if re.search(r"\b(Joined|Leave group|Invite)\b", body) and not re.search(r"\bJoin group\b", body):
+            return "joined"
+        return "none"
+
+    def check_join_state(self, page, url: str, kind: str, ctx) -> dict:
+        """Look again at a group/page: joined / following / requested."""
+        try:
+            if not self._load(page, url, ctx, "check_join"):
+                return {"state": "requested", "detail": "page did not load"}
+            if kind == "page":
+                body = page.inner_text("body")[:4000]
+                return {"state": "following" if re.search(r"\bFollowing\b", body) else "not-joined"}
+            m = self._group_membership(page)
+            return {"state": {"joined": "joined", "requested": "requested"}.get(m, "not-joined")}
+        except Exception as exc:  # noqa: BLE001
+            return {"state": "requested", "detail": str(exc)}
+
+    def join_source(self, page, url: str, kind: str, answers: list, ctx) -> dict:
+        """Join a group / follow a page. Returns {state, questions?, detail?}.
+        Join questions are NEVER answered by the agent: without the owner's
+        typed answers it closes the dialog and reports state 'questions'."""
+        if _should_stop(ctx):
+            return {"state": "not-joined", "detail": "stopped"}
+        try:
+            if kind == "page":
+                ok = self.follow_page(page, url, ctx)
+                return {"state": "following" if ok else "not-joined", "detail": "" if ok else "Follow button not found"}
+            if not self._load(page, url, ctx, "join_source"):
+                return {"state": "not-joined", "detail": "page did not load"}
+            if self._check_block(page, ctx):
+                return {"state": "not-joined", "detail": "blocked"}
+            first = self._group_membership(page)
+            if first != "none":
+                return {"state": "joined" if first == "joined" else "requested"}
+            _pace(ctx)
+            if not self._click_first_visible(page, (
+                'div[role="button"]:has-text("Join group")',
+                'button:has-text("Join group")',
+                'a:has-text("Join group")',
+                'div[role="button"]:has-text("Join")',
+            )):
+                return {"state": "not-joined", "detail": "no Join button"}
+            try:
+                page.wait_for_timeout(3000)
+            except Exception:
+                time.sleep(3)
+            info = {}
+            try:
+                info = page.evaluate(self._QUESTION_JS) or {}
+            except Exception:
+                info = {}
+            qs = info.get("questions") or []
+            if info.get("boxes"):
+                if not answers:
+                    # Owner has to answer: close the dialog, do not submit.
+                    try:
+                        page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    return {"state": "questions", "questions": qs or ["(this group asks join questions)"]}
+                try:
+                    boxes = page.locator(
+                        'div[role="dialog"] textarea, div[role="dialog"] input[type="text"], '
+                        'div[role="dialog"] div[contenteditable="true"]'
+                    )
+                    for i in range(min(boxes.count(), len(answers))):
+                        boxes.nth(i).click()
+                        self._human_type(page, answers[i])
+                    self._click_first_visible(page, (
+                        'div[role="dialog"] div[role="button"]:has-text("Submit")',
+                        'div[role="dialog"] button:has-text("Submit")',
+                        'div[role="dialog"] div[role="button"]:has-text("Join")',
+                    ))
+                    page.wait_for_timeout(3000)
+                except Exception as exc:  # noqa: BLE001
+                    return {"state": "questions", "questions": qs, "detail": str(exc)}
+            after = self._group_membership(page)
+            return {"state": "joined" if after == "joined" else "requested"}
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"join source failed ({url}): {exc}")
+            return {"state": "not-joined", "detail": str(exc)}
 
     def unfollow_page(self, page: Page, page_url: str, ctx: dict | None) -> bool:
         """Unfollow a page. Returns True when no longer following.

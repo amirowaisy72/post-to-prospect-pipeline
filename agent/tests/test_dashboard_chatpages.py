@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 
 AGENT_DIR = Path(__file__).resolve().parent.parent
 if str(AGENT_DIR) not in sys.path:
@@ -54,9 +55,11 @@ def test_chat_funnel_and_today_numbers():
     db.save_chat_message("m4", "t2", "candidate", "ok", "received")
     db.save_chat_message("m5", "t3", "agent", "hi", "pending-messenger")
     st = dashboard_api.compute_stats(db, "a")
-    assert st["inInbox"] == 3 and st["completed"] == 1 and st["activeChats"] == 2
+    # Round 2: ONE definition. "In Inbox" = chat STARTED (a really sent first
+    # message); the pending t3 does not count anywhere.
+    assert st["inInbox"] == 2 and st["chatting"] == 2 and st["completed"] == 1 and st["activeChats"] == 1
     assert st["replied"] == 2 and st["repliesReceived"] == 2
-    assert st["chatting"] == 2  # only really sent first messages count
+    assert st["completed"] <= st["replied"] <= st["chatting"] <= st["inInbox"]  # each stage a subset
     assert st["messagesSent"] == 2 and st["today"]["messagesSent"] == 2
     assert st["today"]["repliesReceived"] == 2
     assert {e["type"] for e in st["recent"]} >= {"reply", "completed"}
@@ -97,3 +100,30 @@ def test_chat_messages_endpoint_pages_and_light_threads(tmp_path):
     opened = c.get("/chat/threads", params={"recent": 2, "open": "t1", "openLimit": 5}).json()["threads"][0]
     assert len(opened["messages"]) == 5
     assert len(c.get("/chat/threads").json()["threads"][0]["messages"]) == 10  # old behaviour intact
+
+
+def test_recent_activity_is_limited_to_8_and_paged_at_25():
+    from fastapi.testclient import TestClient
+
+    for i in range(40):
+        tid = f"p{i}"
+        db.upsert_chat_thread(tid, "a", f"https://www.facebook.com/p{i}", f"P{i}", "comment", "", status="active")
+        db.save_chat_message(f"cm{i}", tid, "candidate", f"hello {i}", "received",
+                             created_at=f"2026-01-01T00:{i:02d}:00+00:00")
+    st = dashboard_api.compute_stats(db, "a")
+    assert len(st["recent"]) == 8 and st["recentTotal"] == 40
+    app = FastAPI()
+    app.include_router(dashboard_api.build_router(db))
+    c = TestClient(app)
+    p1 = c.get("/dashboard/events", params={"accountId": "a"}).json()
+    assert len(p1["events"]) == 25 and p1["pages"] == 2 and p1["total"] == 40
+    p2 = c.get("/dashboard/events", params={"accountId": "a", "page": 2}).json()
+    assert len(p2["events"]) == 15
+    assert p1["events"][0]["at"] >= p2["events"][-1]["at"]
+
+
+def test_a_posted_comment_counts_as_started_and_funnel_never_inverts():
+    db.upsert_chat_thread("c1", "a", "https://www.facebook.com/c1", "C1", "comment", "", status="commenting")
+    db.upsert_comment_action("c1", account_id="a", state="posted")
+    st = dashboard_api.compute_stats(db, "a")
+    assert st["inInbox"] == 1 and st["chatting"] == 1

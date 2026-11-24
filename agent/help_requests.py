@@ -43,6 +43,13 @@ def raise_help(kind: str, message: str) -> None:
             _PAYLOAD = dict(_CURRENT)
 
 
+def waiting_account() -> str:
+    """Account of the send that is waiting for help ('' when unknown)."""
+    with _LOCK:
+        src = _PAYLOAD or _CURRENT or {}
+        return str(src.get("accountId") or "")
+
+
 def get_help() -> dict | None:
     with _LOCK:
         return dict(_REQUEST) if _REQUEST else None

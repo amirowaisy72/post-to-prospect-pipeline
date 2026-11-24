@@ -15,7 +15,9 @@ export interface Account {
 }
 
 export type SourceType = "group" | "page";
-export type SourceStatus = "joined" | "not-joined";
+/** requested = join request sent, waiting for an admin; following = a page we follow;
+ * questions = the group asks join questions and needs YOUR answers. */
+export type SourceStatus = "joined" | "not-joined" | "requested" | "following" | "questions";
 
 export interface Source {
   id: string;
@@ -101,6 +103,8 @@ export interface Lead {
   firstMessageVersion?: string;
   /** You edited the message by hand: it is never regenerated or overwritten. */
   firstMessageEdited?: boolean;
+  /** Exact link to the comment/post this person was found in ('' = re-sync to get it). */
+  commentUrl?: string;
 }
 
 export type AiProvider = "ollama" | "gemini";
@@ -136,6 +140,17 @@ export interface DatabaseConfig {
   connectionString: string;
 }
 
+export interface OutreachSettings {
+  /** New Messenger chats per day (Facebook's message-request limit is lower than ours). */
+  newChatCap?: number;
+  /** Public comments per day (comment flow). */
+  commentCap?: number;
+  /** Comment flow: the AI drafts, you approve each comment with one click. */
+  commentReview?: boolean;
+  /** Group joins / page follows per day. */
+  joinCap?: number;
+}
+
 export interface Settings {
   provider: AiProvider;
   model: string;
@@ -143,6 +158,8 @@ export interface Settings {
   geminiApiKey: string;
   /** Local chat agent (run-agent.bat) the Inbox talks to. */
   agentUrl: string;
+  /** Outreach limits (optional; see outreachSettings() for defaults). */
+  outreach?: OutreachSettings;
   criteria: LeadCriteria;
   leadRules: LeadRules;
   sourcing: SourcingRules;
@@ -180,7 +197,7 @@ export type InboxSourceType = "comment" | "post";
 
 /** active = the agent chats; done = you closed it; completed = the end
  * goal was reached (the AI never writes to it again). */
-export type ChatThreadStatus = "active" | "done" | "completed";
+export type ChatThreadStatus = "not-started" | "active" | "done" | "completed";
 
 export interface ChatThread {
   id: string;
@@ -201,6 +218,10 @@ export interface ChatThread {
   endGoal?: string;
   status: ChatThreadStatus;
   createdAt: string;
+  /** How this person is reached: a Messenger DM or a public comment. Set when the chat starts. */
+  channel?: "messenger" | "comment";
+  /** Exact link to the comment the person was found from ('' = old record, re-sync). */
+  commentUrl?: string;
 }
 
 export type ChatMessageRole = "agent" | "candidate" | "system";

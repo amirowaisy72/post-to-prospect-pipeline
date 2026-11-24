@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { PriorityBadge } from "@/components/badges";
+import { FbLink } from "@/components/fb-link";
+import { ReachDialog } from "@/components/reach-dialog";
 import { LeadDetailSheet } from "@/components/lead-detail-sheet";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState, PageHeader } from "@/components/page-header";
@@ -16,7 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useT } from "@/lib/i18n";
-import { inboxLeads, isOpenLead, planLeadChats } from "@/lib/leadhunter-service";
+import { inboxLeads, isOpenLead, planMoveToInbox } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { LeadPriority } from "@/lib/types";
 
@@ -35,7 +37,7 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, initiateLeadChats, removeLead, updateChatDefaults } = useStore();
+  const { state, moveLeadsToInbox, removeLead, updateChatDefaults } = useStore();
   const t = useT();
   const [defTopic, setDefTopic] = useState(state.chatDefaults?.topic ?? "");
   const [defGoal, setDefGoal] = useState(state.chatDefaults?.endGoal ?? "");
@@ -46,8 +48,8 @@ function LeadsPage() {
   const defaultsChanged =
     defTopic.trim() !== (state.chatDefaults?.topic ?? "") || defGoal.trim() !== (state.chatDefaults?.endGoal ?? "");
   const { leads, accountId } = useActiveAccountData();
-  const [starting, setStarting] = useState(false);
-  const plan = useMemo(() => planLeadChats(state, accountId), [state, accountId]);
+  const [reach, setReach] = useState<string[] | null>(null);
+  const plan = useMemo(() => planMoveToInbox(state, accountId), [state, accountId]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
   const [tab, setTab] = useState<"open" | "inbox">("open");
   const [q, setQ] = useState("");
@@ -67,31 +69,19 @@ function LeadsPage() {
     );
   }, [pool, priority, q]);
 
-  const initiate = async () => {
-    if (starting || plan.eligible.length === 0) return;
-    const n = plan.eligible.length;
-    const ok = window.confirm(
-      t("Start a chat with {n} lead(s)?", { n }) +
-        "\n\n" +
-        t(
-          "The opening messages go out one by one with human pauses, and never past this account's daily limit. You can press Stop all chatting in the Inbox at any time.",
-        ),
-    );
-    if (!ok) return;
-    setStarting(true);
-    try {
-      const r = await initiateLeadChats();
-      if (r.error) toast.error(r.error);
-      else if (r.queued > 0)
-        toast.success(t("{n} chat(s) queued — see the Inbox. Messages go out one by one.", { n: r.queued }));
-      const notes: string[] = [];
-      if (r.waitingForMessage) notes.push(t("{n} still waiting for their opening message", { n: r.waitingForMessage }));
-      if (r.alreadyChatted) notes.push(t("{n} already had a chat", { n: r.alreadyChatted }));
-      if (r.badLink) notes.push(t("{n} without a usable profile link", { n: r.badLink }));
-      if (notes.length) toast(t("Skipped: {list}.", { list: notes.join(", ") }));
-    } finally {
-      setStarting(false);
+  // Select All: move every open lead to the Inbox as "Not started" (nothing is sent),
+  // then ask which way to reach them.
+  const initiate = () => {
+    if (plan.eligible.length === 0) return;
+    const r = moveLeadsToInbox();
+    if (r.error) {
+      toast.error(r.error);
+      return;
     }
+    if (r.moved === 0) return;
+    toast.success(t("{n} lead(s) moved to the Inbox as Not started. Nothing was sent.", { n: r.moved }));
+    if (r.badLink) toast(t("Skipped: {list}.", { list: t("{n} without a usable profile link", { n: r.badLink }) }));
+    setReach(r.threadIds);
   };
 
   const postLabel = (postId: string) => {
@@ -109,9 +99,9 @@ function LeadsPage() {
           "People you added from AI Analysis. Once a chat starts, the person moves to the Inbox. Each person appears only once across all accounts.",
         )}
         actions={
-          <Button onClick={() => void initiate()} disabled={starting || plan.eligible.length === 0}>
-            <MessageSquarePlus /> {starting ? t("Starting…") : t("Select All To Initiate Chat")}
-            {plan.eligible.length > 0 && !starting ? ` (${plan.eligible.length})` : ""}
+          <Button onClick={() => initiate()} disabled={plan.eligible.length === 0}>
+            <MessageSquarePlus /> {t("Select All To Initiate Chat")}
+            {plan.eligible.length > 0 ? ` (${plan.eligible.length})` : ""}
           </Button>
         }
       />
@@ -270,6 +260,7 @@ function LeadsPage() {
                         ) : (
                           post.title
                         )}
+                        <FbLink url={l.commentUrl} fallbackUrl={post.url} label={t("Open the comment")} />
                       </TableCell>
                       <TableCell>
                         {inbox ? (
@@ -311,6 +302,7 @@ function LeadsPage() {
       <p className="mt-2 text-xs text-muted-foreground">{t("Click a row to see the full reason and quoted comment.")}</p>
 
       <LeadDetailSheet leadId={openId} onClose={() => setOpenId(null)} />
+      <ReachDialog open={reach !== null} threadIds={reach ?? []} onClose={() => setReach(null)} />
     </>
   );
 }

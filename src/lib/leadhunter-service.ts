@@ -900,10 +900,17 @@ export function firstMessageIsStale(lead: Lead): boolean {
 export function markStaleFirstMessages(
   state: AppState,
   accountId: string,
+  /** Leads that are already in the Inbox as "Not started" are checked too. */
+  alsoLeadIds: string[] = [],
 ): { state: AppState; count: number; ids: string[] } {
   const ids = new Set(
     state.leads
-      .filter((l) => l.accountId === accountId && isOpenLead(state, l) && firstMessageIsStale(l))
+      .filter(
+        (l) =>
+          l.accountId === accountId &&
+          (isOpenLead(state, l) || alsoLeadIds.includes(l.id)) &&
+          firstMessageIsStale(l),
+      )
       .map((l) => l.id),
   );
   if (ids.size === 0) return { state, count: 0, ids: [] };
@@ -947,6 +954,131 @@ export function planLeadChats(state: AppState, accountId: string): LeadChatPlan 
     plan.eligible.push(lead);
   }
   return plan;
+}
+
+/** Outreach limits with their defaults. */
+export function outreachSettings(s: { outreach?: import("./types").OutreachSettings }): Required<import("./types").OutreachSettings> {
+  const o = s.outreach ?? {};
+  return {
+    newChatCap: o.newChatCap ?? 12,
+    commentCap: o.commentCap ?? 15,
+    commentReview: o.commentReview ?? true,
+    joinCap: o.joinCap ?? 5,
+  };
+}
+
+export interface MoveToInboxPlan {
+  eligible: Lead[];
+  alreadyInInbox: number;
+  badLink: number;
+}
+
+/** Which leads can be moved to the Inbox (as "Not started")? */
+export function planMoveToInbox(state: AppState, accountId: string, onlyIds?: string[]): MoveToInboxPlan {
+  const plan: MoveToInboxPlan = { eligible: [], alreadyInInbox: 0, badLink: 0 };
+  for (const lead of state.leads) {
+    if (lead.accountId !== accountId) continue;
+    if (onlyIds && !onlyIds.includes(lead.id)) continue;
+    if (lead.status === "rejected" || lead.status === "completed") continue;
+    if (leadHasChat(state, lead)) {
+      plan.alreadyInInbox += 1;
+      continue;
+    }
+    if (!isFacebookProfileUrl(lead.profileUrl.trim())) {
+      plan.badLink += 1;
+      continue;
+    }
+    plan.eligible.push(lead);
+  }
+  return plan;
+}
+
+/** Move leads to the Inbox as "Not started" chats. NOTHING is sent: you pick
+ * a way afterwards ("Send first message" or "Let them message first"). */
+export function moveLeadsToInbox(
+  state: AppState,
+  accountId: string,
+  leads: Lead[],
+  newId: (prefix: string) => string,
+  now: string,
+): { state: AppState; threadIds: string[] } {
+  let next = state;
+  const threadIds: string[] = [];
+  for (const lead of leads) {
+    if (!state.accounts.some((a) => a.id === accountId) || leadHasChat(next, lead)) continue;
+    const instr = effectiveInstructions(state, lead);
+    const thread: ChatThread = {
+      id: newId("thread"),
+      accountId,
+      profileUrl: lead.profileUrl,
+      profileName: lead.name,
+      sourceType: lead.quoteWhere === "post" ? "post" : "comment",
+      sourceText: lead.quotedComment,
+      sourceUrl: lead.sourcePostUrl ?? "",
+      shortlistNote: lead.category ?? "",
+      ...(instr.topic ? { topic: instr.topic } : {}),
+      ...(instr.endGoal ? { endGoal: instr.endGoal } : {}),
+      ...(lead.commentUrl ? { commentUrl: lead.commentUrl } : {}),
+      status: "not-started",
+      createdAt: now,
+    };
+    next = { ...next, threads: [thread, ...next.threads] };
+    threadIds.push(thread.id);
+  }
+  return { state: next, threadIds };
+}
+
+/** The lead behind a chat (same account + profile link). */
+export function leadForThread(state: AppState, thread: ChatThread): Lead | undefined {
+  return state.leads.find((l) => l.accountId === thread.accountId && sameUrl(l.profileUrl, thread.profileUrl));
+}
+
+/** "Not started" -> started by the chosen way. Adds the first message (Messenger)
+ * or just flips the status (comment flow: the agent writes the comment). */
+export function startNotStartedChats(
+  state: AppState,
+  threadIds: string[],
+  way: "messenger" | "comment",
+  newId: (prefix: string) => string,
+  now: string,
+): { state: AppState; started: { thread: ChatThread; messageId: string; lead: Lead | undefined }[] } {
+  let next = state;
+  const started: { thread: ChatThread; messageId: string; lead: Lead | undefined }[] = [];
+  for (const id of threadIds) {
+    const thread = next.threads.find((t) => t.id === id);
+    if (!thread || thread.status !== "not-started") continue;
+    const lead = leadForThread(next, thread);
+    const messageId = newId("msg");
+    const updated: ChatThread = { ...thread, status: "active", channel: way };
+    next = { ...next, threads: next.threads.map((t) => (t.id === id ? updated : t)) };
+    if (way === "messenger") {
+      const text = (lead?.firstMessage ?? "").trim() || composeFirstMessage(next.chatScript, updated);
+      const msg: ChatMessage = {
+        id: messageId,
+        threadId: id,
+        role: "agent",
+        text,
+        createdAt: now,
+        delivery: "pending-messenger",
+      };
+      next = { ...next, chatMessages: [msg, ...next.chatMessages] };
+    }
+    started.push({ thread: updated, messageId, lead });
+  }
+  return { state: next, started };
+}
+
+/** Put a thread back to "Not started" (the agent could not start it): no message stays behind. */
+export function revertToNotStarted(state: AppState, threadId: string): AppState {
+  return {
+    ...state,
+    threads: state.threads.map((t) => {
+      if (t.id !== threadId) return t;
+      const { channel: _c, ...rest } = t;
+      return { ...rest, status: "not-started" as const };
+    }),
+    chatMessages: state.chatMessages.filter((m) => m.threadId !== threadId || m.delivery === "sent"),
+  };
 }
 
 export interface StartedLeadChat {
@@ -1184,6 +1316,14 @@ export function validateSettings(input: Settings): Result<Settings> {
       ok: false,
       error: "The gentle age must be lower than or equal to the full-match age.",
     };
+  for (const [key, label] of [
+    ["newChatCap", "New chats per day"],
+    ["commentCap", "Comments per day"],
+    ["joinCap", "Joins / follows per day"],
+  ] as const) {
+    const v = s.outreach?.[key];
+    if (v !== undefined && !isWhole(v, 0)) return { ok: false, error: `${label} must be a whole number, 0 or more.` };
+  }
   if (!isWhole(s.sourcing.minComments, 0))
     return { ok: false, error: "Min comments must be a whole number, 0 or more." };
   if (!isWhole(s.sourcing.minMembers, 0))
@@ -1366,7 +1506,10 @@ export function createChatThread(
     }
   }
   const existing = state.threads.find(
-    (t) => t.accountId === accountId && sameUrl(t.profileUrl, profileUrl) && t.status === "active",
+    (t) =>
+      t.accountId === accountId &&
+      sameUrl(t.profileUrl, profileUrl) &&
+      (t.status === "active" || t.status === "not-started"),
   );
   if (existing) {
     return { ok: false, error: `There is already an active chat with ${existing.profileName}.` };
@@ -1666,6 +1809,23 @@ export interface LiveChatThread {
   /** Reply queue on the agent: pending / drafting / ready (null = none waiting). */
   replyState?: string | null;
   waitingSince?: string | null;
+  /** messenger = a DM; comment = reached through a public comment. */
+  channel?: "messenger" | "comment";
+  /** Sent, but its Messenger link is not visible yet (recovered in the background). */
+  linkPending?: boolean;
+  /** Timeline lines: "Commented on post 10:15", "Reply received" ... */
+  events?: { id: string; kind: string; text: string; createdAt: string }[];
+  /** The comment flow state of this chat (null for a plain Messenger chat). */
+  comment?: {
+    state: string;
+    draft: string;
+    postedText: string;
+    review: boolean;
+    commentUrl: string;
+    postUrl: string;
+    lastError: string;
+    commentedAt: string | null;
+  } | null;
   messages: {
     id: string;
     role: ChatMessageRole;
@@ -1803,6 +1963,13 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
   // The agent declares a chat Completed when the person did what your
   // end goal asks: the chat and its lead become Completed here too.
   let result: AppState = changed ? { ...state, chatMessages: [...next.values()] } : state;
+  // How the person is reached (a comment can turn into a Messenger chat when they write first).
+  for (const thread of live) {
+    const t = result.threads.find((x) => x.id === thread.threadId);
+    if (t && thread.channel && t.channel !== thread.channel && t.status !== "not-started") {
+      result = { ...result, threads: result.threads.map((x) => (x.id === t.id ? { ...x, channel: thread.channel as "messenger" | "comment" } : x)) };
+    }
+  }
   for (const thread of live) {
     const t = result.threads.find((x) => x.id === thread.threadId);
     if (t && thread.status === "completed" && t.status !== "completed") {

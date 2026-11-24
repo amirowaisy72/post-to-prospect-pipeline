@@ -43,6 +43,16 @@ __all__ = [
     "save_chat_message",
     "list_chat_messages",
     "count_agent_sent_on",
+    "add_chat_event",
+    "list_chat_events",
+    "count_new_chats_on",
+    "get_setting",
+    "set_setting",
+    "upsert_comment_action",
+    "get_comment_action",
+    "list_comment_actions",
+    "count_comments_on",
+    "set_source_fields",
     "enqueue_reply",
     "claim_next_reply",
     "finish_draft",
@@ -96,7 +106,9 @@ CREATE TABLE IF NOT EXISTS comments (
     text TEXT NOT NULL DEFAULT '',
     posted_at TEXT,
     posted_at_label TEXT NOT NULL DEFAULT '',
-    position INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL DEFAULT 0,
+    fb_comment_id TEXT NOT NULL DEFAULT '',
+    permalink TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS replies (
     id TEXT PRIMARY KEY,
@@ -106,7 +118,9 @@ CREATE TABLE IF NOT EXISTS replies (
     text TEXT NOT NULL DEFAULT '',
     posted_at TEXT,
     posted_at_label TEXT NOT NULL DEFAULT '',
-    position INTEGER NOT NULL DEFAULT 0
+    position INTEGER NOT NULL DEFAULT 0,
+    fb_comment_id TEXT NOT NULL DEFAULT '',
+    permalink TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
@@ -178,6 +192,45 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_thread_id
     ON chat_messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_chat_threads_account_id
     ON chat_threads (account_id);
+-- Round 2: timeline lines shown inside a chat ("Commented on post 10:15").
+CREATE TABLE IF NOT EXISTS chat_events (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'info',
+    text TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_events_thread ON chat_events (thread_id);
+-- Round 2: the comment flow (reach a lead by commenting under their comment).
+CREATE TABLE IF NOT EXISTS comment_actions (
+    thread_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT '',
+    comment_url TEXT NOT NULL DEFAULT '',
+    post_url TEXT NOT NULL DEFAULT '',
+    profile_url TEXT NOT NULL DEFAULT '',
+    profile_name TEXT NOT NULL DEFAULT '',
+    their_text TEXT NOT NULL DEFAULT '',
+    source_type TEXT NOT NULL DEFAULT 'comment',
+    topic TEXT NOT NULL DEFAULT '',
+    end_goal TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'queued',
+    draft TEXT NOT NULL DEFAULT '',
+    posted_text TEXT NOT NULL DEFAULT '',
+    review INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    commented_at TEXT,
+    last_checked_at TEXT,
+    followup_at TEXT,
+    seen_replies INTEGER NOT NULL DEFAULT 0,
+    seen_reactions INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -213,6 +266,29 @@ def init_db(path=None) -> Path:
             conn.execute("ALTER TABLE chat_threads ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
         if "end_goal" not in tcols:
             conn.execute("ALTER TABLE chat_threads ADD COLUMN end_goal TEXT NOT NULL DEFAULT ''")
+        for table in ("comments", "replies"):
+            ccols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if "fb_comment_id" not in ccols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN fb_comment_id TEXT NOT NULL DEFAULT ''")
+            if "permalink" not in ccols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN permalink TEXT NOT NULL DEFAULT ''")
+        for col, ddl in (
+            ("channel", "TEXT NOT NULL DEFAULT 'messenger'"),
+            ("link_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("first_sent_at", "TEXT"),
+        ):
+            if col not in tcols:
+                conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
+        scols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
+        for col, ddl in (
+            ("join_state", "TEXT NOT NULL DEFAULT ''"),
+            ("join_questions", "TEXT NOT NULL DEFAULT ''"),
+            ("join_answers", "TEXT NOT NULL DEFAULT ''"),
+            ("join_requested_at", "TEXT"),
+            ("join_checked_at", "TEXT"),
+        ):
+            if col not in scols:
+                conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
         # A draft that was being written when the agent stopped starts over.
         conn.execute("UPDATE chat_reply_queue SET state='pending' WHERE state='drafting'")
     return _DB_PATH
@@ -343,6 +419,18 @@ def known_post_url(url) -> bool:
     return row is not None
 
 
+def comment_permalink(post_url, comment_id, reply_id=None) -> str:
+    """Exact Facebook link of one comment (or reply) on a post, or ''
+    when the comment id was not captured (old record: re-sync)."""
+    if not post_url or not (comment_id or reply_id):
+        return ""
+    base = post_url.split("#")[0]
+    sep = "&" if "?" in base else "?"
+    if reply_id:
+        return f"{base}{sep}comment_id={comment_id or reply_id}&reply_comment_id={reply_id}"
+    return f"{base}{sep}comment_id={comment_id}"
+
+
 def save_post(post_dict, last_synced_at=None):
     """Save a post (plus its comments and replies) and return its id.
 
@@ -406,8 +494,8 @@ def save_post(post_dict, last_synced_at=None):
             comment_id = _new_id()
             conn.execute(
                 "INSERT INTO comments (id, post_id, author_name, author_url, "
-                "text, posted_at, posted_at_label, position) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "text, posted_at, posted_at_label, position, fb_comment_id, permalink) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     comment_id,
                     post_id,
@@ -417,13 +505,16 @@ def save_post(post_dict, last_synced_at=None):
                     comment.get("posted_at"),
                     comment.get("posted_at_label", ""),
                     c_pos,
+                    comment.get("fb_comment_id") or "",
+                    comment_permalink(post_url, comment.get("fb_comment_id")),
                 ),
             )
             for r_pos, reply in enumerate(comment.get("replies") or []):
                 conn.execute(
                     "INSERT INTO replies (id, comment_id, author_name, "
-                    "author_url, text, posted_at, posted_at_label, position) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "author_url, text, posted_at, posted_at_label, position, "
+                    "fb_comment_id, permalink) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         _new_id(),
                         comment_id,
@@ -433,6 +524,12 @@ def save_post(post_dict, last_synced_at=None):
                         reply.get("posted_at"),
                         reply.get("posted_at_label", ""),
                         r_pos,
+                        reply.get("fb_comment_id") or "",
+                        comment_permalink(
+                            post_url,
+                            reply.get("fb_parent_comment_id") or comment.get("fb_comment_id"),
+                            reply.get("fb_comment_id"),
+                        ),
                     ),
                 )
     return post_id
@@ -575,6 +672,9 @@ def set_chat_thread(thread_id, **fields):
         "last_error",
         "topic",
         "end_goal",
+        "channel",
+        "link_pending",
+        "first_sent_at",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -594,6 +694,8 @@ def delete_chat_thread(thread_id):
     with _connect() as conn:
         conn.execute("DELETE FROM chat_messages WHERE thread_id=?", (thread_id,))
         conn.execute("DELETE FROM chat_reply_queue WHERE thread_id=?", (thread_id,))
+        conn.execute("DELETE FROM chat_events WHERE thread_id=?", (thread_id,))
+        conn.execute("DELETE FROM comment_actions WHERE thread_id=?", (thread_id,))
         cur = conn.execute("DELETE FROM chat_threads WHERE id=?", (thread_id,))
         return cur.rowcount > 0
 
@@ -629,6 +731,119 @@ def list_chat_messages(thread_id):
             (thread_id,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def add_chat_event(thread_id, kind, text, created_at=None):
+    """One timeline line of a chat (system line, not a message)."""
+    from datetime import datetime, timezone
+
+    created_at = created_at or datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO chat_events (id, thread_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?)",
+            (_new_id(), thread_id, kind, text or "", created_at),
+        )
+
+
+def list_chat_events(thread_id):
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM chat_events WHERE thread_id=? ORDER BY created_at", (thread_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_new_chats_on(account_id, date_iso):
+    """Chats whose FIRST message was sent on this UTC date (new-chat cap)."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM chat_threads WHERE account_id=? "
+            "AND channel='messenger' AND substr(first_sent_at, 1, 10)=?",
+            (account_id or "", date_iso),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def get_setting(key, default=""):
+    with _connect() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
+
+
+_COMMENT_FIELDS = {
+    "account_id", "comment_url", "post_url", "profile_url", "profile_name", "their_text",
+    "source_type", "topic", "end_goal", "state", "draft", "posted_text", "review",
+    "attempts", "last_error", "commented_at", "last_checked_at", "followup_at",
+    "seen_replies", "seen_reactions",
+}
+
+
+def upsert_comment_action(thread_id, **fields):
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
+    data = {k: v for k, v in fields.items() if k in _COMMENT_FIELDS}
+    with _connect() as conn:
+        row = conn.execute("SELECT 1 FROM comment_actions WHERE thread_id=?", (thread_id,)).fetchone()
+        if row is None:
+            data.setdefault("state", "queued")
+            cols = ["thread_id", "created_at", "updated_at", *data]
+            vals = [thread_id, now, now, *data.values()]
+            conn.execute(
+                f"INSERT INTO comment_actions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                vals,
+            )
+        elif data:
+            data["updated_at"] = now
+            conn.execute(
+                f"UPDATE comment_actions SET {', '.join(k + '=?' for k in data)} WHERE thread_id=?",
+                (*data.values(), thread_id),
+            )
+
+
+def get_comment_action(thread_id):
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM comment_actions WHERE thread_id=?", (thread_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_comment_actions(states=None):
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM comment_actions ORDER BY created_at").fetchall()
+    out = [dict(r) for r in rows]
+    if states:
+        out = [r for r in out if r["state"] in states]
+    return out
+
+
+def count_comments_on(account_id, date_iso):
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM comment_actions WHERE account_id=? AND substr(commented_at, 1, 10)=?",
+            (account_id or "", date_iso),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def set_source_fields(source_id, **fields):
+    allowed = {"status", "join_state", "join_questions", "join_answers", "join_requested_at", "join_checked_at"}
+    data = {k: v for k, v in fields.items() if k in allowed}
+    if not data:
+        return
+    with _connect() as conn:
+        conn.execute(
+            f"UPDATE sources SET {', '.join(k + '=?' for k in data)} WHERE id=?",
+            (*data.values(), source_id),
+        )
 
 
 def count_agent_sent_on(account_id, date_iso):

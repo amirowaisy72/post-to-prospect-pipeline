@@ -42,6 +42,8 @@ export interface AnalysisMatchReference {
   sourceName: string;
   postUrl: string;
   postTitle: string;
+  /** Exact link of the quoted comment/post ('' for old records). */
+  commentUrl?: string;
 }
 
 export interface AnalysisMatch {
@@ -58,6 +60,8 @@ export interface AnalysisMatch {
   postId: string;
   postUrl: string;
   postTitle: string;
+  /** Exact link of the comment/post behind this match ('' for old records: re-sync). */
+  commentUrl?: string;
   lastActiveAt: string | null;
   activityCount: number;
   /** Category tag from the query's training (e.g. "beginner"). */
@@ -208,7 +212,7 @@ export const overlapAnalysis = (
   body: { accountId: string; sourceIds: string[]; criteria: string; excludeUrls: string[] },
 ) => call<Overlap>(url, "/analysis/overlap", post(body), 90000);
 
-export const startAnalysis = (url: string, body: StartAnalysis) =>
+export const startAnalysis = (url: string, body: StartAnalysis & { stopAt?: number }) =>
   call<{ id: string }>(url, "/analysis/start", post(body));
 
 export const listAnalyses = (url: string, accountId: string) =>

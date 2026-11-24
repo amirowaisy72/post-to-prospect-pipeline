@@ -37,6 +37,7 @@ export function toLead(m: AnalysisMatch, accountId: string): Lead {
     quoteWhere: m.where === "post" ? "post" : "comment",
     contextText: (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
     firstMessageState: "pending",
+    ...((m.commentUrl || m.reference?.commentUrl) ? { commentUrl: (m.commentUrl || m.reference?.commentUrl) as string } : {}),
   };
 }
 

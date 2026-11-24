@@ -28,6 +28,10 @@ import {
   chatForget,
   chatInstructions,
   chatStartBatch,
+  chatLimits,
+  commentApprove,
+  commentReject,
+  commentStartBatch,
   chatHealth,
   chatMessagesPage,
   chatStart,
@@ -38,9 +42,12 @@ import {
 import type {
   AgentReloadResult,
   AgentStatus,
+  ChatLimits,
   ChatResult,
+  CommentStartItem,
   SessionCheckResult,
 } from "./chat-client";
+import type { LiveChatThread } from "./leadhunter-service";
 import * as svc from "./leadhunter-service";
 import { createDefaultSettings, createSeedState } from "./seed";
 import type {
@@ -86,16 +93,28 @@ interface StoreValue {
   runAnalysis: (postIds: string[]) => svc.AnalysisResult;
   saveLeads: (leads: Lead[], postCount: number) => void;
   setLeadStatus: (leadId: string, status: LeadStatus) => void;
-  /** "Select All To Initiate Chat": start a chat with every lead that
-   * has none yet. The agent sends the opening messages one at a
-   * time with human pauses, inside the daily limit. */
-  initiateLeadChats: () => Promise<{
-    queued: number;
-    waitingForMessage: number;
-    alreadyChatted: number;
+  /** Move leads (all open ones, or the given ones) to the Inbox as "Not started" chats.
+   * NOTHING is sent. Pick a way afterwards with startChats(). */
+  moveLeadsToInbox: (leadIds?: string[]) => {
+    moved: number;
+    threadIds: string[];
+    alreadyInInbox: number;
     badLink: number;
     error?: string;
-  }>;
+  };
+  /** Start "Not started" chats the chosen way: a first Messenger message, or a comment
+   * under the person's comment (they message us first). */
+  startChats: (
+    threadIds: string[],
+    way: "messenger" | "comment",
+  ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; error?: string }>;
+  /** Live per-chat info from the agent (not saved): timeline, comment flow, link recovery. */
+  liveInfo: Record<string, LiveInfo>;
+  /** New chats paused? (Facebook's message-request limit) - for the banner. */
+  limits: ChatLimits | null;
+  /** Comment flow review mode: approve or reject the AI's drafted comment. */
+  approveComment: (threadId: string, text?: string) => Promise<boolean>;
+  rejectComment: (threadId: string) => Promise<boolean>;
   /** Remove a wrongly picked lead from Leads (only when no chat exists). */
   removeLead: (leadId: string) => boolean;
   /** Default chat instructions for NEW chats pushed from Leads. */
@@ -174,6 +193,13 @@ interface StoreValue {
   refreshAgentLogs: () => Promise<ChatResult<{ lines: string[] }>>;
 }
 
+export interface LiveInfo {
+  channel: "messenger" | "comment";
+  linkPending: boolean;
+  events: { id: string; kind: string; text: string; createdAt: string }[];
+  comment: LiveChatThread["comment"] | null;
+}
+
 const StoreContext = createContext<StoreValue | null>(null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
@@ -185,6 +211,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [replyQueue, setReplyQueue] = useState<
     Record<string, { state: string; waitingSince: string | null }>
   >({});
+  const [liveInfo, setLiveInfo] = useState<Record<string, LiveInfo>>({});
+  const [limits, setLimits] = useState<ChatLimits | null>(null);
 
   // Opening messages for new leads are written by the LOCAL model
   // (Ollama via the agent), one lead at a time so the PC never
@@ -488,87 +516,155 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState((s) => svc.addLeads(s, leads, activeId, postCount, nowIso()).state);
         window.setTimeout(() => void writeFirstMessages(), 0);
       },
-      initiateLeadChats: async () => {
+      moveLeadsToInbox: (leadIds) => {
         const s = stateRef.current;
         const accountId = s.activeAccountId;
-        const account = s.accounts.find((a) => a.id === accountId);
-        const empty = { queued: 0, waitingForMessage: 0, alreadyChatted: 0, badLink: 0 };
-        if (!account) return { ...empty, error: "Create an account first." };
-        // Opening messages written by an older prompt (and not edited by
-        // you) are rewritten NOW, with the current prompt, before anything goes out.
-        const stale = svc.markStaleFirstMessages(s, accountId);
-        if (stale.count > 0) {
-          toast(tr("Refreshing {n} opening message(s) with the latest prompt…", { n: stale.count }));
-          stateRef.current = stale.state;
-          setState(stale.state);
-          await writeFirstMessages();
-          // The rewritten messages reach stateRef on the next render: wait for
-          // them (at most ~3 s; an agent that is down leaves them pending).
-          const waitingFor = new Set(stale.ids);
-          for (
-            let i = 0;
-            i < 60 &&
-            stateRef.current.leads.some((l) => waitingFor.has(l.id) && l.firstMessageState === "pending");
-            i++
-          )
-            await new Promise((res) => window.setTimeout(res, 50));
-        }
-        const fresh = stateRef.current;
-        const plan = svc.planLeadChats(fresh, accountId);
-        const counts = {
-          waitingForMessage: plan.waitingForMessage,
-          alreadyChatted: plan.alreadyChatted,
-          badLink: plan.badLink,
-        };
-        if (plan.eligible.length === 0) return { queued: 0, ...counts };
-        const cap = svc.dailyChatLimit(account, nowIso());
-        if (cap <= 0) {
-          return {
-            queued: 0,
-            ...counts,
-            error: "This account is too new to send messages yet (daily limit is 0).",
-          };
-        }
-        const made = svc.createLeadChats(fresh, accountId, plan.eligible, newId, nowIso());
-        if (made.started.length === 0) return { queued: 0, ...counts };
+        const empty = { moved: 0, threadIds: [] as string[], alreadyInInbox: 0, badLink: 0 };
+        if (!s.accounts.some((a) => a.id === accountId)) return { ...empty, error: "Create an account first." };
+        const plan = svc.planMoveToInbox(s, accountId, leadIds);
+        if (plan.eligible.length === 0) return { ...empty, alreadyInInbox: plan.alreadyInInbox, badLink: plan.badLink };
+        const made = svc.moveLeadsToInbox(s, accountId, plan.eligible, newId, nowIso());
+        stateRef.current = made.state;
         setState(made.state);
-        const r = await chatStartBatch(
-          s.settings.agentUrl,
-          made.started.map(({ thread, messageId, lead }) => ({
+        return { moved: made.threadIds.length, threadIds: made.threadIds, alreadyInInbox: plan.alreadyInInbox, badLink: plan.badLink };
+      },
+      startChats: async (threadIds, way) => {
+        const s0 = stateRef.current;
+        const accountId = s0.activeAccountId;
+        const account = s0.accounts.find((a) => a.id === accountId);
+        const none = { queued: 0, rejected: 0, notJoined: 0, noLink: 0 };
+        if (!account) return { ...none, error: "Create an account first." };
+        const ids = threadIds.filter((id) => s0.threads.find((t) => t.id === id)?.status === "not-started");
+        if (ids.length === 0) return none;
+        const out = svc.outreachSettings(s0.settings);
+        const leadIdsOf = (st: AppState) =>
+          ids
+            .map((id) => st.threads.find((t) => t.id === id))
+            .map((t) => (t ? svc.leadForThread(st, t)?.id : undefined))
+            .filter((x): x is string => !!x);
+        if (way === "messenger") {
+          const cap = svc.dailyChatLimit(account, nowIso());
+          if (cap <= 0)
+            return { ...none, error: "This account is too new to send messages yet (daily limit is 0)." };
+          // An opening message written by an older prompt (and not edited by you) is
+          // rewritten NOW with the current prompt, just before sending.
+          const stale = svc.markStaleFirstMessages(s0, accountId, leadIdsOf(s0));
+          if (stale.count > 0) {
+            toast(tr("Refreshing {n} opening message(s) with the latest prompt…", { n: stale.count }));
+            stateRef.current = stale.state;
+            setState(stale.state);
+            await writeFirstMessages();
+            const waitingFor = new Set(stale.ids);
+            for (
+              let i = 0;
+              i < 60 &&
+              stateRef.current.leads.some((l) => waitingFor.has(l.id) && l.firstMessageState === "pending");
+              i++
+            )
+              await new Promise((res) => window.setTimeout(res, 50));
+          }
+          const fresh = stateRef.current;
+          const made = svc.startNotStartedChats(fresh, ids, "messenger", newId, nowIso());
+          if (made.started.length === 0) return none;
+          stateRef.current = made.state;
+          setState(made.state);
+          const r = await chatStartBatch(
+            s0.settings.agentUrl,
+            made.started.map(({ thread, messageId }) => ({
+              accountId,
+              threadId: thread.id,
+              messageId,
+              profileUrl: thread.profileUrl,
+              profileName: thread.profileName,
+              sourceType: thread.sourceType,
+              sourceText: thread.sourceText,
+              firstMessage: made.state.chatMessages.find((m) => m.id === messageId)?.text ?? "",
+              topic: thread.topic ?? "",
+              endGoal: thread.endGoal ?? "",
+              dailyCap: cap,
+              newChatCap: out.newChatCap,
+            })),
+          );
+          const revert = (which: Set<string>) =>
+            setState((prev) => {
+              let st = prev;
+              for (const id of which) st = svc.revertToNotStarted(st, id);
+              return st;
+            });
+          if (!r.ok) {
+            revert(new Set(made.started.map((x) => x.thread.id)));
+            return { ...none, error: r.error };
+          }
+          const rejected = new Set(r.value.rejected.map((x) => x.threadId));
+          if (rejected.size > 0) revert(rejected);
+          void value.sendChatWatch();
+          return { ...none, queued: r.value.queued, rejected: rejected.size };
+        }
+        // --- comment flow: needs the exact comment link and a joined group ---
+        const items: CommentStartItem[] = [];
+        let noLink = 0;
+        for (const id of ids) {
+          const t = s0.threads.find((x) => x.id === id);
+          if (!t) continue;
+          const lead = svc.leadForThread(s0, t);
+          const commentUrl = t.commentUrl || lead?.commentUrl || "";
+          const postUrl = lead?.sourcePostUrl || t.sourceUrl || "";
+          if (!commentUrl && !postUrl) {
+            noLink += 1;
+            continue;
+          }
+          items.push({
+            threadId: t.id,
             accountId,
-            threadId: thread.id,
-            messageId,
-            profileUrl: thread.profileUrl,
-            profileName: thread.profileName,
-            sourceType: thread.sourceType,
-            sourceText: thread.sourceText,
-            firstMessage: lead.firstMessage ?? "",
-            dailyCap: cap,
-          })),
-        );
+            profileUrl: t.profileUrl,
+            profileName: t.profileName,
+            commentUrl,
+            postUrl,
+            sourceType: t.sourceType,
+            sourceText: t.sourceText,
+            topic: t.topic ?? "",
+            endGoal: t.endGoal ?? "",
+          });
+        }
+        if (items.length === 0) return { ...none, noLink };
+        const r = await commentStartBatch(s0.settings.agentUrl, items, {
+          review: out.commentReview,
+          commentCap: out.commentCap,
+        });
+        if (!r.ok) return { ...none, noLink, error: r.error };
+        const rejected = r.value.rejected;
+        const rejectedIds = new Set(rejected.map((x) => x.threadId));
+        const accepted = items.map((i) => i.threadId).filter((id) => !rejectedIds.has(id));
+        if (accepted.length > 0) {
+          const made = svc.startNotStartedChats(stateRef.current, accepted, "comment", newId, nowIso());
+          stateRef.current = made.state;
+          setState(made.state);
+        }
+        return {
+          queued: r.value.queued,
+          rejected: rejected.length,
+          notJoined: rejected.filter((x) => /not joined/i.test(x.reason)).length,
+          noLink: noLink + rejected.filter((x) => /re-sync/i.test(x.reason)).length,
+        };
+      },
+      liveInfo,
+      limits,
+      approveComment: async (threadId, text) => {
+        const r = await commentApprove(stateRef.current.settings.agentUrl, threadId, text);
         if (!r.ok) {
-          // Agent down: the chats stay in the Inbox as drafts you can send later.
-          setState((prev) => ({
-            ...prev,
-            chatMessages: prev.chatMessages.map((m) =>
-              made.started.some((x) => x.messageId === m.id) ? { ...m, delivery: "in-app" } : m,
-            ),
-          }));
-          return { queued: 0, ...counts, error: r.error };
+          toast.error(tr("Could not approve: {error}", { error: r.error }));
+          return false;
         }
-        const rejected = new Set(r.value.rejected.map((x) => x.threadId));
-        if (rejected.size > 0) {
-          setState((prev) => ({
-            ...prev,
-            chatMessages: prev.chatMessages.map((m) =>
-              made.started.some((x) => x.messageId === m.id && rejected.has(x.thread.id))
-                ? { ...m, delivery: "in-app" }
-                : m,
-            ),
-          }));
+        toast.success(tr("Comment approved — it will be posted soon"));
+        return true;
+      },
+      rejectComment: async (threadId) => {
+        const r = await commentReject(stateRef.current.settings.agentUrl, threadId);
+        if (!r.ok) {
+          toast.error(tr("Could not reject: {error}", { error: r.error }));
+          return false;
         }
-        void value.sendChatWatch(); // so replies are answered
-        return { queued: r.value.queued, ...counts };
+        return true;
       },
       removeLead: (leadId) => {
         const s = stateRef.current;
@@ -741,11 +837,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           ...(openThreadId ? { openThreadId } : {}),
         });
         if (threads.ok) {
+          // They wrote to us first after our comment: the chat becomes a normal Messenger
+          // chat, so the reply watcher has to learn about it.
+          const turned = threads.value.threads.some(
+            (t) =>
+              t.channel === "messenger" &&
+              stateRef.current.threads.find((x) => x.id === t.threadId)?.channel === "comment",
+          );
           setState((prev) => svc.mergeLiveThreads(prev, threads.value.threads));
+          if (turned) window.setTimeout(() => void value.sendChatWatch(), 0);
           const q: Record<string, { state: string; waitingSince: string | null }> = {};
-          for (const t of threads.value.threads)
+          const info: Record<string, LiveInfo> = {};
+          for (const t of threads.value.threads) {
             if (t.replyState) q[t.threadId] = { state: t.replyState, waitingSince: t.waitingSince ?? null };
+            info[t.threadId] = {
+              channel: t.channel ?? "messenger",
+              linkPending: !!t.linkPending,
+              events: t.events ?? [],
+              comment: t.comment ?? null,
+            };
+          }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
+          setLiveInfo((prev) => (JSON.stringify(prev) === JSON.stringify(info) ? prev : info));
+          const lim = await chatLimits(s.settings.agentUrl, s.activeAccountId);
+          if (lim.ok) setLimits((prev) => (JSON.stringify(prev) === JSON.stringify(lim.value) ? prev : lim.value));
         }
         return { online: true, watching: threads.ok ? threads.value.watching : health.value.watching };
       },
@@ -756,7 +871,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!accountId || !account) return false;
         const active = svc
           .threadsForAccount(s, accountId)
-          .filter((t) => t.status === "active");
+          // a chat reached through a public comment is watched by the comment monitor
+          // until the person writes first (then its channel becomes messenger)
+          .filter((t) => t.status === "active" && t.channel !== "comment");
         if (active.length === 0) return true; // nothing to watch
         const r = await chatWatch(s.settings.agentUrl, {
           accountId,
@@ -819,7 +936,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       unwatchAgent: () => agentUnwatch(stateRef.current.settings.agentUrl),
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
-  }, [state, hydrated, apply, replyQueue]);
+  }, [state, hydrated, apply, replyQueue, liveInfo, limits]);
 
   // After a reload: finish any opening messages still pending.
   useEffect(() => {

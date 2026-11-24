@@ -11,10 +11,13 @@ export interface AgentSource {
   type: "group" | "page";
   url: string;
   memberCount: number | null;
-  status: "joined" | "not-joined";
+  /** requested = join request sent (waiting for an admin); questions = needs YOUR answers. */
+  status: "joined" | "not-joined" | "requested" | "following" | "questions";
   accountId: string;
   lastScrapedAt: string | null;
   postCount: number;
+  /** The questions the group asks before it accepts a member. */
+  joinQuestions?: string[];
 }
 
 export interface PostSummary {
@@ -33,6 +36,10 @@ export interface FullReply {
   text: string;
   postedAt: string | null;
   postedAtLabel: string;
+  /** Facebook's own id of this comment/reply ('' for old records: re-sync). */
+  commentId?: string;
+  /** Exact link to this comment/reply on Facebook ('' for old records). */
+  permalink?: string;
 }
 export interface FullComment extends FullReply {
   replies: FullReply[];
@@ -60,7 +67,7 @@ export interface RejectedSource {
 export interface AgentJob {
   result?: { rejected?: RejectedSource[] } | null;
   id: string;
-  kind: "scrape" | "sync" | "collect";
+  kind: "scrape" | "sync" | "collect" | "join";
   sourceId: string | null;
   postId: string | null;
   status: string;
@@ -204,6 +211,14 @@ export const startSync = (
   url: string,
   b: { accountId: string; postId: string; postUrl: string },
 ) => call<{ jobId: string }>(url, "/sync", post(b));
+
+/** "Sync All" of ONE source: re-sync every post of it (joined or not). */
+export const startSyncSource = (url: string, b: { accountId: string; sourceId: string }) =>
+  call<{ jobId: string }>(url, "/sync", post(b));
+
+/** Join a group / follow a page through the agent. Answers are only used when YOU typed them. */
+export const joinSource = (url: string, sourceId: string, b: { accountId: string; answers?: string[]; joinCap?: number }) =>
+  call<{ jobId: string }>(url, `/sources/${encodeURIComponent(sourceId)}/join`, post(b));
 
 export const stopJob = (url: string, jobId: string) =>
   call<{ jobId: string; status: string }>(url, "/stop", post({ jobId }));

@@ -1,3 +1,4 @@
+import { FbLink } from "@/components/fb-link";
 import { ExternalLink, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -56,6 +57,7 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
               <blockquote className="mt-1.5 rounded-md border-l-2 border-primary bg-muted/60 p-3 text-sm italic text-foreground">
                 “{lead.quotedComment}”
               </blockquote>
+              <FbLink className="mt-1.5" url={lead.commentUrl} fallbackUrl={lead.sourcePostUrl} label={t("Open the comment")} stop={false} />
             </section>
 
             <section className="mt-6">

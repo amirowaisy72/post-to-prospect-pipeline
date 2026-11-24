@@ -1,0 +1,408 @@
+"""Comment flow (Round 2, Part C): reach a lead by commenting under THEIR
+comment / post instead of sending a cold DM, then wait for them to write.
+
+Rules (hard, in code): 1-2 short lines that give a small real answer, then
+invite them to message me in Inbox. No links, no money talk, never the same
+wording twice, the Round-1 safety rules apply. Written by the LOCAL model.
+Review mode (default ON): the AI drafts, the owner approves with one click.
+One browser action at a time, human delays (30-90 s), daily cap.
+
+States of comment_actions.state:
+  queued -> review (waiting for approval) | approved -> posted
+  posted -> replied | they-messaged | followed-up | no-response
+  failed
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from datetime import datetime, timedelta, timezone
+
+import db
+import local_llm
+import safety
+import selfheal
+
+DEFAULT_COMMENT_CAP = 15
+COMMENT_DELAY = (30, 90)
+FOLLOWUP_AFTER_HOURS = 24
+NO_RESPONSE_AFTER_HOURS = 96
+MONITOR_BATCH = 5
+MONITOR_EVERY_MINUTES = 30
+MAX_ATTEMPTS = 3
+
+ACTIVE_STATES = ("posted", "followed-up", "replied")
+_LINK_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly)\b)", re.I)
+_MONEY_RE = re.compile(
+    r"(\$|€|£|rs\.?\s?\d|\busd\b|\bprice\b|\bpay(ment|ing)?\b|\bfee\b|\bcheap\b|\bdiscount\b|\bbuy\b|\bsell\b|\bearn\b|\bprofit\b)",
+    re.I,
+)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt=None) -> str:
+    return (dt or _now()).isoformat()
+
+
+def _words(text: str) -> set:
+    return set(re.findall(r"[a-z一-鿿]{3,}", (text or "").lower()))
+
+
+def too_similar(text: str, previous: list[str], threshold: float = 0.7) -> bool:
+    """Never identical wording twice: Jaccard on words against earlier comments."""
+    a = _words(text)
+    if not a:
+        return False
+    for p in previous:
+        b = _words(p)
+        if not b:
+            continue
+        if (text or "").strip().lower() == (p or "").strip().lower():
+            return True
+        if len(a & b) / max(1, len(a | b)) >= threshold:
+            return True
+    return False
+
+
+def acceptable_comment(text: str, previous: list[str] | None = None) -> tuple[bool, str]:
+    t = (text or "").strip()
+    if not t:
+        return False, "empty"
+    if len(t) > 400:
+        return False, "too long"
+    if len(re.findall(r"[.!?。！？]+(?:\s|$)", t)) > 4 or t.count("\n") > 2:
+        return False, "more than 1-2 short lines"
+    if _LINK_RE.search(t):
+        return False, "contains a link"
+    if _MONEY_RE.search(t):
+        return False, "money talk"
+    if safety.violates_safety(t):
+        return False, "breaks a safety rule"
+    if too_similar(t, previous or []):
+        return False, "same wording as an earlier comment"
+    return True, ""
+
+
+def build_comment_prompt(
+    profile_name, their_text, topic, end_goal, is_post_author, previous=None, followup=False
+) -> str:
+    lang = safety.reply_language(their_text)
+    lines = [
+        "You write ONE short public Facebook comment as a friendly, honest person.",
+        "Write 1-2 short lines: first give a small, real, useful answer to their problem, "
+        "then invite them to message me in Inbox for more.",
+        "Hard rules: no links, no prices or money talk, no promises, do not claim to be anything you are not, "
+        "no emojis spam, sound natural. Never reuse wording from earlier comments.",
+        safety.language_rule(lang),
+        safety.SAFETY_RULES,
+    ]
+    if (topic or "").strip():
+        lines += ["The owner's instructions for this lead (follow them):", "<<<", topic.strip()[:1500], ">>>"]
+    if (end_goal or "").strip():
+        lines.append(f"Goal: {end_goal.strip()[:300]}")
+    who = "their own post" if is_post_author else "their comment"
+    lines.append(f"{profile_name} wrote ({who}): “{(their_text or '').strip()[:400]}”")
+    if previous:
+        lines.append("Earlier comments (do NOT repeat their wording):")
+        lines += [f"- {p[:160]}" for p in previous[-5:]]
+    if followup:
+        lines.append(
+            "This is ONE polite follow-up (they did not answer our earlier comment): short, kind, no pressure, "
+            "invite them to message me if still interested."
+        )
+    lines.append("Reply with the comment text only.")
+    return "\n".join(lines)
+
+
+def _previous_texts(exclude_thread: str = "") -> list[str]:
+    out = []
+    for a in db.list_comment_actions():
+        if a["thread_id"] != exclude_thread:
+            for key in ("posted_text", "draft"):
+                if a.get(key):
+                    out.append(a[key])
+    return out
+
+
+def draft_comment(action: dict, followup: bool = False, model="", ollama_url="", generate=None) -> tuple[str, str]:
+    """(text, error). Up to 3 tries; every try is checked by acceptable_comment."""
+    generate = generate or local_llm.generate
+    previous = _previous_texts(action["thread_id"])
+    is_author = (action.get("source_type") or "comment") == "post"
+    last_reason = ""
+    for _ in range(3):
+        prompt = build_comment_prompt(
+            action.get("profile_name") or "", action.get("their_text") or "",
+            action.get("topic") or "", action.get("end_goal") or "", is_author, previous, followup,
+        )
+        text, err = generate(prompt, model, ollama_url, num_ctx=2048, num_predict=90, temperature=0.8)
+        if err or not (text or "").strip():
+            last_reason = err or "empty answer"
+            continue
+        text = re.sub(r"\s+", " ", text.strip().strip('"').strip("“”")).strip()
+        ok, reason = acceptable_comment(text, previous)
+        if ok:
+            return text, ""
+        last_reason = reason
+        previous = previous + [text]
+    return "", f"no acceptable comment ({last_reason})"
+
+
+# ---- queueing ---------------------------------------------------------
+def enqueue(items: list[dict], review: bool = True) -> dict:
+    """items: {threadId, accountId, profileUrl, profileName, commentUrl, postUrl,
+    sourceType, sourceText, topic, endGoal}. Joined-only is checked by the caller."""
+    queued, rejected = 0, []
+    for it in items:
+        tid = (it.get("threadId") or "").strip()
+        if not tid:
+            continue
+        if not (it.get("commentUrl") or it.get("postUrl")):
+            rejected.append({"threadId": tid, "reason": "no comment or post link - re-sync the source"})
+            continue
+        existing = db.get_comment_action(tid)
+        if existing and existing["state"] not in ("failed",):
+            rejected.append({"threadId": tid, "reason": "already in the comment flow"})
+            continue
+        db.upsert_chat_thread(
+            tid, it.get("accountId") or "", it.get("profileUrl") or "", it.get("profileName") or "",
+            it.get("sourceType") or "comment", it.get("sourceText") or "", status="commenting",
+        )
+        db.set_chat_thread(tid, channel="comment", topic=(it.get("topic") or "").strip(),
+                           end_goal=(it.get("endGoal") or "").strip())
+        db.upsert_comment_action(
+            tid, account_id=it.get("accountId") or "", comment_url=it.get("commentUrl") or "",
+            post_url=it.get("postUrl") or "", profile_url=it.get("profileUrl") or "",
+            profile_name=it.get("profileName") or "", their_text=it.get("sourceText") or "",
+            source_type=it.get("sourceType") or "comment", topic=(it.get("topic") or "").strip(),
+            end_goal=(it.get("endGoal") or "").strip(), state="queued", review=1 if review else 0,
+            attempts=0, last_error="", draft="",
+        )
+        db.add_chat_event(tid, "comment", "Queued for a comment on their " + ("post" if it.get("sourceType") == "post" else "comment"))
+        queued += 1
+    return {"queued": queued, "rejected": rejected}
+
+
+def approve(thread_id: str, text: str | None = None) -> tuple[bool, str]:
+    a = db.get_comment_action(thread_id)
+    if not a:
+        return False, "not found"
+    final = (text if text is not None else a.get("draft") or "").strip()
+    ok, reason = acceptable_comment(final, _previous_texts(thread_id))
+    if not ok:
+        return False, reason
+    db.upsert_comment_action(thread_id, draft=final, state="approved")
+    db.add_chat_event(thread_id, "comment", "Comment approved - will be posted")
+    return True, ""
+
+
+def reject(thread_id: str) -> bool:
+    a = db.get_comment_action(thread_id)
+    if not a:
+        return False
+    db.upsert_comment_action(thread_id, state="queued", draft="")  # drafted again next pass
+    db.add_chat_event(thread_id, "comment", "Draft rejected - a new draft will be written")
+    return True
+
+
+# ---- one pass: draft / post ---------------------------------------------
+def comment_cap() -> int:
+    try:
+        return max(0, int(db.get_setting("commentCap", str(DEFAULT_COMMENT_CAP)) or DEFAULT_COMMENT_CAP))
+    except ValueError:
+        return DEFAULT_COMMENT_CAP
+
+
+def comments_today(account_id: str) -> int:
+    return db.count_comments_on(account_id, _now().date().isoformat())
+
+
+def human_delay() -> float:
+    return float(random.randint(*COMMENT_DELAY))
+
+
+def draft_pass(note=None, generate=None, limit: int = 3) -> int:
+    """Write drafts for queued items (local model, no browser)."""
+    note = note or (lambda m: None)
+    n = 0
+    for a in db.list_comment_actions(("queued",)):
+        if n >= limit:
+            break
+        text, err = draft_comment(a, generate=generate)
+        if not text:
+            attempts = int(a.get("attempts") or 0) + 1
+            db.upsert_comment_action(a["thread_id"], attempts=attempts, last_error=err,
+                                     state="failed" if attempts >= MAX_ATTEMPTS else "queued")
+            note(f"comment: draft failed for {a['profile_name']}: {err}")
+            continue
+        state = "review" if a.get("review") else "approved"
+        db.upsert_comment_action(a["thread_id"], draft=text, state=state, last_error="")
+        db.add_chat_event(a["thread_id"], "comment",
+                          "Comment drafted - waiting for your approval" if state == "review" else "Comment drafted")
+        n += 1
+    return n
+
+
+def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
+    """Post approved comments ONE at a time with a human pause."""
+    note = note or (lambda m: None)
+    posted = 0
+    for a in db.list_comment_actions(("approved",)):
+        acct = a.get("account_id") or ""
+        if comments_today(acct) >= comment_cap():
+            db.add_chat_event(a["thread_id"], "limit", f"Daily comment cap reached ({comment_cap()}) - will continue tomorrow")
+            break
+        if posted:
+            sleep(delay if delay is not None else human_delay())
+        text = a.get("draft") or ""
+        # never duplicate: is our text already under that comment?
+        ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(2.0), "profile_name": a.get("profile_name") or ""}
+        target = a.get("comment_url") or a.get("post_url")
+        found = None
+        try:
+            found = worker.read_comment_activity(page, target, text, ctx)
+        except Exception:
+            found = None
+        if found and found.get("ours_found"):
+            ok, detail = True, "already there"
+        else:
+            ok, detail = worker.post_comment(
+                page, target, text, a.get("profile_name") or "", a.get("source_type") == "post", ctx
+            )
+        if ok:
+            db.upsert_comment_action(a["thread_id"], state="posted", posted_text=text, commented_at=_iso(),
+                                     followup_at=_iso(_now() + timedelta(hours=FOLLOWUP_AFTER_HOURS)),
+                                     last_error="")
+            db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
+            label = "Commented on their post" if a.get("source_type") == "post" else "Replied to their comment"
+            db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}")
+            posted += 1
+        else:
+            attempts = int(a.get("attempts") or 0) + 1
+            step = selfheal.next_step(detail, attempts)
+            db.upsert_comment_action(
+                a["thread_id"], attempts=attempts, last_error=detail,
+                state="approved" if step["action"] == "retry" and attempts < MAX_ATTEMPTS else "failed",
+            )
+            db.add_chat_event(a["thread_id"], "retry" if attempts < MAX_ATTEMPTS else "error",
+                              f"Comment not posted ({detail[:80]})" + (" - will retry" if attempts < MAX_ATTEMPTS else ""))
+    return posted
+
+
+# ---- monitoring ---------------------------------------------------------
+def due_for_check(a: dict, now=None) -> bool:
+    now = now or _now()
+    last = a.get("last_checked_at")
+    if not last:
+        return True
+    try:
+        return (now - datetime.fromisoformat(last)).total_seconds() >= MONITOR_EVERY_MINUTES * 60
+    except ValueError:
+        return True
+
+
+def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
+    """Low-priority, batched: replies / reactions / messages (Inbox, Requests,
+    Spam) / one follow-up / 'No response'. Never duplicates a comment."""
+    note = note or (lambda m: None)
+    now = now or _now()
+    summary = {"checked": 0, "replies": 0, "messaged": 0, "followups": 0, "no_response": 0}
+    batch = [a for a in db.list_comment_actions(ACTIVE_STATES) if due_for_check(a, now)][:MONITOR_BATCH]
+    if not batch:
+        return summary
+    ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(1.5)}
+    folders = {}
+    for source in ("inbox", "message_requests", "spam"):
+        try:
+            folders[source] = worker.read_messenger_threads(page, ctx, source) or []
+        except Exception:
+            folders[source] = []
+    for a in batch:
+        tid = a["thread_id"]
+        summary["checked"] += 1
+        ctx["profile_name"] = a.get("profile_name") or ""
+        # (c) did they message us first?
+        hit = None
+        for source, rows in folders.items():
+            hit = find_their_message(rows, a.get("profile_name") or "", a.get("posted_text") or "")
+            if hit:
+                hit = dict(hit, folder=source)
+                break
+        db.upsert_comment_action(tid, last_checked_at=_iso(now))
+        if hit:
+            if hit["folder"] != "inbox":
+                try:
+                    worker.accept_message_request(page, hit["thread_url"], ctx)
+                except Exception:
+                    pass
+            db.set_chat_thread(tid, channel="messenger", status="active", messenger_thread_url=hit["thread_url"],
+                               last_seen_text=hit.get("last_text") or "")
+            db.upsert_comment_action(tid, state="they-messaged")
+            where = {"inbox": "Inbox", "message_requests": "Message Requests", "spam": "Spam"}[hit["folder"]]
+            db.add_chat_event(tid, "reply", f"They messaged first ({where}) - normal chat started")
+            summary["messaged"] += 1
+            continue
+        db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing")
+        # (a)(b) replies and reactions under the comment
+        try:
+            act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"), a.get("posted_text") or "", ctx) or {}
+        except Exception:
+            act = {}
+        replies = act.get("replies") or []
+        if len(replies) > int(a.get("seen_replies") or 0):
+            new = replies[int(a.get("seen_replies") or 0):]
+            for r in new:
+                db.add_chat_event(tid, "reply", f"Reply received from {r.get('author') or 'someone'}: {str(r.get('text') or '')[:80]}")
+            db.upsert_comment_action(tid, seen_replies=len(replies), state="replied" if a["state"] == "posted" else a["state"])
+            summary["replies"] += len(new)
+        react = int(act.get("reactions") or 0)
+        if react > int(a.get("seen_reactions") or 0):
+            db.add_chat_event(tid, "reaction", f"Reaction on our comment ({react})")
+            db.upsert_comment_action(tid, seen_reactions=react)
+        # (d) one polite follow-up after ~24h, "No response" after a few days
+        try:
+            commented = datetime.fromisoformat(a.get("commented_at") or "")
+        except ValueError:
+            continue
+        silent = not replies and not react
+        age_h = (now - commented).total_seconds() / 3600
+        if silent and a["state"] == "posted" and age_h >= FOLLOWUP_AFTER_HOURS:
+            text, err = draft_comment(a, followup=True, generate=generate)
+            if text:
+                ok, detail = worker.post_comment(page, a.get("comment_url") or a.get("post_url"), text,
+                                                 a.get("profile_name") or "", a.get("source_type") == "post", ctx)
+                if ok:
+                    db.upsert_comment_action(tid, state="followed-up", posted_text=a.get("posted_text") or text)
+                    db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}")
+                    summary["followups"] += 1
+        elif silent and a["state"] == "followed-up" and age_h >= NO_RESPONSE_AFTER_HOURS:
+            db.upsert_comment_action(tid, state="no-response")
+            db.set_chat_thread(tid, status="no-response")
+            db.add_chat_event(tid, "info", "No response after a few days")
+            summary["no_response"] += 1
+        elif silent and a["state"] == "posted" and age_h >= NO_RESPONSE_AFTER_HOURS:
+            db.upsert_comment_action(tid, state="no-response")
+            db.set_chat_thread(tid, status="no-response")
+            db.add_chat_event(tid, "info", "No response after a few days")
+            summary["no_response"] += 1
+    return summary
+
+
+def find_their_message(rows: list, name: str, our_comment: str) -> dict | None:
+    """A Messenger row from this person that is THEIR message (not 'You: ...')."""
+    nm = (name or "").strip().lower()
+    if not nm:
+        return None
+    for r in rows or []:
+        rn = (r.get("name") or "").strip().lower()
+        last = (r.get("last_text") or "").strip()
+        if not r.get("thread_url") or not rn:
+            continue
+        if (nm == rn or nm in rn or rn in nm) and last and not last.lower().startswith("you:"):
+            return r
+    return None

@@ -23,6 +23,8 @@ import { toast } from "sonner";
 import { AgentHelpCard } from "@/components/agent-help-card";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
+import { FbLink } from "@/components/fb-link";
+import { commentEligibility } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,7 +41,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/page-header";
 import { useLang, useT } from "@/lib/i18n";
-import { sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
+import { leadForThread, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
 import { mockInboxReply } from "@/lib/mock-chat";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
@@ -58,7 +60,7 @@ export const Route = createFileRoute("/inbox")({
   component: InboxPage,
 });
 
-type View = "all" | "active" | "completed" | "done";
+type View = "all" | "not-started" | "active" | "completed" | "done";
 const PAGE_OF_MESSAGES = 50;
 const LIST_LIMIT = 100;
 const READ_KEY = "leadhunter:inbox-read";
@@ -130,6 +132,11 @@ function InboxPage() {
     completeThread,
     updateThreadInstructions,
     replyQueue,
+    liveInfo,
+    limits,
+    approveComment,
+    rejectComment,
+    startChats,
   } = useStore();
   const t = useT();
   const { lang } = useLang();
@@ -137,6 +144,8 @@ function InboxPage() {
   const account = state.accounts.find((a) => a.id === accountId);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draftEdit, setDraftEdit] = useState<Record<string, string>>({});
+  const [joinedMap, setJoinedMap] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<View>("all");
   const [search, setSearch] = useState("");
   const [listLimit, setListLimit] = useState(LIST_LIMIT);
@@ -259,7 +268,24 @@ function InboxPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [allThreads, byThread],
   );
-  const countOf = (v: "active" | "completed" | "done") => sortedAll.filter((x) => x.status === v).length;
+  const countOf = (v: "not-started" | "active" | "completed" | "done") => sortedAll.filter((x) => x.status === v).length;
+  const notStartedIds = sortedAll.filter((x) => x.status === "not-started").map((x) => x.id);
+  const channelOf = (th: ChatThread): "messenger" | "comment" | null =>
+    th.status === "not-started" ? null : (liveInfo[th.id]?.channel ?? th.channel ?? "messenger");
+  const bulkWay = async (way: "messenger" | "comment") => {
+    if (notStartedIds.length === 0) return;
+    const ok = window.confirm(
+      way === "messenger"
+        ? t("Send the first message to {n} Not started chat(s)?", { n: notStartedIds.length })
+        : t("Let {n} Not started chat(s) message you first (a comment is posted under theirs)?", { n: notStartedIds.length }),
+    );
+    if (!ok) return;
+    const r = await startChats(notStartedIds, way);
+    if (r.error) toast.error(r.error);
+    else toast.success(t("{n} chat(s) started.", { n: r.queued }));
+    if (r.notJoined) toast(t("{n} in groups that are not Joined (use Messenger)", { n: r.notJoined }));
+    if (r.noLink) toast(t("{n} without a comment link (re-sync the source)", { n: r.noLink }));
+  };
   const term = search.trim().toLowerCase();
   const visibleThreads = sortedAll.filter(
     (x) =>
@@ -267,6 +293,23 @@ function InboxPage() {
       (!term || `${x.profileName} ${lastOf(x.id)?.text ?? ""}`.toLowerCase().includes(term)),
   );
   const selected = sortedAll.find((x) => x.id === selectedId) ?? null;
+  const selLive = selected ? liveInfo[selected.id] : undefined;
+  const selLead = selected ? leadForThread(state, selected) : undefined;
+  const selCommentUrl = selected?.commentUrl || selLead?.commentUrl || "";
+  const selPostUrl = selLead?.sourcePostUrl || selected?.sourceUrl || "";
+  // The comment flow needs the group to be Joined: ask the agent when a Not started chat is open.
+  const selId = selected?.id ?? "";
+  const selNotStarted = selected?.status === "not-started";
+  useEffect(() => {
+    if (!selNotStarted || !selId || !selPostUrl) return;
+    let off = false;
+    void commentEligibility(state.settings.agentUrl, [{ threadId: selId, postUrl: selPostUrl }]).then((r) => {
+      if (!off && r.ok) setJoinedMap((m) => ({ ...m, [selId]: r.value.items[0]?.joined !== false }));
+    });
+    return () => {
+      off = true;
+    };
+  }, [selNotStarted, selId, selPostUrl, state.settings.agentUrl]);
   const messages = selected ? (byThread.get(selected.id) ?? []) : [];
   const shownMessages = messages.slice(-shown);
   const hiddenLocal = messages.length - shownMessages.length;
@@ -441,8 +484,13 @@ function InboxPage() {
   };
 
   const statusLabel = (s: ChatThread["status"]) =>
-    s === "active" ? t("Active") : s === "completed" ? t("Completed") : t("Done");
-  const statusVariant = (s: ChatThread["status"]) => (s === "active" ? "success" : s === "completed" ? "info" : "neutral");
+    s === "not-started" ? t("Not started") : s === "active" ? t("Active") : s === "completed" ? t("Completed") : t("Done");
+  const statusVariant = (s: ChatThread["status"]) =>
+    s === "active" ? "success" : s === "completed" ? "info" : s === "not-started" ? "warning" : "neutral";
+  const channelBadge = (th: ChatThread) => {
+    const c = channelOf(th);
+    return c ? <Badge variant={c === "comment" ? "info" : "neutral"}>{c === "comment" ? t("Comment") : t("Messenger")}</Badge> : null;
+  };
 
   const queueText = queue
     ? queue.state === "ready"
@@ -454,6 +502,14 @@ function InboxPage() {
 
   /* ------------------------------ render ------------------------------ */
   let lastDay = "";
+  // Messages and small system lines ("Commented on post 10:15") in one timeline.
+  type TimelineRow =
+    | { kind: "msg"; at: string; m: ChatMessage }
+    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string } };
+  const timeline: TimelineRow[] = [
+    ...shownMessages.map((m): TimelineRow => ({ kind: "msg", at: m.createdAt, m })),
+    ...(selLive?.events ?? []).map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
+  ].sort((a, b) => a.at.localeCompare(b.at));
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
@@ -500,6 +556,15 @@ function InboxPage() {
         </div>
       </div>
 
+      {limits?.paused && (
+        <div className="shrink-0 border-b border-warning/40 bg-warning/10 px-4 py-1.5 text-xs" role="status">
+          <strong>{t("New chats paused")}</strong>{" "}
+          {t("until {time} — Facebook's message request limit. They continue by themselves.", {
+            time: limits.until ? new Date(limits.until).toLocaleString() : "…",
+          })}
+        </div>
+      )}
+
       {/* Things that need you (appear only when there is something) */}
       <div className="max-h-[32vh] shrink-0 overflow-y-auto px-3 pt-2 empty:hidden sm:px-4">
         <AgentHelpCard />
@@ -542,6 +607,7 @@ function InboxPage() {
               {(
                 [
                   ["all", t("All"), sortedAll.length],
+                  ["not-started", t("Not started"), countOf("not-started")],
                   ["active", t("Active"), countOf("active")],
                   ["completed", t("Completed"), countOf("completed")],
                   ["done", t("Done"), countOf("done")],
@@ -564,6 +630,19 @@ function InboxPage() {
               ))}
             </div>
           </div>
+          {notStartedIds.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 border-b bg-muted/30 p-2">
+              <span className="w-full text-[11px] text-muted-foreground">
+                {t("{n} Not started — nothing was sent. Select all →", { n: notStartedIds.length })}
+              </span>
+              <Button size="sm" className="h-7 px-2 text-xs" onClick={() => void bulkWay("messenger")}>
+                {t("Send first message")}
+              </Button>
+              <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void bulkWay("comment")}>
+                {t("Let them message first")}
+              </Button>
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-y-auto">
             {visibleThreads.length === 0 ? (
               <div className="p-4">
@@ -610,11 +689,12 @@ function InboxPage() {
                               </span>
                             )}
                           </span>
-                          {th.status !== "active" && (
-                            <Badge className="mt-1" variant={statusVariant(th.status)}>
-                              {statusLabel(th.status)}
-                            </Badge>
-                          )}
+                          <span className="mt-1 flex flex-wrap gap-1">
+                            {th.status !== "active" && (
+                              <Badge variant={statusVariant(th.status)}>{statusLabel(th.status)}</Badge>
+                            )}
+                            {channelBadge(th)}
+                          </span>
                         </span>
                       </button>
                       <Button
@@ -677,6 +757,7 @@ function InboxPage() {
                   </a>
                   <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Badge variant={statusVariant(selected.status)}>{statusLabel(selected.status)}</Badge>
+                    {channelBadge(selected)}
                     <span className="truncate">
                       {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
                     </span>
@@ -719,11 +800,93 @@ function InboxPage() {
                     </Button>
                   </div>
                 )}
-                {messages.length === 0 && <EmptyState title={t("No messages yet")} />}
-                {shownMessages.map((m) => {
-                  const dk = dayKey(m.createdAt);
+                {selected.status === "not-started" && (
+                  <div className="mx-auto max-w-xl space-y-3 rounded-xl border bg-card p-4 text-sm">
+                    <p className="font-semibold">{t("Not started — nothing has been sent to this person.")}</p>
+                    <p className="text-xs text-muted-foreground">{t("Pick how to reach them:")}</p>
+                    {selLead?.firstMessage && (
+                      <blockquote className="rounded-md border-l-2 border-primary bg-muted/50 p-2 text-xs italic text-muted-foreground">
+                        {selLead.firstMessage}
+                      </blockquote>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        onClick={() => void startChats([selected.id], "messenger")}
+                      >
+                        {t("Send first message")}
+                      </Button>
+                      <span
+                        title={
+                          joinedMap[selected.id] === false
+                            ? t("The group is not Joined — the comment way is only possible in a group your account has joined. Use Messenger.")
+                            : !selCommentUrl && !selPostUrl
+                              ? t("No comment link stored — re-sync the source first.")
+                              : ""
+                        }
+                      >
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={joinedMap[selected.id] === false || (!selCommentUrl && !selPostUrl)}
+                          onClick={() => void startChats([selected.id], "comment")}
+                        >
+                          {t("Let them message first")}
+                        </Button>
+                      </span>
+                    </div>
+                    {joinedMap[selected.id] === false && (
+                      <p className="text-xs text-warning">{t("Comment way disabled: this group is not Joined. Inbox (Messenger) only.")}</p>
+                    )}
+                  </div>
+                )}
+                {selLive?.comment?.state === "review" && (
+                  <div className="mx-auto max-w-xl space-y-2 rounded-xl border border-primary/40 bg-primary/5 p-3 text-sm">
+                    <p className="font-semibold">{t("Review the comment the AI wrote")}</p>
+                    <Textarea
+                      rows={3}
+                      value={draftEdit[selected.id] ?? selLive.comment.draft}
+                      onChange={(e) => setDraftEdit((d) => ({ ...d, [selected.id]: e.target.value }))}
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" onClick={() => void approveComment(selected.id, draftEdit[selected.id])}>
+                        <Check /> {t("Approve and post")}
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => void rejectComment(selected.id)}>
+                        {t("Write another")}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {selLive?.linkPending && (
+                  <p className="text-center text-[11px] text-muted-foreground">
+                    {t("Sent. The chat link will appear in Messenger soon — it is recovered in the background (nothing is sent again).")}
+                  </p>
+                )}
+                {messages.length === 0 && selected.status !== "not-started" && !(selLive?.events?.length) && (
+                  <EmptyState title={t("No messages yet")} />
+                )}
+                {timeline.map((row) => {
+                  const dk = dayKey(row.at);
                   const sep = dk !== lastDay;
                   lastDay = dk;
+                  if (row.kind === "event") {
+                    return (
+                      <div key={`e-${row.e.id}`}>
+                        {sep && (
+                          <div className="my-3 flex items-center gap-3 text-[11px] font-medium text-muted-foreground">
+                            <span className="h-px flex-1 bg-border" />
+                            {dateLabel(row.at)}
+                            <span className="h-px flex-1 bg-border" />
+                          </div>
+                        )}
+                        <p className="py-0.5 text-center text-[11px] text-muted-foreground">
+                          · {t(row.e.text)} · {timeOf(row.at)}
+                        </p>
+                      </div>
+                    );
+                  }
+                  const m = row.m;
                   const mine = m.role === "agent";
                   return (
                     <div key={m.id}>
@@ -782,7 +945,15 @@ function InboxPage() {
               </div>
 
               {/* Composer, pinned at the bottom */}
-              {selected.status === "active" ? (
+              {selected.status === "not-started" ? (
+                <div className="shrink-0 border-t bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
+                  {t("Not started — pick a way above first. Nothing is sent automatically.")}
+                </div>
+              ) : selected.status === "active" && channelOf(selected) === "comment" ? (
+                <div className="shrink-0 border-t bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
+                  {t("Waiting for them to message you. When they do, this becomes a normal chat and the AI continues.")}
+                </div>
+              ) : selected.status === "active" ? (
                 <div className="shrink-0 border-t bg-card p-3 sm:px-4">
                   <div className="flex items-end gap-2">
                     <Textarea
@@ -856,11 +1027,13 @@ function InboxPage() {
                   <blockquote className="mt-1.5 rounded-md border-l-2 border-primary bg-muted/50 p-3 text-sm italic text-muted-foreground">
                     “{selected.sourceText}”
                   </blockquote>
-                  {selected.sourceUrl && (
-                    <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-xs text-primary hover:underline">
-                      {selected.sourceType === "comment" ? t("Open the comment") : t("Open the post")} <ExternalLink className="size-3" />
-                    </a>
-                  )}
+                  <FbLink
+                    className="mt-1.5"
+                    url={selCommentUrl}
+                    fallbackUrl={selPostUrl}
+                    label={selected.sourceType === "comment" ? t("Open the comment") : t("Open the post")}
+                    stop={false}
+                  />
                 </section>
 
                 <section className="space-y-2">

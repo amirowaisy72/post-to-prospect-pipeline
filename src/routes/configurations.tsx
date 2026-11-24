@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { createDefaultSettings, DEFAULT_AGENT_URL, DEFAULT_CRITERIA, DEFAULT_OLLAMA_URL } from "@/lib/seed";
+import { outreachSettings } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 import type { AiProvider, DatabaseKind, Settings } from "@/lib/types";
 import { translate as tr } from "@/lib/i18n";
@@ -114,8 +115,9 @@ function ConfigurationsPage() {
 
   const dirty = JSON.stringify(form) !== JSON.stringify(state.settings);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setForm((f) => ({ ...f, [k]: v }));
-  const patch = <K extends "criteria" | "leadRules" | "sourcing" | "database">(k: K, v: Partial<Settings[K]>) =>
-    setForm((f) => ({ ...f, [k]: { ...f[k], ...v } }));
+  const patch = <K extends "criteria" | "leadRules" | "sourcing" | "database" | "outreach">(k: K, v: Partial<NonNullable<Settings[K]>>) =>
+    setForm((f) => ({ ...f, [k]: { ...(f[k] ?? {}), ...v } }));
+  const outreach = outreachSettings(form);
 
   const { preferredMinAge, gentleMinAge } = form.leadRules;
   const agesValid = Number.isInteger(preferredMinAge) && Number.isInteger(gentleMinAge) && gentleMinAge <= preferredMinAge;
@@ -269,6 +271,49 @@ function ConfigurationsPage() {
             <NumberField id="cfg-min-comments" label={tr("Min comments")} value={form.sourcing.minComments} onChange={(n) => patch("sourcing", { minComments: n })} hint="Per post, before joining." />
             <NumberField id="cfg-min-members" label={tr("Min members")} value={form.sourcing.minMembers} onChange={(n) => patch("sourcing", { minMembers: n })} hint="Group or page size." />
           </div>
+        </Section>
+
+        <Section
+          icon={<ShieldCheck className="size-4" />}
+          title={tr("Outreach limits")}
+          description={tr("Daily limits that keep the account well under Facebook's own limits. The agent also adds human pauses between actions and never tries to get around a limit.")}
+        >
+          <div className="grid gap-4 sm:grid-cols-3">
+            <NumberField
+              id="cfg-new-chats"
+              label={tr("New chats per day")}
+              value={outreach.newChatCap}
+              onChange={(n) => patch("outreach", { newChatCap: n })}
+              hint={tr("First messages to people who are not your friends. When Facebook shows its message request limit, new chats pause by themselves and continue later.")}
+            />
+            <NumberField
+              id="cfg-comments"
+              label={tr("Comments per day")}
+              value={outreach.commentCap}
+              onChange={(n) => patch("outreach", { commentCap: n })}
+              hint={tr("Comments posted by the “Let them message first” way.")}
+            />
+            <NumberField
+              id="cfg-joins"
+              label={tr("Joins / follows per day")}
+              value={outreach.joinCap}
+              onChange={(n) => patch("outreach", { joinCap: n })}
+            />
+          </div>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1 size-4"
+              checked={outreach.commentReview}
+              onChange={(e) => patch("outreach", { commentReview: e.target.checked })}
+            />
+            <span>
+              <span className="font-medium">{tr("Review mode for comments")}</span>
+              <span className="block text-xs text-muted-foreground">
+                {tr("ON: the AI drafts each comment and you approve it with one click. OFF: comments are posted automatically. Keep it ON for your first run.")}
+              </span>
+            </span>
+          </label>
         </Section>
 
         <Section icon={<Database className="size-4" />} title={tr("Database")} description={tr("Central database for the backend phase. Not connected yet.")}>

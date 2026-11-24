@@ -5,7 +5,6 @@ import { toast } from "sonner";
 
 import { SourceAnalysisSheet } from "@/components/source-analysis-sheet";
 import { SourceStatusBadge } from "@/components/badges";
-import { SyncAllButton } from "@/components/sync-all";
 import { EmptyState } from "@/components/page-header";
 import { JobBanner, useLiveJob } from "@/components/sourcing-shared";
 import { Badge } from "@/components/ui/badge";
@@ -21,14 +20,17 @@ import { fmtDate, fmtNumber, shortUrl } from "@/lib/format";
 import {
   addManualSource,
   listAgentSources,
+  joinSource,
   removeSource,
   startCollect,
   startScrape,
+  startSyncSource,
   type AgentJob,
   type AgentSource,
   type RejectedSource,
 } from "@/lib/sourcing-client";
 import { useT } from "@/lib/i18n";
+import { outreachSettings } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
@@ -100,7 +102,6 @@ export function SourcesPanel() {
           </CardDescription>
         </div>
         <div className="flex flex-col items-end gap-2 sm:flex-row sm:items-start">
-          <SyncAllButton agentUrl={agentUrl} accountId={accountId} onProgress={() => void load()} />
           <Button onClick={() => setAddOpen(true)} disabled={!accountId || running}>
             <Plus /> {t("Add Source")}
           </Button>
@@ -136,34 +137,34 @@ export function SourcesPanel() {
             <TableHeader>
               <TableRow>
                 <TableHead className="pl-6">{tr("Name")}</TableHead>
-                <TableHead>{tr("Type")}</TableHead>
-                <TableHead className="text-right">{tr("Members")}</TableHead>
+                <TableHead className="hidden xl:table-cell">{tr("Type")}</TableHead>
+                <TableHead className="hidden text-right lg:table-cell">{tr("Members")}</TableHead>
                 <TableHead>{tr("Status")}</TableHead>
-                <TableHead>{tr("Last scraped")}</TableHead>
+                <TableHead className="hidden 2xl:table-cell">{tr("Last scraped")}</TableHead>
                 <TableHead className="text-right">{tr("Scraped")}</TableHead>
-                <TableHead>{tr("AI check")}</TableHead>
-                <TableHead className="pr-6">{tr("Actions")}</TableHead>
+                <TableHead className="hidden xl:table-cell">{tr("AI check")}</TableHead>
+                <TableHead className="sticky right-0 bg-card pr-6 shadow-[-8px_0_8px_-8px_rgba(0,0,0,0.25)]">{tr("Actions")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {sources.map((s) => (
                 <TableRow key={s.id}>
-                  <TableCell className="pl-6">
-                    <button type="button" onClick={() => setPanelFor(s)} className="text-left font-semibold text-foreground hover:text-primary" title={tr("View AI Analysis record")}>
+                  <TableCell className="max-w-[16rem] pl-6">
+                    <button type="button" onClick={() => setPanelFor(s)} className="block max-w-full truncate text-left font-semibold text-foreground hover:text-primary" title={tr("View AI Analysis record")}>
                       {s.name || "(no name)"}
                     </button>
                     {s.url && (
-                      <a href={s.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground hover:text-primary">
+                      <a href={s.url} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1 truncate font-mono text-xs text-muted-foreground hover:text-primary">
                         {shortUrl(s.url)} <ExternalLink className="size-3" />
                       </a>
                     )}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="hidden xl:table-cell">
                     <Badge variant="outline" className="capitalize">{s.type}</Badge>
                   </TableCell>
-                  <TableCell className="text-right tabular">{s.memberCount ? fmtNumber(s.memberCount) : "—"}</TableCell>
+                  <TableCell className="hidden text-right tabular lg:table-cell">{s.memberCount ? fmtNumber(s.memberCount) : "—"}</TableCell>
                   <TableCell><SourceStatusBadge status={s.status} /></TableCell>
-                  <TableCell className="whitespace-nowrap text-sm text-muted-foreground">{fmtDate(s.lastScrapedAt)}</TableCell>
+                  <TableCell className="hidden whitespace-nowrap text-sm text-muted-foreground 2xl:table-cell">{fmtDate(s.lastScrapedAt)}</TableCell>
                   <TableCell className="text-right tabular">
                     {s.postCount > 0 ? (
                       <Link
@@ -178,15 +179,19 @@ export function SourcesPanel() {
                       <span className="text-muted-foreground">0</span>
                     )}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="hidden xl:table-cell">
                     {renderCheck(s)}
                   </TableCell>
-                  <TableCell className="pr-6">
+                  <TableCell className="sticky right-0 bg-card pr-6 shadow-[-8px_0_8px_-8px_rgba(0,0,0,0.25)]">
                     <RowActions
                       source={s}
                       disabled={running}
                       onScrap={() => setScrapeFor(s)}
                       onRemoved={() => void load()}
+                      onStarted={() => {
+                        refresh();
+                        void load();
+                      }}
                     />
                   </TableCell>
                 </TableRow>
@@ -279,13 +284,48 @@ function RowActions({
   disabled,
   onScrap,
   onRemoved,
+  onStarted,
 }: {
   source: AgentSource;
   disabled: boolean;
   onScrap: () => void;
   onRemoved: () => void;
+  onStarted: () => void;
 }) {
   const { state } = useStore();
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [joinBusy, setJoinBusy] = useState(false);
+  const [answersOpen, setAnswersOpen] = useState(false);
+  const [answers, setAnswers] = useState<string[]>([]);
+  const isPage = source.type === "page";
+  // Joined / Not joined does not matter for Scrap or Sync All; a Join / Follow button
+  // shows only while the source is not joined yet.
+  const canJoin = source.status === "not-joined" || source.status === "questions";
+  const syncAll = async () => {
+    setSyncBusy(true);
+    const r = await startSyncSource(state.settings.agentUrl, { accountId: state.activeAccountId, sourceId: source.id });
+    setSyncBusy(false);
+    if (!r.ok) toast.error(r.error);
+    else {
+      toast.success(tr("Syncing all posts of {name}. Inbox work goes first, then this continues.", { name: source.name }));
+      onStarted();
+    }
+  };
+  const join = async (withAnswers?: string[]) => {
+    setJoinBusy(true);
+    const r = await joinSource(state.settings.agentUrl, source.id, {
+      accountId: state.activeAccountId,
+      joinCap: outreachSettings(state.settings).joinCap,
+      ...(withAnswers ? { answers: withAnswers } : {}),
+    });
+    setJoinBusy(false);
+    if (!r.ok) toast.error(r.error);
+    else {
+      toast.success(isPage ? tr("Following {name}…", { name: source.name }) : tr("Joining {name}…", { name: source.name }));
+      setAnswersOpen(false);
+      onStarted();
+    }
+  };
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -316,10 +356,36 @@ function RowActions({
     onRemoved();
   };
   return (
-    <div className="flex gap-1.5">
-      <Button size="sm" disabled={disabled} onClick={onScrap} title={tr("Scrape more posts from this source")}>
+    <div className="flex flex-wrap gap-1.5">
+      <Button size="sm" onClick={onScrap} title={tr("Scrape more posts from this source")}>
         {tr("Scrap")}
       </Button>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={syncBusy || source.postCount === 0}
+        onClick={() => void syncAll()}
+        title={source.postCount === 0 ? tr("Nothing to sync yet — scrape first") : tr("Re-sync every post of this source (comments and replies)")}
+      >
+        {syncBusy ? tr("Starting…") : tr("Sync All")}
+      </Button>
+      {canJoin && source.status !== "questions" && (
+        <Button size="sm" variant="outline" disabled={joinBusy} onClick={() => void join()}>
+          {isPage ? tr("Follow") : tr("Join")}
+        </Button>
+      )}
+      {source.status === "questions" && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            setAnswers((source.joinQuestions ?? []).map(() => ""));
+            setAnswersOpen(true);
+          }}
+        >
+          {tr("Answer questions")}
+        </Button>
+      )}
       <Button
         variant={armed ? "destructive" : "outline"}
         size="sm"
@@ -327,8 +393,35 @@ function RowActions({
         title={tr("Leaves/unfollows on Facebook and removes the record")}
         onClick={onDelete}
       >
-        {busy ? "Deleting…" : armed ? (failed ? "Force delete?" : "Confirm delete?") : "Delete"}
+        {busy ? tr("Deleting…") : armed ? (failed ? tr("Force delete?") : tr("Confirm delete?")) : tr("Delete")}
       </Button>
+      <Dialog open={answersOpen} onOpenChange={setAnswersOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{tr("Join questions")}</DialogTitle>
+            <DialogDescription>
+              {tr("This group asks questions before it accepts new members. Type YOUR answers — the agent never answers for you.")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            {(source.joinQuestions ?? []).map((q, i) => (
+              <div key={q} className="space-y-1">
+                <Label>{q}</Label>
+                <Input
+                  value={answers[i] ?? ""}
+                  onChange={(e) => setAnswers((a) => a.map((x, j) => (j === i ? e.target.value : x)))}
+                />
+              </div>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAnswersOpen(false)}>{tr("Cancel")}</Button>
+            <Button disabled={joinBusy || answers.some((a) => !a.trim())} onClick={() => void join(answers)}>
+              {tr("Send join request")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

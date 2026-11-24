@@ -51,6 +51,7 @@ import ai_models
 import questions
 import followups
 import help_requests
+import selfheal
 import jobs
 import sourcing_engine
 from browser import BROWSER, PRIORITY_BACKGROUND, PRIORITY_CHAT, profile_dir
@@ -191,6 +192,8 @@ def _post_view(post: dict) -> dict:
                 "text": r.get("text") or "",
                 "postedAt": r.get("posted_at"),
                 "postedAtLabel": r.get("posted_at_label") or "",
+                "commentId": r.get("fb_comment_id") or "",
+                "permalink": r.get("permalink") or "",
             }
             for r in (c.get("replies") or [])
         ]
@@ -200,6 +203,8 @@ def _post_view(post: dict) -> dict:
                 "text": c.get("text") or "",
                 "postedAt": c.get("posted_at"),
                 "postedAtLabel": c.get("posted_at_label") or "",
+                "commentId": c.get("fb_comment_id") or "",
+                "permalink": c.get("permalink") or "",
                 "replies": replies,
             }
         )
@@ -243,6 +248,10 @@ def _run_job_thread(job_id, kind, payload):
                 sourcing_engine.run_collect(
                     worker, page, db, job_row, should_stop, note=note
                 )
+            elif kind == "join":
+                import join_flow
+
+                join_flow.run_join(worker, page, db, job_row, should_stop, note=note)
             else:
                 sourcing_engine.run_sync(
                     worker, page, db, job_row, should_stop, note=note
@@ -316,6 +325,13 @@ def _start_job(kind, payload, job_row):
     return job_id, False
 
 
+def _int(v, default=0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _valid_facebook_url(url) -> bool:
     if not isinstance(url, str) or not url.strip():
         return False
@@ -386,42 +402,88 @@ def _sleep_interruptible(seconds: float) -> bool:
     return not chat.stop_requested()
 
 
+def _requeue_for_retry(payload, detail, step):
+    """Self-healing: keep the item queued and try again later."""
+    thread_id = payload.get("threadId") or ""
+    message_id = payload.get("messageId") or ""
+    attempt = int(payload.get("attempt") or 0) + 1
+    nxt = dict(payload)
+    nxt["attempt"] = attempt
+    nxt["strict"] = bool(step.get("strict")) or bool(payload.get("strict"))
+    nxt["checkSent"] = bool(step.get("check_sent")) or bool(payload.get("checkSent"))
+    wait = float(step.get("wait") or 0)
+    db.set_chat_thread(thread_id, status="starting", last_error="")
+    if message_id:
+        db.save_chat_message(message_id, thread_id, "agent", payload.get("firstMessage") or "", "pending-messenger")
+    chat.set_send_stage(message_id, "queued", f"retry {attempt} in {int(wait)}s ({detail[:80]})")
+    db.add_chat_event(thread_id, "retry", f"Problem ({detail[:80]}) - trying again automatically")
+    chat.schedule_retry(nxt, wait)
+
+
 def _start_queue_loop():
     """Run the queued first messages ONE AT A TIME, like a person:
     a random pause between two chats, the daily cap checked before
-    each, and any sign of trouble (logged out, checkpoint, blocked,
-    cap reached) ends the whole batch instead of retrying on and on."""
+    each. Self-healing (selfheal.py): a page that did not load relaunches
+    the browser and retries with backoff; an unconfirmed chat retries with
+    a stricter way to open it; an unknown failure stays queued; the 24h
+    message-request limit pauses NEW chats until it resets. Only PIN /
+    login / captcha / checkpoint wait for a human."""
     global _chat_start_busy, _chat_start_thread_id
     first = True
-    fatal = ""
     while True:
-        payload = chat.pop_start()
+        payload = chat.pop_start() or chat.pop_due_retry()
         if payload is None:
-            return
+            wait = chat.next_retry_in()
+            if wait is None:
+                return
+            if not _sleep_interruptible(min(5.0, wait + 0.2)):
+                chat.clear_start_queue("stopped - nothing was sent")
+                return
+            continue
         thread_id = payload.get("threadId") or ""
+        message_id = payload.get("messageId") or ""
         if chat.stop_requested():
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
         if chat.thread_forgotten(thread_id):
             continue
-        if fatal:
-            chat.fail_start(payload, fatal)
-            continue
         account_id = payload.get("accountId") or ""
         cap = int(payload.get("dailyCap") or 0)
-        if chat.count_sent_today(account_id) >= cap:
-            fatal = f"daily limit reached ({cap} messages today) - not sent"
-            chat.fail_start(payload, fatal)
+        if cap and chat.count_sent_today(account_id) >= cap:
+            chat.fail_start(payload, f"daily limit reached ({cap} messages today) - not sent")
             continue
-        if not first and not _sleep_interruptible(chat.start_gap_seconds()):
+        # A human-only problem (PIN / login / checkpoint) waits; it resolves itself.
+        while help_requests.get_help() and not chat.stop_requested():
+            chat.set_send_stage(message_id, "queued", "waiting for you (see the banner)")
+            threading.Event().wait(3.0)
+        # New chats pause while Facebook's message-request limit is on,
+        # and stop for today when our own new-chat cap is reached.
+        limit = int(payload.get("newChatCap") or 0)
+        waited = False
+        while not chat.stop_requested() and not chat.thread_forgotten(thread_id):
+            until = selfheal.paused_until()
+            if until:
+                chat.set_send_stage(message_id, "queued", f"new chats paused until {until[:16].replace('T', ' ')} UTC")
+            elif limit and chat.new_chats_today(account_id) >= limit and not payload.get("attempt_sent"):
+                until = "tomorrow"
+                chat.set_send_stage(message_id, "queued", f"daily new-chat cap ({limit}) reached - continues tomorrow")
+            else:
+                break
+            waited = True
+            if not _sleep_interruptible(20.0):
+                break
+        if chat.stop_requested():
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
-        # The browser is shared: wait until no scraping job / other start has it.
+        if chat.thread_forgotten(thread_id):
+            continue
+        if not first and not waited and not _sleep_interruptible(chat.start_gap_seconds()):
+            chat.fail_start(payload, "stopped - nothing was sent")
+            continue
+        # The browser is shared: wait until no other chat start has it.
         got = False
         while not chat.stop_requested() and not chat.thread_forgotten(thread_id):
             with _lock:
-                # Chat never waits for a scraping job: the job steps aside
-                # at its next safe point (priority browser queue).
                 if not _chat_start_busy:
                     _chat_start_busy = True
                     _chat_start_thread_id = thread_id
@@ -436,10 +498,27 @@ def _start_queue_loop():
         _run_chat_start(payload)  # clears the busy flag when done
         first = False
         row = db.get_chat_thread(thread_id) or {}
-        if row.get("status") == "failed" and chat.is_fatal_start_error(
-            row.get("last_error") or ""
-        ):
-            fatal = row.get("last_error") or "stopped after a problem"
+        if row.get("status") != "failed":
+            continue
+        detail = row.get("last_error") or ""
+        step = selfheal.next_step(detail, int(payload.get("attempt") or 0) + 1)
+        if step["action"] == "human":
+            # help_requests holds this very send; it resumes when the human
+            # has fixed it (detected automatically by _help_watcher_loop).
+            db.set_chat_thread(thread_id, status="starting", last_error="")
+            chat.set_send_stage(message_id, "queued", "waiting for you (see the banner)")
+        elif step["action"] == "pause":
+            selfheal.pause_new_chats()
+            chat.schedule_retry(dict(payload, attempt=int(payload.get("attempt") or 0), checkSent=True), 5)
+            db.set_chat_thread(thread_id, status="starting", last_error="")
+            db.add_chat_event(thread_id, "limit", "Facebook message request limit - new chats paused, will resume automatically")
+        elif step["action"] == "retry":
+            if step.get("relaunch"):
+                try:
+                    BROWSER.relaunch(_browser_account(account_id))
+                except Exception as exc:  # noqa: BLE001
+                    agent_log(f"browser relaunch failed: {exc}")
+            _requeue_for_retry(payload, detail, step)
 
 
 def _ensure_start_queue_thread():
@@ -537,6 +616,10 @@ app.include_router(dashboard_api.build_router(db))
 
 @app.get("/health")
 def health():
+    _ensure_join_recheck()
+    _ensure_help_watcher()
+    if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
+        _ensure_comment_thread()
     return {
         "ok": True,
         "service": "leadhunter-agent",
@@ -800,6 +883,62 @@ def _sync_all_worker(limit: int):
             _sync_all["finishedAt"] = datetime.now(timezone.utc).isoformat()
 
 
+@app.post("/sources/{source_id}/join")
+async def source_join(source_id: str, request: Request):
+    """Join a group / follow a page through the agent (one job, low
+    priority, single browser). Body: {accountId, answers?: [str]}."""
+    import json as _json
+
+    import join_flow
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    src = db.get_source_by_id(source_id)
+    if not src:
+        return JSONResponse(status_code=404, content={"detail": "source not found"})
+    if body.get("joinCap") is not None:
+        db.set_setting("joinCap", _int(body.get("joinCap"), join_flow.DEFAULT_JOIN_CAP))
+    if isinstance(body.get("answers"), list):
+        db.set_source_fields(source_id, join_answers=_json.dumps([str(a) for a in body["answers"]]))
+    job_id, _ = _start_job(
+        "join",
+        {"mode": "join"},
+        {"source_id": source_id, "account_id": body.get("accountId") or src.get("joined_by_account_id") or ""},
+    )
+    return JSONResponse(status_code=202, content={"jobId": job_id})
+
+
+_join_check_thread = None
+
+
+def _join_recheck_loop():
+    """Every so often, look again at groups where a join request is pending
+    (an admin may have approved it). One low-priority job per source."""
+    import join_flow
+
+    while True:
+        time.sleep(600)
+        try:
+            with db._connect() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM sources WHERE status='requested'").fetchall()]
+            for r in rows:
+                if join_flow.needs_recheck(r):
+                    _start_job(
+                        "join", {"mode": "check"},
+                        {"source_id": r["id"], "account_id": r.get("joined_by_account_id") or ""},
+                    )
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"join recheck failed: {exc}")
+
+
+def _ensure_join_recheck():
+    global _join_check_thread
+    if _join_check_thread is not None and _join_check_thread.is_alive():
+        return
+    _join_check_thread = threading.Thread(target=_join_recheck_loop, daemon=True)
+    _join_check_thread.start()
+
+
 @app.post("/sync-all")
 async def sync_all_start(request: Request):
     """Scrape every joined source one by one. Body: {accountId, limit}.
@@ -983,6 +1122,7 @@ async def chat_start_endpoint(request: Request):
         "topic": (body.get("topic") or "").strip(),
         "endGoal": (body.get("endGoal") or "").strip(),
         "dailyCap": daily_cap,
+        "newChatCap": _int(body.get("newChatCap")),
     }
     thread = threading.Thread(target=_run_chat_start, args=(payload,), daemon=True)
     thread.start()
@@ -1047,6 +1187,7 @@ async def chat_start_batch_endpoint(request: Request):
                 "topic": (it.get("topic") or "").strip(),
                 "endGoal": (it.get("endGoal") or "").strip(),
                 "dailyCap": daily_cap,
+                "newChatCap": _int(it.get("newChatCap")),
             }
         )
     if payloads:
@@ -1234,6 +1375,153 @@ def _message_view(m):
     }
 
 
+def _comment_view(a):
+    if not a:
+        return None
+    return {
+        "state": a["state"],
+        "draft": a.get("draft") or "",
+        "postedText": a.get("posted_text") or "",
+        "review": bool(a.get("review")),
+        "commentUrl": a.get("comment_url") or "",
+        "postUrl": a.get("post_url") or "",
+        "lastError": a.get("last_error") or "",
+        "commentedAt": a.get("commented_at"),
+    }
+
+
+def _source_joined_for_post(post_url: str):
+    """True / False when the post's source is known, None when unknown."""
+    if not post_url:
+        return None
+    post = db.get_post_by_url(post_url.split("?")[0]) or db.get_post_by_url(post_url)
+    if not post or not post.get("source_id"):
+        return None
+    src = db.get_source_by_id(post["source_id"])
+    if not src:
+        return None
+    return (src.get("status") or "joined") in ("joined", "following")
+
+
+@app.post("/comment/eligibility")
+async def comment_eligibility(request: Request):
+    """Which leads can use the comment flow? Body: {items: [{threadId, postUrl}]}.
+    The comment flow needs the account to be a member of the group."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    items = body.get("items") if isinstance(body, dict) and isinstance(body.get("items"), list) else []
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        joined = _source_joined_for_post(str(it.get("postUrl") or ""))
+        out.append({"threadId": it.get("threadId"), "joined": joined is not False})
+    return {"items": out}
+
+
+@app.post("/comment/start-batch")
+async def comment_start_batch(request: Request):
+    """Reach leads by commenting under their comment/post (comment flow).
+    Body: {items: [{threadId, accountId, profileUrl, profileName, commentUrl,
+    postUrl, sourceType, sourceText, topic, endGoal, sourceJoined}], review: bool,
+    commentCap?: int}. A source that is not Joined is rejected (the comment needs
+    membership). Nothing is posted here: drafts come first, then (review mode)
+    your approval."""
+    import comment_flow
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    items = body.get("items") if isinstance(body.get("items"), list) else []
+    if not items:
+        return JSONResponse(status_code=400, content={"detail": "items must be a non-empty list"})
+    if body.get("commentCap") is not None:
+        db.set_setting("commentCap", _int(body.get("commentCap"), comment_flow.DEFAULT_COMMENT_CAP))
+    ok_items, rejected = [], []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        joined = it.get("sourceJoined")
+        if joined is None:
+            joined = _source_joined_for_post(str(it.get("postUrl") or ""))
+        if joined is False:
+            rejected.append({"threadId": it.get("threadId"), "reason": "the group is not joined - use Messenger instead"})
+            continue
+        ok_items.append(it)
+    res = comment_flow.enqueue(ok_items, review=bool(body.get("review", True)))
+    res["rejected"] = rejected + res["rejected"]
+    if res["queued"]:
+        _ensure_comment_thread()
+    return res
+
+
+@app.post("/comment/approve")
+async def comment_approve(request: Request):
+    import comment_flow
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    ok, reason = comment_flow.approve(str(body.get("threadId") or ""), body.get("text"))
+    if not ok:
+        return JSONResponse(status_code=400, content={"detail": reason})
+    _ensure_comment_thread()
+    return {"ok": True}
+
+
+@app.post("/comment/reject")
+async def comment_reject(request: Request):
+    import comment_flow
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    if not comment_flow.reject(str(body.get("threadId") or "")):
+        return JSONResponse(status_code=404, content={"detail": "not found"})
+    _ensure_comment_thread()
+    return {"ok": True}
+
+
+_comment_thread = None
+
+
+def _comment_loop():
+    """Drafts (local model, no browser), then posts approved comments and
+    monitors replies - all on the single browser queue at LOW priority."""
+    import comment_flow
+
+    last_monitor = 0.0
+    idle = 0
+    while True:
+        try:
+            comment_flow.draft_pass(note=agent_log)
+            work = bool(db.list_comment_actions(("approved",)))
+            monitor_due = (
+                bool(db.list_comment_actions(comment_flow.ACTIVE_STATES))
+                and time.monotonic() - last_monitor >= 60
+            )
+            if work or monitor_due:
+                accounts = {a.get("account_id") or "" for a in db.list_comment_actions(("approved", *comment_flow.ACTIVE_STATES))}
+                for acct in accounts or {""}:
+                    account = _browser_account(acct)
+
+                    def _pass(page, acct=acct):
+                        worker = FacebookWorker()
+                        comment_flow.post_pass(worker, page, note=agent_log)
+                        comment_flow.monitor_pass(worker, page, note=agent_log)
+
+                    BROWSER.run_with_page(account, False, _pass, priority=PRIORITY_BACKGROUND)
+                last_monitor = time.monotonic()
+            idle = 0 if (work or monitor_due) else idle + 1
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"comment loop failed: {exc}")
+        time.sleep(15)
+
+
+def _ensure_comment_thread():
+    global _comment_thread
+    if _comment_thread is not None and _comment_thread.is_alive():
+        return
+    _comment_thread = threading.Thread(target=_comment_loop, daemon=True)
+    _comment_thread.start()
+
+
 @app.get("/chat/messages")
 def chat_messages_endpoint(threadId: str = "", before: str = "", limit: int = 40):
     """One page of a chat's messages, newest page first: the `limit`
@@ -1264,6 +1552,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
     quiet poll then stays small however many chats and messages exist."""
     out = []
     replies = {r["thread_id"]: r for r in db.list_replies()}
+    actions = {a["thread_id"]: a for a in db.list_comment_actions()}
     for row in db.list_chat_threads():
         messages = db.list_chat_messages(row["id"])
         if recent > 0:
@@ -1283,6 +1572,13 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 # Reply queue: pending / drafting / ready (null = nothing waiting)
                 "replyState": (replies.get(row["id"]) or {}).get("state"),
                 "waitingSince": (replies.get(row["id"]) or {}).get("waiting_since"),
+                "channel": row.get("channel") or "messenger",
+                "linkPending": bool(row.get("link_pending")),
+                "comment": _comment_view(actions.get(row["id"])),
+                "events": [
+                    {"id": e["id"], "kind": e["kind"], "text": e["text"], "createdAt": e["created_at"]}
+                    for e in db.list_chat_events(row["id"])
+                ][-60:],
                 "messages": [_message_view(m) for m in messages],
             }
         )
@@ -1502,9 +1798,89 @@ def _resume_after_help() -> str:
     return "Thank you — the agent has started sending that message again."
 
 
+def _help_cleared(kind: str, account_id: str) -> bool:
+    """Has the human fixed it? PIN: the PIN screen is gone. Login /
+    checkpoint: the session is alive again. Runs on the browser thread
+    at chat priority; never tries to get around a PIN/captcha itself."""
+    account = _browser_account(account_id)
+
+    def _check(page):
+        worker = FacebookWorker()
+        if kind == "pin":
+            if worker.pin_screen_present(page):
+                return False
+            return True
+        return worker.check_session_with_retry(page, None) == "ok"
+
+    try:
+        return bool(BROWSER.run_with_page(account, False, _check, priority=PRIORITY_CHAT))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _help_watcher_loop():
+    """Detect by itself that the human has fixed PIN / login / checkpoint
+    and carry on - no 'I fixed it' click needed."""
+    while True:
+        time.sleep(20)
+        info = help_requests.get_help()
+        if not info:
+            continue
+        kind = str(info.get("kind") or "")
+        if kind not in ("pin", "login", "checkpoint"):
+            continue
+        # With no PIN stored the agent cannot enter it: only the page decides.
+        if _help_cleared(kind, help_requests.waiting_account()):
+            agent_log("help request cleared by itself - continuing")
+            _resume_after_help()
+
+
+_help_watcher_thread = None
+
+
+def _ensure_help_watcher():
+    global _help_watcher_thread
+    if _help_watcher_thread is not None and _help_watcher_thread.is_alive():
+        return
+    _help_watcher_thread = threading.Thread(target=_help_watcher_loop, daemon=True)
+    _help_watcher_thread.start()
+
+
 @app.get("/agent/help")
 def agent_help_endpoint():
+    _ensure_help_watcher()
     return {"help": help_requests.get_help()}
+
+
+@app.post("/agent/help/check")
+async def agent_help_check_endpoint():
+    """Look right now whether the human has fixed the PIN / login / checkpoint."""
+    info = help_requests.get_help()
+    if not info:
+        return {"ok": True, "detail": "Nothing needs you right now."}
+    kind = str(info.get("kind") or "")
+    if kind not in ("pin", "login", "checkpoint"):
+        return {"ok": True, "detail": "The agent is handling this by itself."}
+    cleared = await asyncio.to_thread(_help_cleared, kind, help_requests.waiting_account())
+    if cleared:
+        return {"ok": True, "detail": _resume_after_help()}
+    return {"ok": True, "detail": "Not fixed yet - the agent keeps checking by itself."}
+
+
+@app.get("/chat/limits")
+def chat_limits_endpoint(accountId: str = ""):
+    """Banner data: is NEW-chat sending paused (Facebook limit / own cap)?"""
+    info = selfheal.pause_info()
+    return {
+        "paused": info["paused"],
+        "until": info["until"],
+        "reason": info["reason"],
+        "queued": chat.start_queue_size(),
+        "newChatsToday": chat.new_chats_today(accountId),
+        "commentsToday": db.count_comments_on(accountId, datetime.now(timezone.utc).date().isoformat()),
+    }
+
+
 
 
 @app.get("/agent/help/screenshot")

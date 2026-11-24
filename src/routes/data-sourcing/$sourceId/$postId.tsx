@@ -1,3 +1,4 @@
+import { FbLink } from "@/components/fb-link";
 import { Link, createFileRoute } from "@tanstack/react-router";
 import { Download, ExternalLink } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -151,6 +152,7 @@ function PostDetailPage() {
                             {shortUrl(c.author.url)}
                           </a>
                         )}
+                        <FbLink url={c.permalink} fallbackUrl={post.postUrl} label={tr("Open on Facebook")} />
                       </div>
                       <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">{c.text}</p>
                     </div>
@@ -168,6 +170,7 @@ function PostDetailPage() {
                               {shortUrl(r.author.url)}
                             </a>
                           )}
+                          <FbLink url={r.permalink} fallbackUrl={post.postUrl} label={tr("Open on Facebook")} />
                         </div>
                         <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">{r.text}</p>
                       </div>

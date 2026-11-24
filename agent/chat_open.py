@@ -282,7 +282,32 @@ def _who(page, uids, user):
     return got if isinstance(got, dict) else {}
 
 
-def open_chat(worker, page, profile_url, ctx):
+def attempt_order(strict, known_url, popup_url, button_url, candidate_ids):
+    """The ways to open a chat, in order. Strict (a retry after "cannot
+    confirm"): the known thread URL first, then the profile id, then a
+    Messenger search by name - never the profile popup, and every way is
+    verified against the header name before anything is sent."""
+    out = []
+    if strict:
+        if known_url:
+            out.append(("known thread", known_url))
+        if button_url:
+            out.append(("Message button", button_url))
+        for uid in candidate_ids:
+            out.append(("profile id", f"{BASE}/messages/t/{uid}"))
+        out.append(("messenger search", None))
+        return out
+    if popup_url:
+        out.append(("profile popup", popup_url))
+    if button_url:
+        out.append(("Message button", button_url))
+    for uid in candidate_ids:
+        out.append(("profile id", f"{BASE}/messages/t/{uid}"))
+    out.append(("messenger search", None))
+    return out
+
+
+def open_chat(worker, page, profile_url, ctx, strict=False, known_url=""):
     """Return (thread_url, detail). thread_url is None on failure.
     Never raises."""
     if _should_stop(ctx):
@@ -301,8 +326,9 @@ def open_chat(worker, page, profile_url, ctx):
         user = _username(profile_url)
         candidates = _candidate_ids(page, profile_url, viewer)  # while on the profile
 
-        attempts = []  # (how, thread_url)
         _close_popups(page)
+        popup_url = None
+        button_url = None
         if worker._click_first_visible(page, _MESSAGE_BUTTONS):
             _pause(page, 2.5)
             try:
@@ -312,15 +338,17 @@ def open_chat(worker, page, profile_url, ctx):
                     and first in (page.inner_text("body") or "").lower()
                 ):
                     if mark_popup(page, name):
-                        attempts.append(("profile popup", "compose:" + name))
+                        popup_url = "compose:" + name
             except Exception:
                 pass
             via_button = _find_thread(page, ctx)
             if via_button and not _is_self(via_button, viewer):
-                attempts.append(("Message button", via_button))
-        for uid in candidates:
-            attempts.append(("profile id", f"{BASE}/messages/t/{uid}"))
-        attempts.append(("messenger search", None))
+                button_url = via_button
+        attempts = attempt_order(
+            strict,
+            known_url if known_url and not _is_self(known_url, viewer) else "",
+            popup_url, button_url, candidates,
+        )  # (how, thread_url)
 
         fallback_url = None
         seen = ""
@@ -375,11 +403,7 @@ def open_chat(worker, page, profile_url, ctx):
         if fallback_url and help_requests.is_confirmed(profile_url):
             return fallback_url, "opened (confirmed by you)"
         worker.report_stuck(
-            page,
-            ctx,
-            f"the agent could not confirm the open chat is with '{name}'. If the "
-            "screenshot below shows the right person's chat, just "
-            "press 'I fixed it — Continue'",
+            page, ctx, f"the agent could not confirm the open chat is with '{name}'"
         )
         return None, (
             f"cannot confirm the open chat is with '{name}' | "

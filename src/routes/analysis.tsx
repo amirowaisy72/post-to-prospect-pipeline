@@ -70,6 +70,8 @@ function AnalysisHome() {
   const [selected, setSelected] = useState<string[]>([]);
   const [criteria, setCriteria] = useState("");
   const [quantity, setQuantity] = useState(state.settings.leadRules.defaultLeadsCount || 20);
+  // Optional: stop (and complete) once this many matches exist - set before the run starts.
+  const [stopAtText, setStopAtText] = useState("");
   const [offline, setOffline] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [runs, setRuns] = useState<AnalysisSummary[]>([]);
@@ -139,6 +141,7 @@ function AnalysisHome() {
       sourceIds: selected,
       criteria: criteria.trim(),
       quantity: Math.max(1, Math.floor(quantity) || 20),
+      ...(Math.floor(Number(stopAtText)) >= 1 ? { stopAt: Math.floor(Number(stopAtText)) } : {}),
       rescan,
       ...(training ? { training } : {}),
     });
@@ -284,6 +287,11 @@ function AnalysisHome() {
               <Label htmlFor="qty">{tr("How many people?")}</Label>
               <Input id="qty" type="number" min={1} max={500} value={quantity} onChange={(e) => setQuantity(Number(e.target.value))} className="tabular" />
               <p className="text-xs text-muted-foreground">{tr("All data is checked; the best of these go to Leads.")}</p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="stop-at">{tr("Stop after how many matches? (optional)")}</Label>
+              <Input id="stop-at" type="number" min={1} value={stopAtText} onChange={(e) => setStopAtText(e.target.value)} placeholder={tr("empty = all data")} className="tabular" />
+              <p className="text-xs text-muted-foreground">{tr("Once this many matches are found, the analysis stops and completes on its own.")}</p>
             </div>
             <div className="rounded-lg border bg-muted/40 p-3 text-sm">
               <p className="text-xs text-muted-foreground">{tr("AI model (from Configurations)")}</p>

@@ -15,7 +15,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter
 
-_RECENT_LIMIT = 12
+_RECENT_LIMIT = 8  # the Dashboard shows only the latest 8 events
+_PAGE_SIZE = 25
+_ALL_LIMIT = 400
 
 
 def _today() -> str:
@@ -46,6 +48,77 @@ def _match_people(conn, account_id: str) -> set:
                 if key:
                     people.add(key)
     return people
+
+
+def collect_events(conn, acc: str, per_source: int) -> list[dict]:
+    """Meaningful events (each links to its page in the app), newest first."""
+    _RECENT = per_source
+    t_args: tuple = (acc,) if acc else ()
+    and_acc = "AND t.account_id = ? " if acc else ""
+    join = "FROM chat_messages m JOIN chat_threads t ON t.id = m.thread_id "
+    events: list[dict] = []
+    for row in conn.execute(
+        "SELECT j.kind, j.status, j.message, j.finished_at, j.new_posts, j.posts_processed, "
+        "s.name AS source_name FROM jobs j LEFT JOIN sources s ON s.id = j.source_id "
+        "WHERE j.finished_at IS NOT NULL AND j.status IN ('done', 'incomplete') "
+        "ORDER BY j.finished_at DESC LIMIT ?",
+        (_RECENT,),
+    ).fetchall():
+        kind = {"scrape": "Scraped", "sync": "Synced", "collect": "Found sources for"}.get(row["kind"], "Finished")
+        n = row["new_posts"] if row["kind"] != "sync" else row["posts_processed"]
+        events.append(
+            {
+                "type": "sourcing",
+                "text": f"{kind} {row['source_name'] or 'sources'}: {n} post(s)",
+                "at": row["finished_at"],
+                "to": "/data-sourcing",
+            }
+        )
+    try:
+        for row in conn.execute(
+            "SELECT id, finished_at, criteria, matches FROM analysis_runs "
+            "WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT ?",
+            (_RECENT,),
+        ).fetchall():
+            try:
+                n = len(json.loads(row["matches"] or "[]"))
+            except ValueError:
+                n = 0
+            events.append(
+                {
+                    "type": "analysis",
+                    "text": f"Analysis finished: {n} match(es) for “{(row['criteria'] or '')[:60]}”",
+                    "at": row["finished_at"],
+                    "to": "/analysis",
+                    "runId": row["id"],
+                }
+            )
+    except Exception:
+        pass
+    for row in conn.execute(
+        "SELECT t.profile_name AS name, m.created_at AS at, m.text AS text "
+        + join + "WHERE m.role = 'candidate' " + and_acc + "ORDER BY m.created_at DESC LIMIT ?",
+        (*t_args, _RECENT),
+    ).fetchall():
+        events.append(
+            {
+                "type": "reply",
+                "text": f"{row['name'] or 'Someone'} replied: {(row['text'] or '')[:70]}",
+                "at": row["at"],
+                "to": "/inbox",
+            }
+        )
+    for row in conn.execute(
+        f"SELECT t.profile_name AS name, t.updated_at AS at FROM chat_threads t "
+        f"{'WHERE t.account_id = ? AND' if acc else 'WHERE'} t.status = 'completed' "
+        "ORDER BY t.updated_at DESC LIMIT ?",
+        (*t_args, _RECENT),
+    ).fetchall():
+        events.append(
+            {"type": "completed", "text": f"Chat with {row['name'] or 'someone'} completed", "at": row["at"], "to": "/inbox"}
+        )
+    events.sort(key=lambda e: e.get("at") or "", reverse=True)
+    return events
 
 
 def compute_stats(db, account_id: str = "") -> dict:
@@ -109,17 +182,31 @@ def compute_stats(db, account_id: str = "") -> dict:
         }
         join = "FROM chat_messages m JOIN chat_threads t ON t.id = m.thread_id "
         and_acc = "AND t.account_id = ? " if acc else ""
-        chatting = _one(
-            conn,
-            "SELECT COUNT(DISTINCT m.thread_id) " + join +
-            "WHERE m.role = 'agent' AND m.delivery = 'sent' " + and_acc,
-            t_args,
+        # ONE definition for cards and funnel: a chat is "started" when a first
+        # message was really sent (Messenger) or a comment was posted. Every
+        # later stage counts DISTINCT people out of the started ones.
+        started_sql = (
+            "SELECT t.id FROM chat_threads t WHERE t.status != 'failed' AND (EXISTS ("
+            "SELECT 1 FROM chat_messages m WHERE m.thread_id = t.id AND m.role = 'agent' AND m.delivery = 'sent') "
+            "OR EXISTS (SELECT 1 FROM comment_actions c WHERE c.thread_id = t.id "
+            "AND c.state IN ('posted','followed-up','replied','they-messaged','no-response')))"
+            + (" AND t.account_id = ?" if acc else "")
         )
-        replied = _one(
-            conn,
-            "SELECT COUNT(DISTINCT m.thread_id) " + join + "WHERE m.role = 'candidate' " + and_acc,
-            t_args,
-        )
+        started = {r[0] for r in conn.execute(started_sql, t_args).fetchall()}
+        replied_ids = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT m.thread_id " + join + "WHERE m.role = 'candidate' " + and_acc, t_args
+            ).fetchall()
+        } & started
+        completed_ids = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT t.id FROM chat_threads t WHERE t.status = 'completed' {and_acc}", t_args
+            ).fetchall()
+        } & started
+        chatting = len(started)
+        replied = len(replied_ids)
         replies_received = _one(
             conn, "SELECT COUNT(*) " + join + "WHERE m.role = 'candidate' " + and_acc, t_args
         )
@@ -141,69 +228,7 @@ def compute_stats(db, account_id: str = "") -> dict:
             (today, *t_args),
         )
 
-        # Recent meaningful events (each links to its page in the app).
-        events: list[dict] = []
-        for row in conn.execute(
-            "SELECT j.kind, j.status, j.message, j.finished_at, j.new_posts, j.posts_processed, "
-            "s.name AS source_name FROM jobs j LEFT JOIN sources s ON s.id = j.source_id "
-            "WHERE j.finished_at IS NOT NULL AND j.status IN ('done', 'incomplete') "
-            "ORDER BY j.finished_at DESC LIMIT ?",
-            (_RECENT_LIMIT,),
-        ).fetchall():
-            kind = {"scrape": "Scraped", "sync": "Synced", "collect": "Found sources for"}.get(row["kind"], "Finished")
-            n = row["new_posts"] if row["kind"] != "sync" else row["posts_processed"]
-            events.append(
-                {
-                    "type": "sourcing",
-                    "text": f"{kind} {row['source_name'] or 'sources'}: {n} post(s)",
-                    "at": row["finished_at"],
-                    "to": "/data-sourcing",
-                }
-            )
-        try:
-            for row in conn.execute(
-                "SELECT id, finished_at, criteria, matches FROM analysis_runs "
-                "WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT ?",
-                (_RECENT_LIMIT,),
-            ).fetchall():
-                try:
-                    n = len(json.loads(row["matches"] or "[]"))
-                except ValueError:
-                    n = 0
-                events.append(
-                    {
-                        "type": "analysis",
-                        "text": f"Analysis finished: {n} match(es) for “{(row['criteria'] or '')[:60]}”",
-                        "at": row["finished_at"],
-                        "to": "/analysis",
-                        "runId": row["id"],
-                    }
-                )
-        except Exception:
-            pass
-        for row in conn.execute(
-            "SELECT t.profile_name AS name, m.created_at AS at, m.text AS text "
-            + join + "WHERE m.role = 'candidate' " + and_acc + "ORDER BY m.created_at DESC LIMIT ?",
-            (*t_args, _RECENT_LIMIT),
-        ).fetchall():
-            events.append(
-                {
-                    "type": "reply",
-                    "text": f"{row['name'] or 'Someone'} replied: {(row['text'] or '')[:70]}",
-                    "at": row["at"],
-                    "to": "/inbox",
-                }
-            )
-        for row in conn.execute(
-            f"SELECT t.profile_name AS name, t.updated_at AS at FROM chat_threads t "
-            f"{'WHERE t.account_id = ? AND' if acc else 'WHERE'} t.status = 'completed' "
-            "ORDER BY t.updated_at DESC LIMIT ?",
-            (*t_args, _RECENT_LIMIT),
-        ).fetchall():
-            events.append(
-                {"type": "completed", "text": f"Chat with {row['name'] or 'someone'} completed", "at": row["at"], "to": "/inbox"}
-            )
-        events.sort(key=lambda e: e.get("at") or "", reverse=True)
+        events = collect_events(conn, acc, _ALL_LIMIT)
 
         # Per-account table
         per_account = []
@@ -237,7 +262,9 @@ def compute_stats(db, account_id: str = "") -> dict:
                 }
             )
 
-    active = sum(n for st, n in by_status.items() if st not in ("done", "completed"))
+    active = len(
+        [1 for tid in started if (db.get_chat_thread(tid) or {}).get("status") not in ("done", "completed")]
+    )
     return {
         "sources": sources,
         "posts": posts,
@@ -245,21 +272,37 @@ def compute_stats(db, account_id: str = "") -> dict:
         "people": people,
         "analysed": analysed,
         "matches": matches,
-        "inInbox": threads_total,
+        "inInbox": chatting,  # same number as the funnel's "In Inbox" stage
         "activeChats": active,
         "chatting": chatting,
         "replied": replied,
         "repliesReceived": replies_received,
         "messagesSent": messages_sent,
-        "completed": by_status.get("completed", 0),
+        "completed": len(completed_ids),
         "today": {"newPeople": new_people, "messagesSent": sent_today, "repliesReceived": replies_today},
         "recent": events[:_RECENT_LIMIT],
+        "recentLimit": _RECENT_LIMIT,
+        "recentTotal": len(events),
         "perAccount": per_account,
     }
 
 
 def build_router(db) -> APIRouter:
     r = APIRouter()
+
+    @r.get("/dashboard/events")
+    def dashboard_events(accountId: str = "", page: int = 1, pageSize: int = _PAGE_SIZE):
+        """Every recent event, 25 per page (the Dashboard shows only 8)."""
+        size = max(1, min(int(pageSize or _PAGE_SIZE), 100))
+        with db._connect() as conn:
+            events = collect_events(conn, (accountId or "").strip(), _ALL_LIMIT)
+        total = len(events)
+        pages = max(1, (total + size - 1) // size)
+        page = max(1, min(int(page or 1), pages))
+        return {
+            "events": events[(page - 1) * size : page * size],
+            "page": page, "pages": pages, "total": total, "pageSize": size,
+        }
 
     @r.get("/dashboard/stats")
     def dashboard_stats(accountId: str = ""):

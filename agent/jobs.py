@@ -192,6 +192,8 @@ def _with_timestamps(node, collected_at):
             node.get("posted_at_exact"), node.get("posted_at_label"), collected_at
         ),
         "posted_at_label": node.get("posted_at_label") or "",
+        "fb_comment_id": node.get("fb_comment_id") or "",
+        "fb_parent_comment_id": node.get("fb_parent_comment_id") or "",
         "replies": [],
     }
     for reply in node.get("replies") or []:

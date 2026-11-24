@@ -16,6 +16,16 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 
+def _questions(raw) -> list:
+    import json
+
+    try:
+        v = json.loads(raw or "[]")
+        return [str(x) for x in v] if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
 def _source_view(row: dict) -> dict:
     return {
         "id": row["id"],
@@ -24,6 +34,7 @@ def _source_view(row: dict) -> dict:
         "url": row.get("url") or "",
         "memberCount": row.get("member_count"),
         "status": row.get("status") or "joined",
+        "joinQuestions": _questions(row.get("join_questions")),
         "accountId": row.get("joined_by_account_id") or "",
         "lastScrapedAt": row.get("last_scraped_at"),
         "postCount": int(row.get("post_count") or 0),

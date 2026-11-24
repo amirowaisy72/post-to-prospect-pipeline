@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 import first_message
 import followups
 import local_llm
+import selfheal
 import questions
 import safety
 
@@ -589,8 +590,7 @@ _FATAL_MARKERS = (
     "checkpoint",
     "blocked the agent",
     "needs your help",
-    "page did not load",
-)
+)  # "page did not load" is self-healed now (selfheal.py), it no longer ends a batch
 
 
 def start_gap_seconds() -> float:
@@ -647,7 +647,43 @@ def pop_start() -> dict | None:
 
 def start_queue_size() -> int:
     with _START_LOCK:
-        return len(_START_QUEUE)
+        return len(_START_QUEUE) + len(_RETRY)
+
+
+# Items waiting for a later try (self-healing): [(due_monotonic, payload)].
+_RETRY: list = []
+
+
+def schedule_retry(payload: dict, delay: float) -> None:
+    with _START_LOCK:
+        _RETRY.append((time.monotonic() + max(0.0, delay), payload))
+
+
+def pop_due_retry() -> dict | None:
+    now = time.monotonic()
+    with _START_LOCK:
+        for i, (due, payload) in enumerate(_RETRY):
+            if due <= now:
+                _RETRY.pop(i)
+                return payload
+    return None
+
+
+def next_retry_in() -> float | None:
+    with _START_LOCK:
+        if not _RETRY:
+            return None
+        return max(0.0, min(d for d, _ in _RETRY) - time.monotonic())
+
+
+def new_chats_today(account_id: str) -> int:
+    return db.count_new_chats_on(account_id, datetime.now(timezone.utc).date().isoformat())
+
+
+def seconds_until_utc_midnight() -> float:
+    now = datetime.now(timezone.utc)
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+    return (nxt - now).total_seconds()
 
 
 def fail_start(payload: dict, reason: str) -> None:
@@ -673,8 +709,9 @@ def fail_start(payload: dict, reason: str) -> None:
 def clear_start_queue(reason: str = "stopped") -> int:
     """Drop every queued start (Stop all chatting). Nothing is sent."""
     with _START_LOCK:
-        dropped = list(_START_QUEUE)
+        dropped = list(_START_QUEUE) + [p for _, p in _RETRY]
         _START_QUEUE.clear()
+        _RETRY.clear()
     for payload in dropped:
         fail_start(payload, reason)
     return len(dropped)
@@ -1245,6 +1282,10 @@ def watch_once(worker, page, note=None) -> dict:
         summary["errors"].append(session_message(state))
         return summary
     summary["ok"] = True
+    try:
+        recover_links(worker, page, ctx, note)
+    except Exception as exc:  # noqa: BLE001
+        note(f"chat: link recovery failed: {exc}")
     db.purge_finished_replies()  # nothing is ever written to done / completed chats
     approved = {t.get("threadId"): t for t in cfg["threads"] if t.get("threadId")}
     if not approved:
@@ -1344,6 +1385,78 @@ def _ai_first_message(payload, fallback, note):
         return fallback
     print("chat: first message written locally")
     return result["text"]
+
+
+def _find_already_sent(worker, page, ctx, payload, text):
+    """Look for an earlier, possibly-sent copy of ``text``: first in the
+    known thread, then in the Messenger inbox / Message Requests rows.
+    Returns the thread url (or "compose-unknown") when found, else None."""
+    thread_id = payload.get("threadId") or ""
+    row = db.get_chat_thread(thread_id) or {}
+    known = row.get("messenger_thread_url") or ""
+    try:
+        if known:
+            msgs = worker.read_thread_messages(page, known, ctx)
+            if selfheal.text_already_there(msgs, text):
+                return known
+    except Exception:
+        pass
+    name = payload.get("profileName") or ""
+    for source in ("inbox", "message_requests"):
+        try:
+            rows = worker.read_messenger_threads(page, ctx, source)
+        except Exception:
+            rows = []
+        url = selfheal.inbox_row_has_text(rows, name, text)
+        if url:
+            return url
+    return None
+
+
+def _finish_already_sent(thread_id, message_id, account_id, text, thread_url, result):
+    """The message is already there: mark Sent, send nothing."""
+    if not thread_forgotten(thread_id):
+        db.save_chat_message(
+            message_id or _new_id("msg"), thread_id, "agent", text, "sent",
+            sent_at=_now_iso(), created_at=_now_iso(),
+        )
+        db.set_chat_thread(
+            thread_id, status="active", last_error="", messenger_thread_url=thread_url,
+            link_pending=0, first_sent_at=_now_iso(), channel="messenger",
+        )
+        db.add_chat_event(thread_id, "sent", "First message was already in the chat - marked Sent (nothing re-sent)")
+    set_send_stage(message_id, "sent")
+    result["ok"] = True
+    result["threadUrl"] = thread_url
+    result["detail"] = "already sent earlier - not sent again"
+    return result
+
+
+def recover_links(worker, page, ctx, note=None) -> int:
+    """Background: threads that were SENT but whose Messenger link was not
+    visible yet. Look for their 'You: <text>' row and store the link."""
+    note = note or (lambda m: None)
+    pending = [t for t in db.list_chat_threads() if t.get("link_pending") and not t.get("messenger_thread_url")]
+    if not pending:
+        return 0
+    rows = []
+    for source in ("inbox", "message_requests"):
+        try:
+            rows += worker.read_messenger_threads(page, ctx, source)
+        except Exception:
+            pass
+    fixed = 0
+    for t in pending:
+        sent = [m for m in db.list_chat_messages(t["id"]) if m.get("role") == "agent" and m.get("delivery") == "sent"]
+        if not sent:
+            continue
+        url = selfheal.inbox_row_has_text(rows, t.get("profile_name") or "", sent[0].get("text") or "")
+        if url:
+            db.set_chat_thread(t["id"], messenger_thread_url=url, link_pending=0)
+            db.add_chat_event(t["id"], "info", "Chat link found")
+            note(f"chat: recovered the chat link for {t.get('profile_name')}")
+            fixed += 1
+    return fixed
 
 
 def start_chat(worker, page, payload: dict, note=None) -> dict:
@@ -1448,9 +1561,26 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        if state in ("logged_out", "checkpoint", "blocked"):
+            import help_requests
+
+            help_requests.raise_help(
+                "login" if state == "logged_out" else "checkpoint", result["detail"]
+            )
         return result
     set_send_stage(message_id, "opening chat")
-    thread_url, detail = chat_open.open_chat(worker, page, profile_url, ctx)
+    # A retry must never duplicate: if an earlier try already put this text
+    # into a chat, find it first (Messenger list / Message Requests).
+    if payload.get("attempt") or payload.get("checkSent"):
+        found_url = _find_already_sent(worker, page, ctx, payload, first_message)
+        if found_url is not None:
+            return _finish_already_sent(thread_id, message_id, account_id, first_message, found_url, result)
+    ctx["strict"] = bool(payload.get("strict"))
+    thread_url, detail = chat_open.open_chat(
+        worker, page, profile_url, ctx,
+        strict=bool(payload.get("strict")),
+        known_url=(db.get_chat_thread(thread_id) or {}).get("messenger_thread_url") or "",
+    )
     if not thread_url:
         result["detail"] = f"could not open a chat: {detail}"
         set_send_stage(message_id, "failed", result["detail"])
@@ -1466,6 +1596,15 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
                 thread_id, worker.read_thread_messages(page, thread_url, ctx)
             )
         _HISTORY_DONE.add(thread_id)
+    except Exception:
+        pass
+    # Same text already in this chat (a previous try went through)? Then it
+    # is SENT - never type it a second time.
+    try:
+        if not thread_url.startswith("compose:") and (payload.get("attempt") or payload.get("checkSent")):
+            existing = worker.read_thread_messages(page, thread_url, ctx)
+            if selfheal.text_already_there(existing, first_message):
+                return _finish_already_sent(thread_id, message_id, account_id, first_message, thread_url, result)
     except Exception:
         pass
     if stopped():
@@ -1522,6 +1661,10 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
             )
         if not ok:
             last_error = detail
+            if selfheal.classify_failure(detail) == selfheal.RATE_LIMIT:
+                until = selfheal.pause_new_chats()
+                db.add_chat_event(thread_id, "limit", "Facebook message request limit - new chats paused")
+                note(f"chat: message request limit reached - new chats paused until {until}")
             break
         sent_any = True
     if not sent_any:
@@ -1531,6 +1674,16 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
         return result
     set_send_stage(message_id, "sent")
+    now_iso = _now_iso()
+    db.set_chat_thread(thread_id, first_sent_at=now_iso, channel="messenger")
+    db.add_chat_event(thread_id, "sent", "First message sent on Messenger")
+    if ctx.get("link_pending") and not ctx.get("new_thread_url"):
+        # Sent for real; the chat just is not listed yet. Recover later.
+        db.set_chat_thread(thread_id, link_pending=1, status="active", last_error="")
+        db.add_chat_event(thread_id, "info", "Chat link not visible yet - will be recovered in the background")
+        result["ok"] = True
+        result["detail"] = "sent (chat link will be recovered later)"
+        return result
     # A first message to a stranger lands in Message Requests until
     # they accept — check honestly and report it.
     try:

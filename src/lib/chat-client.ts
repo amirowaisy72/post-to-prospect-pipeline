@@ -39,6 +39,8 @@ export interface ChatStartInput {
   topic?: string;
   endGoal?: string;
   dailyCap: number;
+  /** New chats per day (own cap, below Facebook's message-request limit). */
+  newChatCap?: number;
 }
 
 export interface ChatWatchThread {
@@ -247,6 +249,8 @@ export interface DashboardStats {
   completed: number;
   today: { newPeople: number; messagesSent: number; repliesReceived: number };
   recent: { type: string; text: string; at: string | null; to: string; runId?: string }[];
+  recentLimit?: number;
+  recentTotal?: number;
   perAccount: {
     accountId: string;
     sources: number;
@@ -445,4 +449,96 @@ export async function agentLogs(
   agentUrl: string,
 ): Promise<ChatResult<{ lines: string[] }>> {
   return call(agentUrl, "/agent/logs", undefined, 8000);
+}
+
+// ---------------------------------------------------------------------
+// Round 2: limits banner, comment flow, join / follow, dashboard events
+// ---------------------------------------------------------------------
+export interface ChatLimits {
+  /** New chats are paused (Facebook's message-request limit). */
+  paused: boolean;
+  until: string | null;
+  reason: string;
+  queued: number;
+  newChatsToday: number;
+  commentsToday: number;
+}
+
+export async function chatLimits(agentUrl: string, accountId = ""): Promise<ChatResult<ChatLimits>> {
+  return call(agentUrl, `/chat/limits${accountId ? `?accountId=${encodeURIComponent(accountId)}` : ""}`, undefined, 6000);
+}
+
+export interface CommentStartItem {
+  threadId: string;
+  accountId: string;
+  profileUrl: string;
+  profileName: string;
+  commentUrl: string;
+  postUrl: string;
+  sourceType: "comment" | "post";
+  sourceText: string;
+  topic?: string;
+  endGoal?: string;
+}
+
+/** Comment flow: the agent drafts a comment under the person's comment/post (review mode: you approve). */
+export async function commentStartBatch(
+  agentUrl: string,
+  items: CommentStartItem[],
+  opts: { review: boolean; commentCap: number },
+): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[] }>> {
+  return call(agentUrl, "/comment/start-batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, review: opts.review, commentCap: opts.commentCap }),
+  }, 30000);
+}
+
+export async function commentApprove(agentUrl: string, threadId: string, text?: string): Promise<ChatResult<{ ok: boolean }>> {
+  return call(agentUrl, "/comment/approve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadId, ...(text !== undefined ? { text } : {}) }),
+  }, 15000);
+}
+
+export async function commentReject(agentUrl: string, threadId: string): Promise<ChatResult<{ ok: boolean }>> {
+  return call(agentUrl, "/comment/reject", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadId }),
+  }, 15000);
+}
+
+/** Which of these leads can use the comment flow (the group must be Joined)? */
+export async function commentEligibility(
+  agentUrl: string,
+  items: { threadId: string; postUrl: string }[],
+): Promise<ChatResult<{ items: { threadId: string; joined: boolean }[] }>> {
+  return call(agentUrl, "/comment/eligibility", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+  }, 10000);
+}
+
+export interface DashboardEvent {
+  type: string;
+  text: string;
+  at: string | null;
+  to: string;
+  runId?: string;
+}
+
+export async function dashboardEvents(
+  agentUrl: string,
+  page: number,
+  accountId = "",
+): Promise<ChatResult<{ events: DashboardEvent[]; page: number; pages: number; total: number; pageSize: number }>> {
+  return call(
+    agentUrl,
+    `/dashboard/events?page=${page}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ""}`,
+    undefined,
+    10000,
+  );
 }

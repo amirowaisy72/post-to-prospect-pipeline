@@ -1,3 +1,4 @@
+import { FbLink } from "@/components/fb-link";
 import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { CheckCircle2, ChevronLeft, ExternalLink, Play, Plus, Sparkles, Square, ThumbsDown, ThumbsUp, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -63,6 +64,8 @@ function AnalysisQueryPage() {
   const [page, setPage] = useState(0);
   const [shrinkTo, setShrinkTo] = useState("");
   const [stopAt, setStopAt] = useState("");
+  // The limit you just typed shows at once (the agent's own progress catches up a moment later).
+  const [pendingLimit, setPendingLimit] = useState<{ runId: string; n: number } | null>(null);
   const [labels, setLabels] = useState<Record<string, "yes" | "no">>({});
   const [hidden, setHidden] = useState<Set<string>>(new Set());
 
@@ -80,6 +83,11 @@ function AnalysisQueryPage() {
   const liveAttempt = attempts.find((r) => isRunLive(r)) ?? null;
   const focus = liveAttempt ?? attempts[0] ?? null;
   const live = !!liveAttempt;
+  // exactly what you typed, immediately; the agent's value takes over once it matches
+  const shownLimit =
+    pendingLimit && liveAttempt && pendingLimit.runId === liveAttempt.id
+      ? pendingLimit.n
+      : (liveAttempt?.progress.stopAt ?? 0);
 
   const attemptKey = attempts.map((r) => `${r.id}:${r.status}:${r.matchCount}`).join("|");
   const load = useCallback(async () => {
@@ -191,6 +199,7 @@ function AnalysisQueryPage() {
       return;
     }
     toast.success(`Once ${q} matches are found, the analysis will stop and complete`);
+    setPendingLimit({ runId: liveAttempt.id, n: q });
     setShrinkTo("");
   };
   const addOne = (m: AnalysisMatch) => {
@@ -301,8 +310,8 @@ function AnalysisQueryPage() {
           {liveAttempt && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
               <span><b className="tabular">{liveAttempt.matchCount}</b> {tr("matches found so far.")}</span>
-              {(liveAttempt.progress.stopAt ?? 0) > 0 ? (
-                <Badge variant="accent">{tr("Limit: will stop at")} {liveAttempt.progress.stopAt} {tr("matches")}</Badge>
+              {shownLimit > 0 ? (
+                <Badge variant="accent">{tr("Limit: will stop at")} {shownLimit} {tr("matches")}</Badge>
               ) : (
                 <span className="text-muted-foreground">{tr("No limit — all data will be checked.")}</span>
               )}
@@ -356,6 +365,7 @@ function AnalysisQueryPage() {
                     </div>
                     <p className="text-sm text-foreground">{m.reason}</p>
                     <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{m.quote}”</blockquote>
+                    <FbLink url={m.commentUrl || m.reference?.commentUrl} fallbackUrl={m.reference?.postUrl || m.postUrl} label={m.where === "post" ? tr("Open the post") : tr("Open the comment")} />
                     {m.reference && (
                       <details className="rounded-lg border bg-muted/40 p-3 text-sm">
                         <summary className="cursor-pointer font-semibold text-foreground">{tr("Why this person?")}</summary>
@@ -376,6 +386,7 @@ function AnalysisQueryPage() {
                               {m.reference.parentText && <p className="mt-1 whitespace-pre-wrap">{tr("In reply to:")} {m.reference.parentText}</p>}
                             </div>
                           )}
+                          <FbLink url={m.commentUrl || m.reference.commentUrl} fallbackUrl={m.reference.postUrl || m.postUrl} label={tr("Open the matched comment")} />
                           {(m.reference.postUrl || m.postUrl) && (
                             <a href={m.reference.postUrl || m.postUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-primary">
                               {m.reference.postTitle || m.postTitle || "Open post"} <ExternalLink className="size-3" />

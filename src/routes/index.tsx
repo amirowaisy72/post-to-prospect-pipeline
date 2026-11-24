@@ -20,6 +20,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { dashboardStats, type DashboardStats } from "@/lib/chat-client";
 import { fmtAgo } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { buildFunnel } from "@/lib/dashboard-funnel";
 import { isOpenLead } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 
@@ -86,15 +87,16 @@ function Dashboard() {
     { label: "Completed", value: s?.completed, icon: CheckCircle2, to: "/inbox" },
   ] as const;
 
-  const funnel = [
-    { label: "Sourced", hint: "people seen in collected posts", value: s?.people },
-    { label: "Analysed", hint: "checked by the AI", value: s?.analysed },
-    { label: "Matched", hint: "found by an analysis", value: s?.matches },
-    { label: "Added to Leads", hint: "you added them", value: leadsAdded },
-    { label: "Chatting", hint: "first message sent", value: s?.chatting },
-    { label: "Replied", hint: "wrote back", value: s?.replied },
-    { label: "Completed", hint: "end goal reached", value: s?.completed },
-  ];
+  // One definition for cards and funnel (see lib/dashboard-funnel.ts).
+  const funnel = buildFunnel({
+    sourced: s?.people,
+    analysed: s?.analysed,
+    matched: s?.matches,
+    added: leadsAdded,
+    inInbox: s?.inInbox,
+    replied: s?.replied,
+    completed: s?.completed,
+  });
   const top = Math.max(1, ...funnel.map((f) => f.value ?? 0));
 
   // Recent activity: meaningful events only, each linking to its page.
@@ -104,7 +106,7 @@ function Dashboard() {
       .map((a) => ({ type: "leads", text: a.message, at: a.at as string | null, to: "/leads" }));
     return [...(s?.recent ?? []), ...own]
       .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
-      .slice(0, 10);
+      .slice(0, 8); // only the latest 8; the rest is on the Activity page
   }, [s, state.activity]);
 
   const accountRows = state.accounts.map((a) => {
@@ -161,10 +163,9 @@ function Dashboard() {
           </CardHeader>
           <CardContent>
             <ol className="space-y-2.5" aria-label={t("Funnel")}>
-              {funnel.map((f, i) => {
+              {funnel.map((f) => {
                 const pct = f.value == null ? 0 : Math.max(2, Math.round((f.value / top) * 100));
-                const prev = i > 0 ? funnel[i - 1]?.value : null;
-                const conv = prev && f.value != null ? Math.round((f.value / prev) * 100) : null;
+                const conv = f.value != null ? f.pct : null;
                 return (
                   <li key={f.label} className="grid grid-cols-[130px_1fr_auto] items-center gap-3 text-sm">
                     <span className="font-medium text-foreground">{t(f.label)}</span>
@@ -267,6 +268,11 @@ function Dashboard() {
         <Card className="shadow-card lg:col-span-2">
           <CardHeader className="pb-2">
             <CardTitle className="text-base">{t("Recent activity")}</CardTitle>
+            <CardDescription>
+              <Link to="/activity" className="font-medium text-primary hover:underline">
+                {t("View all")}
+              </Link>
+            </CardDescription>
           </CardHeader>
           <CardContent>
             {events.length === 0 ? (
