@@ -62,12 +62,13 @@ describe("opening message regenerated before chat start when from an older promp
     expect(firstMessageIsStale(lead(1, { firstMessageVersion: "fm1", firstMessageEdited: true }))).toBe(false);
   });
   it("a message from before versions existed is stale only when plain-template or known-bad", () => {
-    const old = { firstMessageVersion: undefined };
-    expect(firstMessageIsStale(lead(1, old))).toBe(false); // may be a hand edit: left alone
-    expect(firstMessageIsStale(lead(1, { ...old, firstMessageState: "fallback" }))).toBe(true);
-    expect(
-      firstMessageIsStale(lead(1, { ...old, firstMessage: "Wondering what you think are some common reasons and tips?" })),
-    ).toBe(true);
+    const legacy = (over: Partial<Lead> = {}): Lead => {
+      const { firstMessageVersion: _v, ...rest } = lead(1, over);
+      return rest;
+    };
+    expect(firstMessageIsStale(legacy())).toBe(false); // may be a hand edit: left alone
+    expect(firstMessageIsStale(legacy({ firstMessageState: "fallback" }))).toBe(true);
+    expect(firstMessageIsStale(legacy({ firstMessage: "Wondering what you think are some common reasons and tips?" }))).toBe(true);
   });
   it("marks only stale open leads of the account as pending", () => {
     const s = base([lead(1, { firstMessageVersion: "fm1" }), lead(2), lead(3, { firstMessageVersion: "fm1", firstMessageEdited: true })]);

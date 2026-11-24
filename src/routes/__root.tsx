@@ -4,6 +4,7 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useRouterState,
   HeadContent,
   Scripts,
   type ErrorComponentProps,
@@ -153,6 +154,10 @@ function AppContent() {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  // The Inbox is a full-height chat app: the page itself never scrolls
+  // (the chat list and the message area scroll inside it).
+  const pathname = useRouterState({ select: (r) => r.location.pathname });
+  const fullHeight = pathname === "/inbox";
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -162,9 +167,15 @@ function RootComponent() {
           <SidebarProvider>
           <div className="flex min-h-screen w-full">
             <AppSidebar />
-            <SidebarInset className="min-w-0 bg-background">
+            <SidebarInset className={`min-w-0 bg-background ${fullHeight ? "h-svh overflow-hidden" : ""}`}>
               <AppHeader />
-              <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
+              <main
+                className={
+                  fullHeight
+                    ? "flex min-h-0 w-full flex-1 flex-col overflow-hidden"
+                    : "mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8"
+                }
+              >
                 <AppContent />
               </main>
             </SidebarInset>

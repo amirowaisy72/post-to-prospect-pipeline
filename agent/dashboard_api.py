@@ -77,6 +77,17 @@ def compute_stats(db, account_id: str = "") -> dict:
         except Exception:  # analysis tables not created yet
             analysed = 0
         try:
+            people = _one(conn, "SELECT COUNT(*) FROM ix_person")
+        except Exception:
+            people = 0
+        if people == 0:  # analysis index not built yet: count authors directly
+            people = _one(
+                conn,
+                "SELECT COUNT(*) FROM (SELECT author_url AS u FROM posts WHERE author_url != '' "
+                "UNION SELECT author_url FROM comments WHERE author_url != '' "
+                "UNION SELECT author_url FROM replies WHERE author_url != '')",
+            )
+        try:
             matches = len(_match_people(conn, acc))
         except Exception:
             matches = 0
@@ -231,6 +242,7 @@ def compute_stats(db, account_id: str = "") -> dict:
         "sources": sources,
         "posts": posts,
         "comments": comments + replies,
+        "people": people,
         "analysed": analysed,
         "matches": matches,
         "inInbox": threads_total,

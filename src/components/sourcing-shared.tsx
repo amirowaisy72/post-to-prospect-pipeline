@@ -34,7 +34,11 @@ export function useLiveJob(): {
       return;
     }
     setOnline(true);
-    const live = r.value.jobs.find((j) => isJobLive(j)) ?? null;
+    // Prefer the job that is running now over one waiting in the queue.
+    const live =
+      r.value.jobs.find((j) => j.status === "running" || j.status === "stop-requested") ??
+      r.value.jobs.find((j) => isJobLive(j)) ??
+      null;
     if (lastId.current && (!live || live.id !== lastId.current)) {
       setDoneTick((n) => n + 1);
       const ended = r.value.jobs.find((j) => j.id === lastId.current);
@@ -74,6 +78,7 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
   const [busy, setBusy] = useState(false);
   if (!job) return null;
   const stopping = job.status === "stop-requested" || busy;
+  const queued = job.status === "queued";
   const onStop = async () => {
     setBusy(true);
     const r = await stopJob(state.settings.agentUrl, job.id);
@@ -94,7 +99,8 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
               ? `${job.newPosts} new posts saved`
               : ""}
         </span>
-        {stopping && (
+        {queued && <span className="text-muted-foreground">· waiting in the queue</span>}
+        {stopping && !queued && (
           <span className="text-amber-600">· will stop after the current post finishes…</span>
         )}
       </div>

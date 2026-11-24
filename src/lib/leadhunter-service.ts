@@ -1668,6 +1668,8 @@ export interface LiveChatThread {
     text: string;
     delivery: ChatDelivery;
     sentAt?: string | null;
+    /** When the message was stored on the agent (a reply's real time). */
+    createdAt?: string | null;
     sendStage?: string | null;
     sendStageSince?: string | null;
     sendStageDetail?: string | null;
@@ -1785,7 +1787,7 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
         threadId: thread.threadId,
         role: lm.role,
         text: lm.text,
-        createdAt: lm.sentAt || new Date().toISOString(),
+        createdAt: lm.createdAt || lm.sentAt || new Date().toISOString(),
         delivery: lm.delivery,
         sendStage: lm.sendStage ?? null,
         sendStageSince: lm.sendStageSince ?? null,

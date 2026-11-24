@@ -29,6 +29,7 @@ import {
   chatInstructions,
   chatStartBatch,
   chatHealth,
+  chatMessagesPage,
   chatStart,
   chatStop,
   chatThreads,
@@ -144,7 +145,9 @@ interface StoreValue {
   deleteChatThread: (threadId: string) => Promise<boolean>;
   /** Poll the agent for live thread states and merge them in.
    * Returns whether the agent is reachable and watching. */
-  refreshChatLive: () => Promise<{ online: boolean; watching: boolean }>;
+  refreshChatLive: (openThreadId?: string) => Promise<{ online: boolean; watching: boolean }>;
+  /** Load one older page of an open chat. Resolves with whether more remain. */
+  loadOlderMessages: (threadId: string) => Promise<{ loaded: number; hasMore: boolean }>;
   /** (Re)send the approved-thread watch list + script + key to the
    * agent, so it watches Messenger for replies. No-op when there is
    * nothing active to watch. */
@@ -667,11 +670,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           toast.error(r.error);
           return false;
         }
-        setState(r.value);
+        // Optimistic: the message shows at once as "sending" - the agent
+        // confirms (or fails) it later through the poll.
+        const marked = svc.markMessageDelivery(r.value, messageId, "pending-messenger");
+        const shown = marked.ok ? marked.value : r.value;
+        setState(shown);
         // Hand it to the agent for live delivery; a failed hand-off
-        // leaves it as a draft with a retry. Pass the fresh state —
+        // leaves it as a draft with a retry. Pass the fresh state -
         // stateRef.current does not contain the message yet.
-        await deliver(thread, messageId, r.value);
+        const handedOver = await deliver(thread, messageId, shown);
+        if (!handedOver) {
+          setState((prev) => ({
+            ...prev,
+            chatMessages: prev.chatMessages.map((m) =>
+              m.id === messageId && m.delivery === "pending-messenger" ? { ...m, delivery: "in-app" } : m,
+            ),
+          }));
+        }
         return true;
       },
       deleteChatThread: async (threadId) => {
@@ -695,11 +710,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
         return true;
       },
-      refreshChatLive: async () => {
+      loadOlderMessages: async (threadId) => {
+        const s = stateRef.current;
+        const mine = svc.messagesForThread(s, threadId);
+        const oldest = mine[0];
+        const r = await chatMessagesPage(s.settings.agentUrl, threadId, oldest ? oldest.id : "", 40);
+        if (!r.ok) return { loaded: 0, hasMore: false };
+        setState((prev) =>
+          svc.mergeLiveThreads(prev, [{ threadId, status: "", messages: r.value.messages }]),
+        );
+        return { loaded: r.value.messages.length, hasMore: r.value.hasMore };
+      },
+      refreshChatLive: async (openThreadId) => {
         const s = stateRef.current;
         const health = await chatHealth(s.settings.agentUrl);
         if (!health.ok) return { online: false, watching: false };
-        const threads = await chatThreads(s.settings.agentUrl);
+        const threads = await chatThreads(s.settings.agentUrl, {
+          light: true,
+          ...(openThreadId ? { openThreadId } : {}),
+        });
         if (threads.ok) {
           setState((prev) => svc.mergeLiveThreads(prev, threads.value.threads));
           const q: Record<string, { state: string; waitingSince: string | null }> = {};

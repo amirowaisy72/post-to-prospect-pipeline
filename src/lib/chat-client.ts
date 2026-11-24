@@ -206,11 +206,64 @@ export async function aiTest(
   }, 330000);
 }
 
-/** Live thread states for the app to poll. */
+/** Live thread states for the app to poll. `light` asks for only the
+ * newest few messages per chat plus the newest page of the open chat,
+ * so a quiet poll stays small however many chats exist. */
 export async function chatThreads(
   agentUrl: string,
+  opts?: { light?: boolean; openThreadId?: string },
 ): Promise<ChatResult<{ threads: ChatAgentThread[]; watching: boolean }>> {
-  return call(agentUrl, "/chat/threads", undefined, 8000);
+  const q = opts?.light
+    ? `?recent=3&openLimit=60${opts.openThreadId ? `&open=${encodeURIComponent(opts.openThreadId)}` : ""}`
+    : "";
+  return call(agentUrl, `/chat/threads${q}`, undefined, 8000);
+}
+
+/** One page of older messages of a chat (the `limit` before `before`). */
+export async function chatMessagesPage(
+  agentUrl: string,
+  threadId: string,
+  before: string,
+  limit = 40,
+): Promise<ChatResult<{ messages: LiveChatThread["messages"]; hasMore: boolean }>> {
+  const q = `?threadId=${encodeURIComponent(threadId)}&limit=${limit}${before ? `&before=${encodeURIComponent(before)}` : ""}`;
+  return call(agentUrl, `/chat/messages${q}`, undefined, 8000);
+}
+
+export interface DashboardStats {
+  sources: number;
+  posts: number;
+  comments: number;
+  /** Different people seen in the collected data (post authors and commenters). */
+  people: number;
+  analysed: number;
+  matches: number;
+  inInbox: number;
+  activeChats: number;
+  chatting: number;
+  replied: number;
+  repliesReceived: number;
+  messagesSent: number;
+  completed: number;
+  today: { newPeople: number; messagesSent: number; repliesReceived: number };
+  recent: { type: string; text: string; at: string | null; to: string; runId?: string }[];
+  perAccount: {
+    accountId: string;
+    sources: number;
+    posts: number;
+    inInbox: number;
+    active: number;
+    replied: number;
+    completed: number;
+  }[];
+}
+
+/** Live numbers for the Dashboard, straight from the agent's database. */
+export async function dashboardStats(
+  agentUrl: string,
+  accountId = "",
+): Promise<ChatResult<DashboardStats>> {
+  return call(agentUrl, `/dashboard/stats${accountId ? `?accountId=${encodeURIComponent(accountId)}` : ""}`, undefined, 10000);
 }
 
 /** Save one chat's instructions (what to talk about, end goal) on the agent. */

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { SourceAnalysisSheet } from "@/components/source-analysis-sheet";
 import { SourceStatusBadge } from "@/components/badges";
+import { SyncAllButton } from "@/components/sync-all";
 import { EmptyState } from "@/components/page-header";
 import { JobBanner, useLiveJob } from "@/components/sourcing-shared";
 import { Badge } from "@/components/ui/badge";
@@ -27,10 +28,12 @@ import {
   type AgentSource,
   type RejectedSource,
 } from "@/lib/sourcing-client";
+import { useT } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
 
 export function SourcesPanel() {
   const { state } = useStore();
+  const t = useT();
   const accountId = state.activeAccountId;
   const agentUrl = state.settings.agentUrl;
   const { job, doneTick, online, refresh, finished, clearFinished } = useLiveJob();
@@ -95,9 +98,12 @@ export function SourcesPanel() {
             Groups and pages the agent found or you added. Click a scraped count to see its posts.
           </CardDescription>
         </div>
-        <Button onClick={() => setAddOpen(true)} disabled={!accountId || running}>
-          <Plus /> Add Source
-        </Button>
+        <div className="flex flex-col items-end gap-2 sm:flex-row sm:items-start">
+          <SyncAllButton agentUrl={agentUrl} accountId={accountId} onProgress={() => void load()} />
+          <Button onClick={() => setAddOpen(true)} disabled={!accountId || running}>
+            <Plus /> {t("Add Source")}
+          </Button>
+        </div>
       </CardHeader>
       <CardContent className="px-0">
         {!accountId && (

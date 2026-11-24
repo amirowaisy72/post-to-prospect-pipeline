@@ -74,7 +74,7 @@ export function inboxPrompt(ctx: InboxDraftContext): string {
     `Tone: ${ctx.script.tone}`,
     `Rules:\n${ctx.script.rules}`,
     "",
-    `The person (${ctx.profileName}) was shortlisted from this ${ctx.sourceType}: “${ctx.sourceText}”.`,
+    `The person (${ctx.profileName}) was found from this ${ctx.sourceType}: “${ctx.sourceText}”.`,
     `Introduction used: ${ctx.script.introduction}`,
     "",
     "Conversation so far:",
@@ -217,7 +217,7 @@ export function mockReply(prompt: string, ctx: ChatContext): string {
       .slice(0, ctx.defaultLeadsCount)
       .map((l, i) => `${i + 1}. **${l.name}** — *${l.priority}*. ${l.reason}`);
     return [
-      `**${ctx.accountName}** has **${ctx.newLeads} new** and **${ctx.shortlisted} shortlisted** leads. The top ones:`,
+      `**${ctx.accountName}** has **${ctx.newLeads}** leads waiting for a chat. The top ones:`,
       "",
       ...lines,
     ].join("\n");

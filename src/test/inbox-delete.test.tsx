@@ -260,7 +260,8 @@ describe("Inbox message as yourself", () => {
     await renderAt("/inbox");
     fireEvent.click(await screen.findByText("Zainab"));
 
-    const reply = await screen.findByText(ZAINAB_REPLY);
+    // the text also shows as the chat-list preview: pick the message bubble
+    const reply = (await screen.findAllByText(ZAINAB_REPLY)).find((el) => el.className.includes("rounded-2xl"))!;
     expect(reply.closest("div")).toHaveClass("bg-muted");
     expect(reply.parentElement?.parentElement).toHaveClass("justify-start");
 

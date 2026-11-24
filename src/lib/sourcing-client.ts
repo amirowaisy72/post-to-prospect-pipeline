@@ -73,7 +73,36 @@ export interface AgentJob {
 }
 
 export const isJobLive = (j: { status: string } | null | undefined) =>
-  !!j && (j.status === "running" || j.status === "stop-requested");
+  !!j && (j.status === "running" || j.status === "stop-requested" || j.status === "queued");
+
+export interface SyncAllSource {
+  id: string;
+  name: string;
+  type: "group" | "page";
+  status: "pending" | "running" | "done" | "failed" | "skipped" | "stopped";
+  message: string;
+  newPosts: number;
+}
+
+export interface SyncAllState {
+  running: boolean;
+  stopRequested: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  total: number;
+  /** 1-based position of the source being worked on. */
+  index: number;
+  /** Sources already finished (done, failed, skipped or stopped). */
+  completed: number;
+  sources: SyncAllSource[];
+}
+
+export const startSyncAll = (url: string, b: { accountId: string; limit: number }) =>
+  call<SyncAllState>(url, "/sync-all", post(b));
+
+export const getSyncAll = (url: string) => call<SyncAllState>(url, "/sync-all", undefined, 8000);
+
+export const stopSyncAll = (url: string) => call<SyncAllState>(url, "/sync-all/stop", post({}));
 
 const DOWN = "The agent is not running — start run-agent.bat.";
 

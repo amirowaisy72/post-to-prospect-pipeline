@@ -1,55 +1,56 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import {
+  AlertCircle,
+  ArrowLeft,
   Ban,
+  Check,
+  CheckCheck,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Flag,
-  Inbox as InboxIcon,
   MessageSquarePlus,
+  PanelRightClose,
+  PanelRightOpen,
+  Search,
   Send,
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
-import { EmptyState, PageHeader } from "@/components/page-header";
 import { AgentHelpCard } from "@/components/agent-help-card";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
-import { messagesForThread, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { EmptyState } from "@/components/page-header";
+import { useLang, useT } from "@/lib/i18n";
+import { sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
 import { mockInboxReply } from "@/lib/mock-chat";
 import { useActiveAccountData, useStore } from "@/lib/store";
-import type { ChatMessage, ChatScript, InboxSourceType } from "@/lib/types";
+import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
 
 export const Route = createFileRoute("/inbox")({
   head: () => ({
     meta: [
       { title: "Inbox — LeadHunter" },
-      {
-        name: "description",
-        content:
-          "Chat with shortlisted candidates. The agent opens with their comment or post, then follows your script.",
-      },
+      { name: "description", content: "Chat with the leads you started a conversation with." },
       { property: "og:title", content: "Inbox — LeadHunter" },
-      {
-        property: "og:description",
-        content:
-          "Chat with shortlisted candidates. The agent opens with their comment or post, then follows your script.",
-      },
+      { property: "og:description", content: "Chat with the leads you started a conversation with." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -57,17 +58,61 @@ export const Route = createFileRoute("/inbox")({
   component: InboxPage,
 });
 
-const timeOf = (iso: string) =>
-  new Date(iso).toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+type View = "all" | "active" | "completed" | "done";
+const PAGE_OF_MESSAGES = 50;
+const LIST_LIMIT = 100;
+const READ_KEY = "leadhunter:inbox-read";
 
-/** Per-message delivery label — see sendStatusCaption in
- * leadhunter-service (live send stage + age, or the plain reason
- * when a send failed). */
+const readMap = (): Record<string, string> => {
+  try {
+    const raw = window.localStorage.getItem(READ_KEY);
+    const v = raw ? (JSON.parse(raw) as unknown) : {};
+    return v && typeof v === "object" ? (v as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+};
+const writeMap = (m: Record<string, string>) => {
+  try {
+    window.localStorage.setItem(READ_KEY, JSON.stringify(m));
+  } catch {
+    /* storage can be blocked: unread badges then reset on reload */
+  }
+};
+
+const initials = (name: string) =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]!.toUpperCase())
+    .join("") || "?";
+
+const dayKey = (iso: string) => {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+};
+
+function Avatar({ name, size = "md" }: { name: string; size?: "md" | "lg" }) {
+  return (
+    <span
+      className={`grid shrink-0 place-items-center rounded-full bg-primary/15 font-semibold text-primary ${
+        size === "lg" ? "size-11 text-sm" : "size-9 text-xs"
+      }`}
+      aria-hidden="true"
+    >
+      {initials(name)}
+    </span>
+  );
+}
+
+function DeliveryIcon({ m }: { m: ChatMessage }) {
+  if (m.role !== "agent") return null;
+  if (m.delivery === "sent") return <CheckCheck className="size-3 text-success" aria-hidden="true" />;
+  if (m.delivery === "failed") return <AlertCircle className="size-3 text-destructive" aria-hidden="true" />;
+  if (m.delivery === "pending-messenger") return <Clock className="size-3" aria-hidden="true" />;
+  return <Check className="size-3" aria-hidden="true" />;
+}
 
 function InboxPage() {
   const {
@@ -75,24 +120,29 @@ function InboxPage() {
     createChatThread,
     addChatMessage,
     setThreadStatus,
-    updateChatScript,
     startChatDelivery,
     sendOwnMessage,
     deleteChatThread,
     refreshChatLive,
+    loadOlderMessages,
     sendChatWatch,
     stopAllChatting,
     completeThread,
     updateThreadInstructions,
     replyQueue,
   } = useStore();
+  const t = useT();
+  const { lang } = useLang();
   const { accountId } = useActiveAccountData();
   const account = state.accounts.find((a) => a.id === accountId);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
-  const boxRef = useRef<HTMLDivElement>(null);
-  const [showForm, setShowForm] = useState(false);
+  const [view, setView] = useState<View>("all");
+  const [search, setSearch] = useState("");
+  const [listLimit, setListLimit] = useState(LIST_LIMIT);
+  const [detailsOpen, setDetailsOpen] = useState(true);
+  const [mobileDetails, setMobileDetails] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
   const [profileUrl, setProfileUrl] = useState("");
   const [profileName, setProfileName] = useState("");
   const [sourceType, setSourceType] = useState<InboxSourceType>("comment");
@@ -102,22 +152,23 @@ function InboxPage() {
   const [formError, setFormError] = useState("");
   const [replyText, setReplyText] = useState("");
   const [ownText, setOwnText] = useState("");
-  const [draft, setDraft] = useState<ChatScript>(state.chatScript);
-  // Per-chat instructions (what to talk about / the end goal) being edited.
   const [topicText, setTopicText] = useState("");
   const [goalText, setGoalText] = useState("");
-  const [view, setView] = useState<"all" | "active" | "completed" | "done">("all");
-  // Live agent state: null = not checked yet.
   const [agentOnline, setAgentOnline] = useState<boolean | null>(null);
   const [watching, setWatching] = useState(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  // Two-click in-page delete confirm (same pattern as Sources):
-  // first click arms, second click deletes. 8 s arm timeout.
+  const [shown, setShown] = useState(PAGE_OF_MESSAGES);
+  const [olderBusy, setOlderBusy] = useState(false);
+  const [noMoreOlder, setNoMoreOlder] = useState(false);
+  const [readAt, setReadAt] = useState<Record<string, string>>({});
+  // Two-click in-page delete confirm: first click arms, second deletes (8 s).
   const [armedOpen, setArmedOpen] = useState(false);
   const [armedRowId, setArmedRowId] = useState<string | null>(null);
   const armTimer = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
   useEffect(
     () => () => {
       if (armTimer.current) window.clearTimeout(armTimer.current);
@@ -128,23 +179,18 @@ function InboxPage() {
   // Switching account resets the page.
   useEffect(() => {
     setSelectedId(null);
-    setShowForm(false);
+    setNewOpen(false);
     setArmedOpen(false);
     setArmedRowId(null);
   }, [accountId]);
-  // Keep the script editor in sync when the saved script changes elsewhere.
-  useEffect(() => setDraft(state.chatScript), [state.chatScript]);
 
-  // Poll the chat agent for live thread states; (re)start the watcher
-  // when it is down but active threads exist. Polls every 10s while
-  // this page is open. The ref holds the latest store actions so the
-  // interval never restarts on store changes.
+  // Light polling of the agent: small answers, faster while a chat is open.
   const liveRef = useRef({ refreshChatLive, sendChatWatch });
   liveRef.current = { refreshChatLive, sendChatWatch };
   useEffect(() => {
     let cancelled = false;
     const poll = () => {
-      void liveRef.current.refreshChatLive().then((r) => {
+      void liveRef.current.refreshChatLive(selectedId ?? undefined).then((r) => {
         if (cancelled) return;
         setAgentOnline(r.online);
         setWatching(r.watching);
@@ -156,70 +202,151 @@ function InboxPage() {
       });
     };
     poll();
-    const timer = window.setInterval(poll, 10000);
+    const timer = window.setInterval(poll, selectedId ? 4000 : 10000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [accountId]);
+  }, [accountId, selectedId]);
 
-  const allThreads = threadsForAccount(state, accountId);
-  // Priority: client replied and waiting (0), failed send (1), other active (2), done (3).
-  const rank = (t: (typeof allThreads)[number]) => {
-    if (t.status !== "active") return 3;
-    const last = messagesForThread(state, t.id).at(-1);
+  // One pass over the messages: per-chat lists (sorted) for the whole page.
+  const byThread = useMemo(() => {
+    const map = new Map<string, ChatMessage[]>();
+    for (const m of state.chatMessages) {
+      const list = map.get(m.threadId);
+      if (list) list.push(m);
+      else map.set(m.threadId, [m]);
+    }
+    for (const list of map.values()) list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return map;
+  }, [state.chatMessages]);
+
+  const allThreads = useMemo(() => threadsForAccount(state, accountId), [state, accountId]);
+  const lastOf = useCallback((id: string) => byThread.get(id)?.at(-1), [byThread]);
+
+  // Unread = replies newer than what you last looked at. A chat seen for
+  // the first time counts as read (old replies are not "new").
+  useEffect(() => {
+    const m = readMap();
+    let changed = false;
+    for (const th of allThreads) {
+      if (!m[th.id]) {
+        m[th.id] = lastOf(th.id)?.createdAt ?? new Date().toISOString();
+        changed = true;
+      }
+    }
+    if (changed) writeMap(m);
+    setReadAt(m);
+  }, [allThreads, lastOf]);
+  const unreadOf = (id: string) => {
+    const r = readAt[id];
+    return (byThread.get(id) ?? []).filter((m) => m.role === "candidate" && (!r || m.createdAt > r)).length;
+  };
+
+  const rank = (th: ChatThread) => {
+    if (th.status !== "active") return 3;
+    const last = lastOf(th.id);
     if (!last) return 2;
     if (last.role === "candidate") return 0;
     if (last.delivery === "failed") return 1;
     return 2;
   };
-  const lastAt = (id: string) => messagesForThread(state, id).at(-1)?.createdAt ?? "";
-  const sortedAll = [...allThreads].sort(
-    (a, b) => rank(a) - rank(b) || lastAt(b.id).localeCompare(lastAt(a.id)),
+  const sortedAll = useMemo(
+    () =>
+      [...allThreads].sort(
+        (a, b) => rank(a) - rank(b) || (lastOf(b.id)?.createdAt ?? "").localeCompare(lastOf(a.id)?.createdAt ?? ""),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allThreads, byThread],
   );
-  const countOf = (v: "active" | "completed" | "done") => sortedAll.filter((t) => t.status === v).length;
-  const sortedThreads = view === "all" ? sortedAll : sortedAll.filter((t) => t.status === view);
-  const PAGE_SIZE = 10;
-  const pageCount = Math.max(1, Math.ceil(sortedThreads.length / PAGE_SIZE));
-  const curPage = Math.min(page, pageCount);
-  const pagedThreads = sortedThreads.slice((curPage - 1) * PAGE_SIZE, curPage * PAGE_SIZE);
-  const selected = sortedAll.find((t) => t.id === selectedId) ?? null;
-  // Follow the open chat's saved instructions.
+  const countOf = (v: "active" | "completed" | "done") => sortedAll.filter((x) => x.status === v).length;
+  const term = search.trim().toLowerCase();
+  const visibleThreads = sortedAll.filter(
+    (x) =>
+      (view === "all" || x.status === view) &&
+      (!term || `${x.profileName} ${lastOf(x.id)?.text ?? ""}`.toLowerCase().includes(term)),
+  );
+  const selected = sortedAll.find((x) => x.id === selectedId) ?? null;
+  const messages = selected ? (byThread.get(selected.id) ?? []) : [];
+  const shownMessages = messages.slice(-shown);
+  const hiddenLocal = messages.length - shownMessages.length;
+  const queue = selected ? replyQueue[selected.id] : undefined;
+
+  // Opening a chat: mark it read, show the newest page, follow its instructions.
   useEffect(() => {
     setTopicText(selected?.topic ?? "");
     setGoalText(selected?.endGoal ?? "");
   }, [selected?.id, selected?.topic, selected?.endGoal]);
-  const messages = selected ? messagesForThread(state, selected.id) : [];
-  // Wall clock for the send-stage age ("· 45s"). Ticks once a second
-  // only while the open thread has a send in flight — otherwise the
-  // captions are static and no re-render is needed.
+  useEffect(() => {
+    setShown(PAGE_OF_MESSAGES);
+    setNoMoreOlder(false);
+    stickRef.current = true;
+    setArmedOpen(false);
+  }, [selectedId]);
+  const newestAt = messages.at(-1)?.createdAt;
+  useEffect(() => {
+    if (!selected || !newestAt) return;
+    setReadAt((prev) => {
+      if (prev[selected.id] && prev[selected.id]! >= newestAt) return prev;
+      const next = { ...prev, [selected.id]: newestAt };
+      writeMap(next);
+      return next;
+    });
+  }, [selected, newestAt]);
+
+  // Auto-scroll to the newest message (unless you scrolled up to read).
   const hasPendingSend = messages.some((m) => m.delivery === "pending-messenger");
   useEffect(() => {
-    const el = boxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, selectedId]);
+    const el = scrollRef.current;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages.length, selectedId, queue?.state]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!hasPendingSend) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [hasPendingSend]);
-  const lastMessage = (threadId: string) => messagesForThread(state, threadId).at(-1);
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
+
+  const showOlder = async () => {
+    if (!selected || olderBusy) return;
+    if (hiddenLocal > 0) {
+      setShown((n) => n + PAGE_OF_MESSAGES);
+      return;
+    }
+    setOlderBusy(true);
+    stickRef.current = false;
+    const r = await loadOlderMessages(selected.id);
+    setOlderBusy(false);
+    if (!r.hasMore || r.loaded === 0) setNoMoreOlder(true);
+    setShown((n) => n + PAGE_OF_MESSAGES);
+  };
+
+  const timeOf = (iso: string) =>
+    new Date(iso).toLocaleTimeString(lang === "zh" ? "zh-CN" : [], { hour: "2-digit", minute: "2-digit" });
+  const dateLabel = (iso: string) => {
+    const d = new Date(iso);
+    const today = new Date();
+    const y = new Date();
+    y.setDate(today.getDate() - 1);
+    if (dayKey(iso) === dayKey(today.toISOString())) return t("Today");
+    if (dayKey(iso) === dayKey(y.toISOString())) return t("Yesterday");
+    return d.toLocaleDateString(lang === "zh" ? "zh-CN" : [], { day: "numeric", month: "short", year: "numeric" });
+  };
+  const rowTime = (iso: string) =>
+    dayKey(iso) === dayKey(new Date().toISOString()) ? timeOf(iso) : dateLabel(iso);
 
   const startChat = () => {
     setFormError("");
     if (!accountId) {
-      setFormError("Create an account first — chats belong to an account.");
+      setFormError(t("Create an account first — chats belong to an account."));
       return;
     }
-    const created = createChatThread({
-      profileUrl,
-      profileName,
-      sourceType,
-      sourceText,
-      sourceUrl,
-      shortlistNote,
-    });
+    const created = createChatThread({ profileUrl, profileName, sourceType, sourceText, sourceUrl, shortlistNote });
     if (!created) return; // the store already showed the validation error
     setProfileUrl("");
     setProfileName("");
@@ -227,29 +354,13 @@ function InboxPage() {
     setSourceText("");
     setSourceUrl("");
     setShortlistNote("");
-    setShowForm(false);
+    setNewOpen(false);
     setSelectedId(created.thread.id);
-    // Hand the first message to the chat agent for live delivery.
-    // A failed hand-off leaves the message as an in-app draft.
-    // Pass the state the thread was just created in — the store's
-    // ref does not contain it yet in this tick.
+    // Pass the state the thread was just created in - the store ref does not contain it yet.
     setSending(true);
-    void startChatDelivery(created.thread, created.firstMessageId, created.state).finally(() =>
-      setSending(false),
-    );
+    void startChatDelivery(created.thread, created.firstMessageId, created.state).finally(() => setSending(false));
   };
 
-  /**
-   * Retry any own message that never reached Messenger: the first
-   * message of a thread created while the agent was down, a send the
-   * agent reported as failed, or a message typed as yourself when
-   * the agent was down. Reuses the same hand-off as a fresh chat
-   * (delivery flips to Sending… then Sent/Failed via the poll),
-   * then joins the watcher like a fresh live chat so replies are
-   * answered the moment they arrive. A failed hand-off leaves the
-   * draft in place — the button stays, so the user can try again
-   * once the agent is up.
-   */
   const retryMessage = (message: ChatMessage) => {
     if (!selected || sending) return;
     setSending(true);
@@ -264,24 +375,15 @@ function InboxPage() {
       .finally(() => setSending(false));
   };
 
-  /** Type a message as yourself: it lands on your side of the
-   * thread (orange, like the first message) and goes to Messenger
-   * through the same live delivery when the agent runs. */
+  /** Optimistic send: the text clears and the message shows at once. */
   const sendOwn = () => {
-    if (!selected || !ownText.trim() || sending) return;
-    setSending(true);
-    void sendOwnMessage(selected.id, ownText).finally(() => {
-      setSending(false);
-      setOwnText("");
-    });
+    const text = ownText.trim();
+    if (!selected || !text) return;
+    setOwnText("");
+    stickRef.current = true;
+    void sendOwnMessage(selected.id, text);
   };
 
-  /**
-   * Delete the open thread (two-click in-page confirm). Local-only:
-   * the chat leaves LeadHunter and the agent forgets it too — a
-   * message already sent on Facebook stays sent. The profile is
-   * freed, so a New chat with the same person is allowed again.
-   */
   const deleteOpenThread = () => {
     if (!selected || deleting) return;
     if (!armedOpen) {
@@ -298,7 +400,6 @@ function InboxPage() {
     });
   };
 
-  /** Per-row delete in the Chats list (same two-click confirm). */
   const deleteRowThread = (threadId: string) => {
     if (deleting) return;
     if (armedRowId !== threadId) {
@@ -319,7 +420,6 @@ function InboxPage() {
     if (!selected || !replyText.trim()) return;
     if (addChatMessage(selected.id, "candidate", replyText)) setReplyText("");
   };
-
   const generateReply = () => {
     if (!selected) return;
     const text = mockInboxReply({
@@ -337,625 +437,592 @@ function InboxPage() {
   const saveInstructions = () => {
     if (!selected) return;
     updateThreadInstructions(selected.id, { topic: topicText, endGoal: goalText });
-    toast.success("Instructions saved — the AI will follow only these in this chat");
+    toast.success(t("Instructions saved — the AI will follow only these in this chat"));
   };
 
-  const saveScript = () => {
-    updateChatScript(draft);
-  };
+  const statusLabel = (s: ChatThread["status"]) =>
+    s === "active" ? t("Active") : s === "completed" ? t("Completed") : t("Done");
+  const statusVariant = (s: ChatThread["status"]) => (s === "active" ? "success" : s === "completed" ? "info" : "neutral");
+
+  const queueText = queue
+    ? queue.state === "ready"
+      ? t("Reply ready — sending soon")
+      : queue.state === "drafting"
+        ? t("AI is writing a reply…")
+        : t("Waiting for the AI to write a reply")
+    : "";
+
+  /* ------------------------------ render ------------------------------ */
+  let lastDay = "";
 
   return (
-    <>
-      <AgentHelpCard />
-      <AgentQuestionsCard />
-      <AgentSchedulesCard />
-      <PageHeader
-        title="Inbox"
-        description="Chat with shortlisted candidates. Start a chat, and the agent opens by referencing their comment or post, introduces itself, then follows your script — the goal is to convince the client and push them to a call."
-        actions={
-          <Button onClick={() => setShowForm((s) => !s)} disabled={!account}>
-            <MessageSquarePlus /> New chat
-          </Button>
-        }
-      />
-
-      <div
-        className={`mb-6 flex items-start gap-3 rounded-lg border p-4 ${agentOnline
-          ? "border-success/40 bg-success/10"
-          : "border-dashed border-primary/40 bg-accent/60"
+    <div className="flex h-full min-h-0 w-full flex-col">
+      {/* Top strip: agent state + actions */}
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b bg-card px-3 py-2 sm:px-4">
+        <h1 className="text-base font-bold tracking-tight">{t("Inbox")}</h1>
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium ${
+            agentOnline ? "bg-success/15 text-success" : "bg-muted text-muted-foreground"
           }`}
-      >
-        <InboxIcon className="mt-0.5 size-5 shrink-0 text-primary" />
-        <div className="min-w-0 flex-1">
-          {agentOnline === null ? (
-            <>
-              <p className="text-sm font-semibold text-accent-foreground">
-                Checking the chat agent…
-              </p>
-              <p className="text-sm text-muted-foreground">
-                Looking for the agent on this PC (run-agent.bat).
-              </p>
-            </>
-          ) : agentOnline ? (
-            <>
-              <p className="text-sm font-semibold text-accent-foreground">
-                Live — Messenger connected{watching ? " · watching for replies" : ""}.
-              </p>
-              <p className="text-sm text-muted-foreground">
-                New chats send their first message to Messenger right away, and the agent
-                replies the moment a selected candidate answers. It only ever chats with
-                the candidates you started here.
-              </p>
-            </>
+          title={
+            agentOnline
+              ? t("New chats send their first message to Messenger right away, and replies are written by the local AI.")
+              : t("The chat agent is not running, so agent messages are drafts stored in LeadHunter; they have not been sent to Facebook Messenger. Start the agent (run-agent.bat).")
+          }
+        >
+          <span className={`size-1.5 rounded-full ${agentOnline ? "bg-success" : "bg-muted-foreground"}`} />
+          {agentOnline === null
+            ? t("Checking the chat agent…")
+            : agentOnline
+              ? `${t("Live — Messenger connected")}${watching ? ` · ${t("watching for replies")}` : ""}`
+              : t("In-app only — Messenger delivery is not connected.")}
+        </span>
+        <div className="ml-auto flex items-center gap-2">
+          {agentOnline && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={stopping}
+              onClick={() => {
+                setStopping(true);
+                void stopAllChatting().finally(() => {
+                  setStopping(false);
+                  setWatching(false);
+                });
+              }}
+            >
+              <Ban /> {stopping ? t("Stopping…") : t("Stop all chatting")}
+            </Button>
+          )}
+          <Button size="sm" onClick={() => setNewOpen(true)} disabled={!account}>
+            <MessageSquarePlus /> {t("New chat")}
+          </Button>
+        </div>
+      </div>
+
+      {/* Things that need you (appear only when there is something) */}
+      <div className="max-h-[32vh] shrink-0 overflow-y-auto px-3 pt-2 empty:hidden sm:px-4">
+        <AgentHelpCard />
+        <AgentQuestionsCard />
+        <AgentSchedulesCard />
+      </div>
+
+      {!account && (
+        <div className="p-6">
+          <EmptyState title={t("No account yet")}>
+            {t("Create an account on the")}{" "}
+            <Link to="/accounts" className="font-semibold text-primary">
+              {t("Accounts")}
+            </Link>{" "}
+            {t("page first.")}
+          </EmptyState>
+        </div>
+      )}
+
+      <div className={`relative min-h-0 flex-1 ${account ? "flex" : "hidden"}`}>
+        {/* ---------------- Left: chat list ---------------- */}
+        <aside
+          className={`min-h-0 w-full shrink-0 flex-col border-r bg-card md:w-[320px] lg:w-[350px] ${
+            selected ? "hidden md:flex" : "flex"
+          }`}
+          aria-label={t("Chats")}
+        >
+          <div className="space-y-2 border-b p-3">
+            <div className="relative">
+              <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="h-9 pl-8"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t("Search chats…")}
+                aria-label={t("Search chats")}
+              />
+            </div>
+            <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("Filter chats")}>
+              {(
+                [
+                  ["all", t("All"), sortedAll.length],
+                  ["active", t("Active"), countOf("active")],
+                  ["completed", t("Completed"), countOf("completed")],
+                  ["done", t("Done"), countOf("done")],
+                ] as const
+              ).map(([key, label, n]) => (
+                <Button
+                  key={key}
+                  size="sm"
+                  role="tab"
+                  aria-selected={view === key}
+                  variant={view === key ? "default" : "outline"}
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => {
+                    setView(key);
+                    setListLimit(LIST_LIMIT);
+                  }}
+                >
+                  {label} · {n}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {visibleThreads.length === 0 ? (
+              <div className="p-4">
+                <EmptyState title={sortedAll.length === 0 ? t("No chats yet") : t("No chats in this view")}>
+                  {sortedAll.length === 0
+                    ? t("Add leads from AI Analysis, then press Select All To Initiate Chat on the Leads page.")
+                    : t("Pick another tab or clear the search.")}
+                </EmptyState>
+              </div>
+            ) : (
+              <ul>
+                {visibleThreads.slice(0, listLimit).map((th) => {
+                  const last = lastOf(th.id);
+                  const unread = unreadOf(th.id);
+                  const on = th.id === selectedId;
+                  const armed = armedRowId === th.id;
+                  const q = replyQueue[th.id];
+                  return (
+                    <li key={th.id} className={`group flex items-stretch border-b ${on ? "bg-accent/60" : "hover:bg-muted/50"}`}>
+                      <button onClick={() => setSelectedId(th.id)} className="flex min-w-0 flex-1 items-start gap-3 p-3 text-left">
+                        <Avatar name={th.profileName} />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center justify-between gap-2">
+                            <span className={`truncate text-sm ${unread ? "font-bold" : "font-semibold"} text-foreground`}>{th.profileName}</span>
+                            {last && <span className="shrink-0 text-[11px] text-muted-foreground tabular">{rowTime(last.createdAt)}</span>}
+                          </span>
+                          <span className="mt-0.5 flex items-center gap-1.5">
+                            <span className={`line-clamp-1 flex-1 text-xs ${unread ? "text-foreground" : "text-muted-foreground"}`}>
+                              {q && th.status === "active"
+                                ? q.state === "drafting"
+                                  ? t("AI is writing a reply…")
+                                  : q.state === "ready"
+                                    ? t("Reply ready — sending soon")
+                                    : t("Waiting for the AI to write a reply")
+                                : last
+                                  ? `${last.role === "agent" ? `${t("You")}: ` : ""}${last.text}`
+                                  : th.sourceType === "comment"
+                                    ? t("From a comment")
+                                    : t("From a post")}
+                            </span>
+                            {unread > 0 && (
+                              <span className="grid min-w-5 shrink-0 place-items-center rounded-full bg-primary px-1.5 text-[11px] font-bold text-primary-foreground" aria-label={t("{n} unread", { n: unread })}>
+                                {unread}
+                              </span>
+                            )}
+                          </span>
+                          {th.status !== "active" && (
+                            <Badge className="mt-1" variant={statusVariant(th.status)}>
+                              {statusLabel(th.status)}
+                            </Badge>
+                          )}
+                        </span>
+                      </button>
+                      <Button
+                        variant={armed ? "destructive" : "ghost"}
+                        size="icon"
+                        className={`m-1 size-7 shrink-0 self-center ${armed ? "" : "opacity-0 focus:opacity-100 group-hover:opacity-100"}`}
+                        aria-label={
+                          armed
+                            ? `${t("Confirm delete chat with")} ${th.profileName}`
+                            : `${t("Delete chat with")} ${th.profileName}`
+                        }
+                        title={
+                          armed
+                            ? t("Click again to confirm — this deletes the chat from LeadHunter only")
+                            : t("Delete this chat from LeadHunter only")
+                        }
+                        disabled={deleting}
+                        onClick={() => deleteRowThread(th.id)}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                    </li>
+                  );
+                })}
+                {visibleThreads.length > listLimit && (
+                  <li className="p-3">
+                    <Button variant="outline" size="sm" className="w-full" onClick={() => setListLimit((n) => n + LIST_LIMIT)}>
+                      {t("Show more")} ({visibleThreads.length - listLimit})
+                    </Button>
+                  </li>
+                )}
+              </ul>
+            )}
+          </div>
+        </aside>
+
+        {/* ---------------- Middle: conversation ---------------- */}
+        <section className={`min-h-0 min-w-0 flex-1 flex-col bg-background ${selected ? "flex" : "hidden md:flex"}`}>
+          {!selected ? (
+            <div className="grid flex-1 place-items-center p-6">
+              <EmptyState title={t("Pick a chat, or start a new one")}>
+                {t("Click a chat on the left to see the full conversation.")}
+              </EmptyState>
+            </div>
           ) : (
             <>
-              <p className="text-sm font-semibold text-accent-foreground">
-                In-app only — Messenger delivery is not connected.
-              </p>
-              <p className="text-sm text-muted-foreground">
-                The chat agent is not running, so agent messages below are drafts stored in
-                LeadHunter; they have <strong>not</strong> been sent to Facebook Messenger.
-                Start the agent (run-agent.bat, agent window), then come back — new chats
-                will send live. Until then, paste the candidate&apos;s real replies from
-                Messenger here, generate the next draft, and send it yourself.
-              </p>
+              <header className="flex shrink-0 items-center gap-3 border-b bg-card px-3 py-2.5 sm:px-4">
+                <Button variant="ghost" size="icon" className="size-8 md:hidden" onClick={() => setSelectedId(null)} aria-label={t("Back to chats")}>
+                  <ArrowLeft />
+                </Button>
+                <Avatar name={selected.profileName} size="lg" />
+                <div className="min-w-0 flex-1">
+                  <a
+                    href={selected.profileUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex max-w-full items-center gap-1 truncate text-sm font-semibold hover:text-primary"
+                  >
+                    <span className="truncate">{selected.profileName}</span> <ExternalLink className="size-3 shrink-0" />
+                  </a>
+                  <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Badge variant={statusVariant(selected.status)}>{statusLabel(selected.status)}</Badge>
+                    <span className="truncate">
+                      {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
+                    </span>
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="hidden size-8 xl:inline-flex"
+                  onClick={() => setDetailsOpen((o) => !o)}
+                  aria-label={detailsOpen ? t("Hide details") : t("Show details")}
+                  title={detailsOpen ? t("Hide details") : t("Show details")}
+                >
+                  {detailsOpen ? <PanelRightClose /> : <PanelRightOpen />}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="size-8 xl:hidden"
+                  onClick={() => setMobileDetails(true)}
+                  aria-label={t("Show details")}
+                  title={t("Show details")}
+                >
+                  <PanelRightOpen />
+                </Button>
+              </header>
+
+              {selected.status === "completed" && (
+                <div className="shrink-0 border-b border-success/40 bg-success/10 px-4 py-2 text-sm">
+                  <strong>{t("Completed.")}</strong>{" "}
+                  {t("The end goal was reached, so this lead is final. The AI will not write to this person any more.")}
+                </div>
+              )}
+
+              <div ref={scrollRef} onScroll={onScroll} className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-4 sm:px-6" aria-label={t("Messages")}>
+                {(hiddenLocal > 0 || (!noMoreOlder && messages.length >= PAGE_OF_MESSAGES)) && (
+                  <div className="flex justify-center pb-2">
+                    <Button variant="outline" size="sm" disabled={olderBusy} onClick={() => void showOlder()}>
+                      {olderBusy ? t("Loading…") : t("Show older messages")}
+                    </Button>
+                  </div>
+                )}
+                {messages.length === 0 && <EmptyState title={t("No messages yet")} />}
+                {shownMessages.map((m) => {
+                  const dk = dayKey(m.createdAt);
+                  const sep = dk !== lastDay;
+                  lastDay = dk;
+                  const mine = m.role === "agent";
+                  return (
+                    <div key={m.id}>
+                      {sep && (
+                        <div className="my-3 flex items-center gap-3 text-[11px] font-medium text-muted-foreground">
+                          <span className="h-px flex-1 bg-border" />
+                          {dateLabel(m.createdAt)}
+                          <span className="h-px flex-1 bg-border" />
+                        </div>
+                      )}
+                      <div className={`flex ${mine ? "justify-end" : "justify-start"}`}>
+                        <div className="max-w-[85%] space-y-1 sm:max-w-[70%]">
+                          <div
+                            className={`whitespace-pre-wrap break-words rounded-2xl px-3.5 py-2 text-sm ${
+                              mine
+                                ? `rounded-br-sm bg-primary text-primary-foreground ${m.delivery === "pending-messenger" ? "opacity-80" : ""} ${m.delivery === "failed" ? "ring-2 ring-destructive" : ""}`
+                                : "rounded-bl-sm bg-muted text-foreground"
+                            }`}
+                          >
+                            {m.text}
+                          </div>
+                          <p className={`flex items-center gap-1 text-[11px] text-muted-foreground tabular ${mine ? "justify-end" : ""}`}>
+                            <DeliveryIcon m={m} />
+                            <span>
+                              {sendStatusCaption(m, nowMs)} · {timeOf(m.createdAt)}
+                            </span>
+                          </p>
+                          {mine && (m.delivery === "in-app" || m.delivery === "failed") && (
+                            <div className={`flex ${mine ? "justify-end" : ""}`}>
+                              <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
+                                <Send /> {sending ? t("Sending…") : t("Send to Messenger now")}
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {selected.status === "active" && queue && (
+                  <div className="flex justify-end pt-1" role="status" aria-live="polite">
+                    <div className="flex items-center gap-2 rounded-2xl rounded-br-sm border border-dashed bg-card px-3 py-2 text-xs text-muted-foreground">
+                      {queue.state === "drafting" ? (
+                        <span className="flex gap-0.5" aria-hidden="true">
+                          <span className="size-1.5 animate-bounce rounded-full bg-primary [animation-delay:-0.3s]" />
+                          <span className="size-1.5 animate-bounce rounded-full bg-primary [animation-delay:-0.15s]" />
+                          <span className="size-1.5 animate-bounce rounded-full bg-primary" />
+                        </span>
+                      ) : (
+                        <Clock className="size-3" aria-hidden="true" />
+                      )}
+                      {queueText}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Composer, pinned at the bottom */}
+              {selected.status === "active" ? (
+                <div className="shrink-0 border-t bg-card p-3 sm:px-4">
+                  <div className="flex items-end gap-2">
+                    <Textarea
+                      aria-label={t("Type a message as yourself")}
+                      className="max-h-32 min-h-10 resize-none"
+                      rows={1}
+                      value={ownText}
+                      onChange={(e) => setOwnText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          sendOwn();
+                        }
+                      }}
+                      placeholder={t("Write your own message… (Enter to send, Shift+Enter for a new line)")}
+                    />
+                    <Button onClick={sendOwn} disabled={!ownText.trim()} aria-label={t("Send as yourself")}>
+                      <Send /> <span className="hidden sm:inline">{t("Send")}</span>
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="shrink-0 border-t bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
+                  {selected.status === "completed"
+                    ? t("This chat is Completed. Reopen it from the details panel to write again.")
+                    : t("This chat is marked Done. Reopen it from the details panel to write again.")}
+                </div>
+              )}
             </>
           )}
-        </div>
-        {agentOnline && (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={stopping}
-            onClick={() => {
-              setStopping(true);
-              void stopAllChatting().finally(() => {
-                setStopping(false);
-                setWatching(false);
-              });
-            }}
-          >
-            <Ban /> {stopping ? "Stopping…" : "Stop all chatting"}
-          </Button>
+        </section>
+
+        {/* ---------------- Right: details ---------------- */}
+        {selected && (
+          <>
+            {mobileDetails && (
+              <button
+                aria-label={t("Hide details")}
+                className="fixed inset-0 z-20 bg-black/40 xl:hidden"
+                onClick={() => setMobileDetails(false)}
+              />
+            )}
+            <aside
+              className={`min-h-0 w-[320px] max-w-[92vw] shrink-0 flex-col overflow-y-auto border-l bg-card ${
+                mobileDetails ? "fixed inset-y-0 right-0 z-30 flex shadow-xl xl:static xl:shadow-none" : "hidden"
+              } ${detailsOpen ? "xl:flex" : ""}`}
+              aria-label={t("Details")}
+            >
+              <div className="flex items-center justify-between border-b px-4 py-3 xl:hidden">
+                <span className="text-sm font-semibold">{t("Details")}</span>
+                <Button variant="ghost" size="sm" onClick={() => setMobileDetails(false)}>
+                  {t("Close")}
+                </Button>
+              </div>
+              <div className="space-y-5 p-4">
+                <section>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("Lead")}</h3>
+                  <p className="mt-1.5 text-sm">
+                    <a href={selected.profileUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
+                      {t("Open Facebook profile")} <ExternalLink className="size-3" />
+                    </a>
+                  </p>
+                  {selected.shortlistNote && <p className="mt-1 text-sm text-muted-foreground">{selected.shortlistNote}</p>}
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {t("Chat started")} {new Date(selected.createdAt).toLocaleDateString(lang === "zh" ? "zh-CN" : [])}
+                  </p>
+                </section>
+
+                <section>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("Why this person")}</h3>
+                  <blockquote className="mt-1.5 rounded-md border-l-2 border-primary bg-muted/50 p-3 text-sm italic text-muted-foreground">
+                    “{selected.sourceText}”
+                  </blockquote>
+                  {selected.sourceUrl && (
+                    <a href={selected.sourceUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-xs text-primary hover:underline">
+                      {selected.sourceType === "comment" ? t("Open the comment") : t("Open the post")} <ExternalLink className="size-3" />
+                    </a>
+                  )}
+                </section>
+
+                <section className="space-y-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("Chat instructions")}</h3>
+                  <p className="text-xs text-muted-foreground">
+                    {t("The AI follows this script and works only toward this end goal. If the person asks about something else, it asks you instead of answering.")}
+                  </p>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="chat-topic">{t("What to talk about")}</Label>
+                    <Textarea
+                      id="chat-topic"
+                      rows={6}
+                      maxLength={1500}
+                      value={topicText}
+                      onChange={(e) => setTopicText(e.target.value)}
+                      placeholder={t("Script for this person (intro, tone, steps, rules)")}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="chat-goal">{t("End goal")}</Label>
+                    <Textarea
+                      id="chat-goal"
+                      rows={2}
+                      value={goalText}
+                      onChange={(e) => setGoalText(e.target.value)}
+                      placeholder={t("e.g. The person joins my WhatsApp group (when they do, the chat is marked Completed)")}
+                    />
+                  </div>
+                  <Button size="sm" disabled={!instructionsChanged} onClick={saveInstructions}>
+                    {t("Save instructions")}
+                  </Button>
+                </section>
+
+                <section className="flex flex-col gap-2">
+                  {selected.status === "active" && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      title={t("The end goal is reached: the lead becomes Completed and the AI stops writing to this person")}
+                      onClick={() => void completeThread(selected.id, true)}
+                    >
+                      <Flag /> {t("Mark completed")}
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      selected.status === "completed"
+                        ? void completeThread(selected.id, false)
+                        : setThreadStatus(selected.id, selected.status === "active" ? "done" : "active")
+                    }
+                  >
+                    <CheckCircle2 />
+                    {selected.status === "active" ? t("Mark done") : t("Reopen")}
+                  </Button>
+                  <Button
+                    variant={armedOpen ? "destructive" : "outline"}
+                    size="sm"
+                    disabled={deleting}
+                    title={
+                      armedOpen
+                        ? t("Click again to confirm — this deletes the chat from LeadHunter only; messages already sent on Facebook stay sent")
+                        : t("Delete this chat from LeadHunter only — messages already sent on Facebook stay sent")
+                    }
+                    onClick={deleteOpenThread}
+                  >
+                    <Trash2 />
+                    {deleting ? t("Deleting…") : armedOpen ? t("Confirm delete?") : t("Delete")}
+                  </Button>
+                </section>
+
+                {selected.status === "active" && (
+                  <details className="rounded-md border p-3 text-sm">
+                    <summary className="cursor-pointer font-medium">{t("Manual tools")}</summary>
+                    <div className="mt-3 space-y-2">
+                      <Label htmlFor="candidate-reply">{t("Paste the candidate's reply from Messenger")}</Label>
+                      <Textarea
+                        id="candidate-reply"
+                        value={replyText}
+                        onChange={(e) => setReplyText(e.target.value)}
+                        placeholder={t("Paste what they actually replied…")}
+                        rows={2}
+                      />
+                      <div className="flex flex-wrap gap-2">
+                        <Button size="sm" onClick={addReply} disabled={!replyText.trim()}>
+                          <Send /> {t("Add reply")}
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={generateReply}>
+                          <Sparkles /> {t("Generate agent reply")}
+                        </Button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {t("Local draft helper — when the agent is watching, live replies are written automatically by the local AI. Use this only to draft a reply by hand.")}
+                      </p>
+                    </div>
+                  </details>
+                )}
+              </div>
+            </aside>
+          </>
         )}
       </div>
 
-      {!account ? (
-        <EmptyState title="No account yet">
-          Create an account on the{" "}
-          <Link to="/accounts" className="font-semibold text-primary">
-            Accounts
-          </Link>{" "}
-          page first.
-        </EmptyState>
-      ) : (
-        <div className="grid items-start gap-6 lg:grid-cols-[340px_1fr]">
-          {/* Left: new-chat form + thread list */}
-          <div className="space-y-6">
-            {showForm && (
-              <Card className="shadow-card">
-                <CardHeader>
-                  <CardTitle className="text-base">New chat</CardTitle>
-                  <CardDescription>
-                    Who are you chatting with, and what were they shortlisted from?
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="profile-url">Profile link *</Label>
-                    <Input
-                      id="profile-url"
-                      value={profileUrl}
-                      onChange={(e) => setProfileUrl(e.target.value)}
-                      placeholder="https://www.facebook.com/someone"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="profile-name">Name *</Label>
-                    <Input
-                      id="profile-name"
-                      value={profileName}
-                      onChange={(e) => setProfileName(e.target.value)}
-                      placeholder="e.g. Sana Mirza"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label>Shortlisted from</Label>
-                    <Select
-                      value={sourceType}
-                      onValueChange={(v) => setSourceType(v as InboxSourceType)}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="comment">A comment</SelectItem>
-                        <SelectItem value="post">A post</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="source-text">
-                      {sourceType === "comment" ? "Their comment *" : "Their post *"}
-                    </Label>
-                    <Textarea
-                      id="source-text"
-                      value={sourceText}
-                      onChange={(e) => setSourceText(e.target.value)}
-                      placeholder="Paste the exact comment or post text…"
-                      rows={3}
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="source-url">Link to that comment / post</Label>
-                    <Input
-                      id="source-url"
-                      value={sourceUrl}
-                      onChange={(e) => setSourceUrl(e.target.value)}
-                      placeholder="https://www.facebook.com/groups/…/posts/…"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="shortlist-note">Note (optional)</Label>
-                    <Input
-                      id="shortlist-note"
-                      value={shortlistNote}
-                      onChange={(e) => setShortlistNote(e.target.value)}
-                      placeholder="Why this person? e.g. Rich Beginner, asked where to start"
-                    />
-                  </div>
-                  {formError && <p className="text-sm text-destructive">{formError}</p>}
-                  <Button className="w-full" onClick={startChat} disabled={sending}>
-                    <Send /> {sending ? "Starting chat…" : "Start chat"}
-                  </Button>
-                  <p className="text-xs text-muted-foreground">
-                    Starting a chat composes the first message from your script right away
-                    {agentOnline === false
-                      ? " — as an in-app draft, because the agent is not running."
-                      : " — and sends it to Messenger when the agent is running."}
-                  </p>
-                </CardContent>
-              </Card>
-            )}
-
-            <Card className="shadow-card">
-              <CardHeader>
-                <CardTitle className="text-base">Chats</CardTitle>
-                <CardDescription>
-                  {sortedThreads.length} chat{sortedThreads.length === 1 ? "" : "s"} for{" "}
-                  {account.name}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-2">
-                {pageCount > 1 && (
-                  <div className="flex items-center justify-between pb-1">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={curPage <= 1}
-                      onClick={() => setPage(curPage - 1)}
-                    >
-                      Prev
-                    </Button>
-                    <span className="text-xs text-muted-foreground tabular">
-                      Page {curPage} / {pageCount}
-                    </span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={curPage >= pageCount}
-                      onClick={() => setPage(curPage + 1)}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                )}
-                <div className="flex flex-wrap gap-1.5 pb-1" role="tablist" aria-label="Filter chats">
-                  {(
-                    [
-                      ["all", "All", sortedAll.length],
-                      ["active", "Active", countOf("active")],
-                      ["completed", "Completed", countOf("completed")],
-                      ["done", "Done", countOf("done")],
-                    ] as const
-                  ).map(([key, label, n]) => (
-                    <Button
-                      key={key}
-                      size="sm"
-                      role="tab"
-                      aria-selected={view === key}
-                      variant={view === key ? "default" : "outline"}
-                      onClick={() => {
-                        setView(key);
-                        setPage(1);
-                      }}
-                    >
-                      {label} · {n}
-                    </Button>
-                  ))}
-                </div>
-                {sortedThreads.length === 0 ? (
-                  <EmptyState title={sortedAll.length === 0 ? "No chats yet" : "No chats in this view"}>
-                    {sortedAll.length === 0
-                      ? "Start your first chat with a shortlisted candidate."
-                      : "Pick another tab above."}
-                  </EmptyState>
-                ) : (
-                  pagedThreads.map((t) => {
-                    const last = lastMessage(t.id);
-                    const on = t.id === selectedId;
-                    const armed = armedRowId === t.id;
-                    return (
-                      <div key={t.id} className="flex items-start gap-1.5">
-                        <button
-                          onClick={() => setSelectedId(t.id)}
-                          className={`min-w-0 flex-1 rounded-lg border p-3 text-left transition-colors ${on ? "border-primary bg-accent/60" : "hover:bg-muted/50"
-                            }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-sm font-semibold text-foreground">
-                              {t.profileName}
-                            </span>
-                            <Badge
-                              variant={t.status === "active" ? "success" : t.status === "completed" ? "info" : "neutral"}
-                            >
-                              {t.status === "active" ? "Active" : t.status === "completed" ? "Completed" : "Done"}
-                            </Badge>
-                          </div>
-                          <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                            {t.sourceType === "comment" ? "From a comment" : "From a post"}
-                            {t.shortlistNote ? ` · ${t.shortlistNote}` : ""}
-                          </p>
-                          {t.status === "active" && replyQueue[t.id] && (
-                            <p className="mt-1 text-xs font-medium text-primary">
-                              {replyQueue[t.id]!.state === "ready"
-                                ? "Reply ready — sending soon"
-                                : replyQueue[t.id]!.state === "drafting"
-                                  ? "AI is writing a reply…"
-                                  : "Waiting for the AI to write a reply"}
-                            </p>
-                          )}
-                          {last && (
-                            <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">
-                              {last.role === "agent" ? "You: " : `${t.profileName.split(" ")[0]}: `}
-                              {last.text}
-                            </p>
-                          )}
-                        </button>
-                        <Button
-                          variant={armed ? "destructive" : "ghost"}
-                          size="icon"
-                          className="mt-1 size-8 shrink-0"
-                          aria-label={
-                            armed
-                              ? `Confirm delete chat with ${t.profileName}`
-                              : `Delete chat with ${t.profileName}`
-                          }
-                          title={
-                            armed
-                              ? "Click again to confirm — this deletes the chat from LeadHunter only"
-                              : "Delete this chat from LeadHunter only"
-                          }
-                          disabled={deleting}
-                          onClick={() => deleteRowThread(t.id)}
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </div>
-                    );
-                  })
-                )}
-              </CardContent>
-            </Card>
+      {/* New chat (manual) */}
+      <Dialog open={newOpen} onOpenChange={setNewOpen}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t("New chat")}</DialogTitle>
+            <DialogDescription>{t("Who are you chatting with, and where did you find them?")}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="profile-url">{t("Profile link *")}</Label>
+              <Input id="profile-url" value={profileUrl} onChange={(e) => setProfileUrl(e.target.value)} placeholder="https://www.facebook.com/someone" />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="profile-name">{t("Name *")}</Label>
+              <Input id="profile-name" value={profileName} onChange={(e) => setProfileName(e.target.value)} placeholder="e.g. Sana Mirza" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t("Found from")}</Label>
+              <Select value={sourceType} onValueChange={(v) => setSourceType(v as InboxSourceType)}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="comment">{t("A comment")}</SelectItem>
+                  <SelectItem value="post">{t("A post")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="source-text">{sourceType === "comment" ? t("Their comment *") : t("Their post *")}</Label>
+              <Textarea id="source-text" value={sourceText} onChange={(e) => setSourceText(e.target.value)} placeholder={t("Paste the exact comment or post text…")} rows={3} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="source-url">{t("Link to that comment / post")}</Label>
+              <Input id="source-url" value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder="https://www.facebook.com/groups/…/posts/…" />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="shortlist-note">{t("Note (optional)")}</Label>
+              <Input id="shortlist-note" value={shortlistNote} onChange={(e) => setShortlistNote(e.target.value)} placeholder={t("Why this person? e.g. asked where to start")} />
+            </div>
+            {formError && <p className="text-sm text-destructive">{formError}</p>}
+            <p className="text-xs text-muted-foreground">
+              {t("Starting a chat composes the first message from your script right away")}
+              {agentOnline === false
+                ? ` ${t("— as an in-app draft, because the agent is not running.")}`
+                : ` ${t("— and sends it to Messenger when the agent is running.")}`}
+            </p>
           </div>
-
-          {/* Right: conversation + script */}
-          <div className="space-y-6">
-            {!selected ? (
-              <Card className="shadow-card">
-                <CardContent className="p-10">
-                  <EmptyState title="Pick a chat, or start a new one">
-                    Click a thread on the left to see the full conversation.
-                  </EmptyState>
-                </CardContent>
-              </Card>
-            ) : (
-              <Card className="shadow-card">
-                <CardHeader className="flex flex-row items-start justify-between space-y-0">
-                  <div>
-                    <CardTitle className="text-base">
-                      <a
-                        href={selected.profileUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 hover:text-primary"
-                      >
-                        {selected.profileName} <ExternalLink className="size-3.5" />
-                      </a>
-                    </CardTitle>
-                    <CardDescription>
-                      Shortlisted from a {selected.sourceType}
-                      {selected.sourceUrl ? (
-                        <>
-                          {" · "}
-                          <a
-                            href={selected.sourceUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="underline hover:text-primary"
-                          >
-                            open source
-                          </a>
-                        </>
-                      ) : (
-                        ""
-                      )}
-                    </CardDescription>
-                  </div>
-                  <div className="flex gap-2">
-                    {selected.status === "active" && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        title="The end goal is reached: the lead becomes Completed and the AI stops writing to this person"
-                        onClick={() => void completeThread(selected.id, true)}
-                      >
-                        <Flag /> Mark completed
-                      </Button>
-                    )}
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        selected.status === "completed"
-                          ? void completeThread(selected.id, false)
-                          : setThreadStatus(selected.id, selected.status === "active" ? "done" : "active")
-                      }
-                    >
-                      <CheckCircle2 />
-                      {selected.status === "active" ? "Mark done" : "Reopen"}
-                    </Button>
-                    <Button
-                      variant={armedOpen ? "destructive" : "outline"}
-                      size="sm"
-                      disabled={deleting}
-                      title={
-                        armedOpen
-                          ? "Click again to confirm — this deletes the chat from LeadHunter only; messages already sent on Facebook stay sent"
-                          : "Delete this chat from LeadHunter only — messages already sent on Facebook stay sent"
-                      }
-                      onClick={deleteOpenThread}
-                    >
-                      <Trash2 />
-                      {deleting ? "Deleting…" : armedOpen ? "Confirm delete?" : "Delete"}
-                    </Button>
-                  </div>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <blockquote className="rounded-lg border-l-2 border-primary bg-muted/40 p-3 text-sm italic text-muted-foreground">
-                    Shortlisted from: “{selected.sourceText}”
-                  </blockquote>
-
-                  {selected.status === "completed" && (
-                    <div className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm">
-                      <strong>Completed.</strong> The end goal was reached, so this lead is final. The AI will
-                      not write to this person any more.
-                    </div>
-                  )}
-
-                  <div className="space-y-3 rounded-lg border p-3">
-                    <div>
-                      <p className="text-sm font-semibold text-foreground">Instructions for this chat</p>
-                      <p className="text-xs text-muted-foreground">
-                        The AI talks only about this and works only toward this end goal. If the person asks
-                        about something else, it asks you instead of answering.
-                      </p>
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="chat-topic">What to talk about</Label>
-                      <Textarea
-                        id="chat-topic"
-                        rows={2}
-                        value={topicText}
-                        onChange={(e) => setTopicText(e.target.value)}
-                        placeholder="e.g. Only the free YouTube starter guide: how to grow the channel step by step"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="chat-goal">End goal</Label>
-                      <Textarea
-                        id="chat-goal"
-                        rows={2}
-                        value={goalText}
-                        onChange={(e) => setGoalText(e.target.value)}
-                        placeholder="e.g. The person joins my WhatsApp group (when they do, the chat is marked Completed)"
-                      />
-                    </div>
-                    <Button size="sm" disabled={!instructionsChanged} onClick={saveInstructions}>
-                      Save instructions
-                    </Button>
-                  </div>
-
-                  <div
-                    ref={boxRef}
-                    className="h-[420px] space-y-3 overflow-y-auto rounded-lg border bg-background/40 p-3"
-                  >
-                    {messages.length === 0 ? (
-                      <EmptyState title="No messages yet" />
-                    ) : (
-                      messages.map((m) => (
-                        <div
-                          key={m.id}
-                          className={`flex ${m.role === "agent" ? "justify-end" : "justify-start"}`}
-                        >
-                          <div
-                            className="max-w-[80%] space-y-1 text-left"
-                          >
-                            <div
-                              className={`inline-block rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap ${m.role === "agent"
-                                ? "rounded-br-sm bg-primary text-primary-foreground"
-                                : "rounded-bl-sm bg-muted text-foreground"
-                                }`}
-                            >
-                              {m.text}
-                            </div>
-                            <p className="text-[11px] text-muted-foreground tabular">
-                              {sendStatusCaption(m, nowMs)} · {timeOf(m.createdAt)}
-                            </p>
-                            {m.role === "agent" &&
-                              (m.delivery === "in-app" || m.delivery === "failed") && (
-                                <div className="pt-1">
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onClick={() => retryMessage(m)}
-                                    disabled={sending}
-                                  >
-                                    <Send /> {sending ? "Sending…" : "Send to Messenger now"}
-                                  </Button>
-                                </div>
-                              )}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  {selected.status === "active" && (
-                    <div className="space-y-3 border-t pt-4">
-                      <div className="space-y-1.5">
-                        <Label htmlFor="own-message">Type a message as yourself</Label>
-                        <Textarea
-                          id="own-message"
-                          className="h-20 resize-none"
-                          value={ownText}
-                          onChange={(e) => setOwnText(e.target.value)}
-                          placeholder="Write your own message — it goes on your side, like the first message…"
-                          rows={2}
-                        />
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <Button onClick={sendOwn} disabled={!ownText.trim() || sending}>
-                          <Send /> {sending ? "Sending…" : "Send as yourself"}
-                        </Button>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        Goes to Messenger right away when the agent is running; otherwise it
-                        stays as a draft here with a retry.
-                      </p>
-                    </div>
-                  )}
-
-                  {selected.status === "active" && (
-                    <div className="space-y-3 border-t pt-4">
-                      <div className="space-y-1.5">
-                        <Label htmlFor="candidate-reply">
-                          Paste the candidate&apos;s reply from Messenger
-                        </Label>
-                        <Textarea
-                          id="candidate-reply"
-                          value={replyText}
-                          onChange={(e) => setReplyText(e.target.value)}
-                          placeholder="Paste what they actually replied…"
-                          rows={2}
-                        />
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <Button onClick={addReply} disabled={!replyText.trim()}>
-                          <Send /> Add reply
-                        </Button>
-                        <Button variant="outline" onClick={generateReply}>
-                          <Sparkles /> Generate agent reply
-                        </Button>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        Local draft helper — when the agent is watching, live replies are
-                        written automatically by the local AI. Use this only to draft a reply by hand.
-                      </p>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            )}
-
-            <Card className="shadow-card">
-              <CardHeader>
-                <CardTitle className="text-base">Chat script</CardTitle>
-                <CardDescription>
-                  The agent follows this in every chat. Your real script has not been added yet —
-                  edit this default before real outreach. Use {"{name}"}, {"{sourceKind}"} and{" "}
-                  {"{sourceText}"} in the first message.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-first">First message template</Label>
-                  <Textarea
-                    id="script-first"
-                    value={draft.firstMessageTemplate}
-                    onChange={(e) => setDraft({ ...draft, firstMessageTemplate: e.target.value })}
-                    rows={3}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-intro">Self-introduction</Label>
-                  <Textarea
-                    id="script-intro"
-                    value={draft.introduction}
-                    onChange={(e) => setDraft({ ...draft, introduction: e.target.value })}
-                    rows={2}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-tone">Tone</Label>
-                  <Textarea
-                    id="script-tone"
-                    value={draft.tone}
-                    onChange={(e) => setDraft({ ...draft, tone: e.target.value })}
-                    rows={2}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-rules">Rules</Label>
-                  <Textarea
-                    id="script-rules"
-                    value={draft.rules}
-                    onChange={(e) => setDraft({ ...draft, rules: e.target.value })}
-                    rows={4}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="script-goal">Goal</Label>
-                  <Textarea
-                    id="script-goal"
-                    value={draft.goal}
-                    onChange={(e) => setDraft({ ...draft, goal: e.target.value })}
-                    rows={2}
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <Button onClick={saveScript}>Save script</Button>
-                  <Button
-                    variant="outline"
-                    onClick={() =>
-                      setDraft({
-                        ...draft,
-                        firstMessageTemplate: state.chatScript.firstMessageTemplate,
-                        introduction: state.chatScript.introduction,
-                        tone: state.chatScript.tone,
-                        rules: state.chatScript.rules,
-                        goal: state.chatScript.goal,
-                      })
-                    }
-                  >
-                    Discard changes
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
-        </div>
-      )}
-    </>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setNewOpen(false)}>
+              {t("Cancel")}
+            </Button>
+            <Button onClick={startChat} disabled={sending}>
+              <Send /> {sending ? t("Starting chat…") : t("Start chat")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 }
