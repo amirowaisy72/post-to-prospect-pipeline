@@ -132,6 +132,8 @@ class _FakeKeyboard:
 
     def press(self, key):
         self.presses.append(key)
+        if key == "Enter":
+            self._page._commit()
 
 
 class _FakeChatPage:
@@ -162,7 +164,13 @@ class _FakeChatPage:
         self._body = "" if blank else "Facebook"
 
     def _typed(self, text):
-        self.sent_texts.append(text)
+        # The agent types letter by letter; Enter sends what was typed.
+        self._buf = getattr(self, "_buf", "") + text
+
+    def _commit(self):
+        if getattr(self, "_buf", ""):
+            self.sent_texts.append(self._buf)
+        self._buf = ""
 
     def title(self):
         return "Facebook" if self._session_ok else "Log in"
@@ -231,7 +239,12 @@ class _FakeChatPage:
             return _FakeLocator(self, selector, 0)
         return _FakeLocator(self, selector, 0)
 
-    def evaluate(self, js):
+    def evaluate(self, js, arg=None):
+        if "profileLink" in js:
+            # chat_open._WHO_JS: the open chat is verified as the
+            # candidate (profile link present).
+            return {"profileLink": True, "selectedText": "",
+                    "selectedHref": "", "mainHead": ""}
         if "chat-thread-messages" in js:
             return copy.deepcopy(
                 self._thread_messages.get(self.url, []))
@@ -518,7 +531,7 @@ def test_watch_ignores_unapproved_threads(monkeypatch):
     assert summary["checked"] == 1  # only the approved thread was checked
     messages = db.list_chat_messages("thread-1")
     assert [m["text"] for m in messages if m["role"] == "agent"] == [
-        "Great — here is the simple first step."]
+        "Great, here is the simple first step."]
     # The stranger's thread was never opened: no messages stored for it.
     assert db.get_chat_thread("thread-1") is not None
 

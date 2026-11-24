@@ -78,7 +78,7 @@ def generate(provider, model, key, ollama_url, prompt, http_post=None):
                 p.get("text", "") for p in parts if isinstance(p, dict)
             ).strip()
             return text, "" if text else "Gemini returned an empty reply"
-        err = f"Gemini HTTP {r.status_code}: {r.text[:150]}"
+        err = f"Gemini HTTP {r.status_code}: {str(getattr(r, 'text', ''))[:150]}"
         if r.status_code not in RETRY:
             break
         time.sleep(3 * (attempt + 1))
