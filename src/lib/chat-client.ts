@@ -214,7 +214,7 @@ export async function aiTest(
 export async function chatThreads(
   agentUrl: string,
   opts?: { light?: boolean; openThreadId?: string },
-): Promise<ChatResult<{ threads: ChatAgentThread[]; watching: boolean }>> {
+): Promise<ChatResult<{ threads: ChatAgentThread[]; watching: boolean; stopped?: boolean }>> {
   const q = opts?.light
     ? `?recent=3&openLimit=60${opts.openThreadId ? `&open=${encodeURIComponent(opts.openThreadId)}` : ""}`
     : "";
@@ -553,7 +553,7 @@ const jsonPost = (body: unknown): RequestInit => ({
 });
 
 /** Retry a Problem chat (3 ways to open it; never a duplicate message). */
-export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number }) =>
+export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number; confirmedResend?: boolean }) =>
   call<{ queued: number }>(agentUrl, "/chat/retry", jsonPost(b), 15000);
 
 /** Open the agent's own browser window on Messenger and pause all automation in it. */
@@ -570,3 +570,10 @@ export const assistCancel = (agentUrl: string) =>
 /** Address of a problem screenshot kept by the agent. */
 export const shotUrl = (agentUrl: string, name: string) =>
   `${agentUrl.replace(/\/+$/, "")}/chat/shot/${encodeURIComponent(name)}`;
+
+/** Exact comment links for leads / chats that only know the post link. */
+export const commentLinks = (agentUrl: string, items: import("./leadhunter-service").CommentLinkQuery[]) =>
+  call<{ links: { key: string; commentUrl: string; commentId: string }[] }>(agentUrl, "/comment/links", jsonPost({ items }), 20000);
+
+/** Lift "Stop all chatting". */
+export const chatResume = (agentUrl: string) => call<{ stopped: boolean }>(agentUrl, "/chat/resume", jsonPost({}), 15000);

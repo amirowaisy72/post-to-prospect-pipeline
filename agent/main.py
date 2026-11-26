@@ -70,6 +70,27 @@ _AGENT_DIR = Path(__file__).resolve().parent
 db.init_db(_AGENT_DIR / "leadhunter.db")
 
 
+def _startup_maintenance() -> None:
+    """Idempotent data repairs: remove bogus "replies" (contacts list / UI text), merge repeated
+    timeline lines, give saved analysis matches their exact comment links."""
+    try:
+        import chat_noise
+
+        removed = chat_noise.cleanup(db)
+        for thread_id, texts in removed.items():
+            agent_log(f"removed {len(texts)} bogus message(s) from chat {thread_id}")
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"cleaning the chats failed: {exc}")
+    try:
+        import comment_links
+
+        done = comment_links.backfill_agent(db)
+        if done["matches"] or done["chats"]:
+            agent_log(f"exact comment links filled: {done['matches']} match(es), {done['chats']} chat(s)")
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"filling comment links failed: {exc}")
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Close the browser cleanly when the agent stops.
@@ -82,6 +103,10 @@ async def _lifespan(_app: FastAPI):
     """
     try:
         _browser_mod.PAUSE_CHECK = assist.active
+        _startup_maintenance()
+        if chat.stopped_by_owner():
+            chat.request_stop()
+            agent_log("chatting is stopped (you pressed Stop all chatting) - press Resume chatting in the Inbox")
         if chat.restore_queue():  # queued first messages survive a restart / power cut
             _ensure_start_queue_thread()
     except Exception as exc:  # noqa: BLE001
@@ -335,6 +360,13 @@ def _start_job(kind, payload, job_row):
     return job_id, False
 
 
+def _stopped_answer():
+    return JSONResponse(
+        status_code=409,
+        content={"detail": "Chatting is stopped. Press Resume chatting first.", "stopped": True},
+    )
+
+
 def _int(v, default=0) -> int:
     try:
         return int(v)
@@ -426,7 +458,7 @@ def _requeue_for_retry(payload, detail, step):
     if message_id:
         db.save_chat_message(message_id, thread_id, "agent", payload.get("firstMessage") or "", "pending-messenger")
     chat.set_send_stage(message_id, "queued", f"retry {attempt} in {int(wait)}s ({detail[:80]})")
-    db.add_chat_event(thread_id, "retry", f"Problem ({detail[:80]}) - trying again automatically")
+    db.add_chat_event(thread_id, "retry", f"Problem ({selfheal.plain_error(detail)}) - trying again automatically")
     chat.schedule_retry(nxt, wait)
 
 
@@ -1131,6 +1163,8 @@ async def chat_start_endpoint(request: Request):
     scraping job runs (it owns the page) or another chat start is
     in flight. The daily cap is enforced in chat.start_chat.
     """
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     global _chat_start_busy, _chat_start_thread_id
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
@@ -1197,6 +1231,8 @@ async def chat_start_batch_endpoint(request: Request):
     The first-message text is sent exactly as written (the owner
     can edit it per lead) - the AI never rewrites it here.
     """
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     body = await request.json() if request.headers.get("content-length") else {}
     items = body.get("items") if isinstance(body, dict) else None
     if not isinstance(items, list) or not items:
@@ -1291,6 +1327,8 @@ async def chat_watch_endpoint(request: Request):
     are ever opened or replied to. Replies are written by the LOCAL
     model (Ollama) - no cloud key is needed or accepted.
     """
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
         body = {}
@@ -1554,6 +1592,9 @@ def _comment_loop():
     while True:
         try:
             comment_flow.draft_pass(note=agent_log)
+            if chat.stopped_by_owner():
+                threading.Event().wait(15)
+                continue
             work = bool(db.list_comment_actions(("approved",)))
             monitor_due = (
                 bool(db.list_comment_actions(comment_flow.ACTIVE_STATES))
@@ -1633,6 +1674,8 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "problem": row.get("problem") or "",
                 "problemText": selfheal.plain_error(row.get("last_error") or "") if row.get("problem") else "",
                 "openMs": row.get("open_ms") or 0,
+                "unverified": bool(row.get("unverified")),
+                "removedMessageIds": db.list_removed_message_ids(row["id"]),
                 "assist": bool((assist.info() or {}).get("threadId") == row["id"]),
                 "topic": row.get("topic") or "",
                 "endGoal": row.get("end_goal") or "",
@@ -1643,14 +1686,14 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "linkPending": bool(row.get("link_pending")),
                 "comment": _comment_view(actions.get(row["id"])),
                 "events": [
-                    {"id": e["id"], "kind": e["kind"], "text": e["text"], "createdAt": e["created_at"],
-                     "shot": e.get("shot") or ""}
+                    {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
+                     "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 else "")}
                     for e in db.list_chat_events(row["id"])
                 ][-60:],
                 "messages": [_message_view(m) for m in messages],
             }
         )
-    return {"threads": out, "watching": chat.is_watching()}
+    return {"threads": out, "watching": chat.is_watching(), "stopped": chat.stopped_by_owner()}
 
 
 @app.post("/chat/stop")
@@ -1659,8 +1702,20 @@ async def chat_stop_endpoint():
     in-flight first message aborts between steps. The watch list,
     script and Gemini key are forgotten — nothing resumes until the
     app sends a new watch list."""
+    chat.set_stopped_by_owner(True)
     chat.request_stop()
-    return {"watching": False}
+    return {"watching": False, "stopped": True}
+
+
+@app.post("/chat/resume")
+async def chat_resume_endpoint():
+    """Lift "Stop all chatting". Nothing that was stopped is sent by itself; the app then
+    sends its watch list again."""
+    chat.set_stopped_by_owner(False)
+    chat.clear_stop()
+    if chat.restore_queue():
+        _ensure_start_queue_thread()
+    return {"stopped": False}
 
 
 @app.post("/chat/forget")
@@ -2133,14 +2188,19 @@ def _payload_for_thread(thread_id: str, body: dict) -> dict | None:
 @app.post("/chat/retry")
 async def chat_retry_endpoint(request: Request):
     """Retry a Problem chat: a fresh try (3 ways to open it), never a duplicate."""
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     thread_id = (body.get("threadId") or "").strip()
     payload = _payload_for_thread(thread_id, body)
     if not payload:
         return JSONResponse(status_code=404, content={"detail": "no saved first message for this chat"})
-    if (db.get_chat_thread(thread_id) or {}).get("status") == "active":
+    row = db.get_chat_thread(thread_id) or {}
+    if row.get("status") == "active":
         return JSONResponse(status_code=409, content={"detail": "this chat already started"})
+    if row.get("problem") == "maybe-sent" and not body.get("confirmedResend"):
+        return JSONResponse(status_code=409, content={"detail": "Check Messenger first, it may already be sent."})
     chat.drop_queued(thread_id)
     db.set_chat_thread(thread_id, status="starting", last_error="", problem="")
     db.add_chat_event(thread_id, "retry", "Retry started by you")
@@ -2170,6 +2230,8 @@ def chat_assist_status():
 async def chat_assist_start(request: Request):
     """Open the agent's own browser window on Messenger and PAUSE every
     automation in it; the owner opens the person's chat by hand."""
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     thread_id = (body.get("threadId") or "").strip()
@@ -2204,6 +2266,8 @@ async def chat_assist_cancel(request: Request):
 async def chat_assist_confirm(request: Request):
     """"I'm in the chat": read the open chat's real thread URL, keep it for
     this lead (also used for replies / follow-ups), send the message."""
+    if chat.stopped_by_owner():
+        return _stopped_answer()
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     cur = assist.info()
@@ -2244,3 +2308,27 @@ async def chat_assist_confirm(request: Request):
     if queued:
         _ensure_start_queue_thread()
     return {"ok": True, "threadUrl": canon, "queued": queued}
+
+
+# ----------------------------------------------------------------------
+# Round 4: exact comment links for leads / chats saved before the source was synced
+# ----------------------------------------------------------------------
+@app.post("/comment/links")
+async def comment_links_endpoint(request: Request):
+    """Body {items: [{key, profileUrl, name, postUrl, postId, texts: [..]}]} ->
+    {links: [{key, commentUrl, commentId}]} (only the ones that were found)."""
+    import comment_links
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    items = body.get("items") if isinstance(body, dict) else None
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        url = comment_links.find(
+            db, str(it.get("profileUrl") or ""), str(it.get("name") or ""), str(it.get("postUrl") or ""),
+            str(it.get("postId") or ""), [str(t) for t in it.get("texts") or []],
+        )
+        if url:
+            out.append({"key": it.get("key"), "commentUrl": url, "commentId": comment_links.comment_id_of(url)})
+    return {"links": out}

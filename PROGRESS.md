@@ -94,3 +94,21 @@
 - Maalik Saad: his old text said "feeling sad ..." (a guessed feeling). It was replaced by a need-only text ("...asking which tool to use for creating AI videos...") and saved in the queue; the agent sends it ONCE on its first start (it first looks for an earlier copy). The app may still show the old text for that one message.
 - `/sync-all` endpoints and other Round-2 notes unchanged. The old agent on port 8001 was not running when this round ended; start it with start.bat to load the new code.
 - Not tested on real Facebook (only fake world + one read-only look at a post): the direct-thread way, Message button way, search way, "cannot be messaged" wording, group Joined/Join/Cancel-request button names, human assist window.
+
+---
+
+# ROUND 4 (checklist) - fixes after the owner's real test of Round 3
+- [x] A1 "Sent" is decided by the send itself: Enter pressed and the text left the box -> Sent. Not visible after reload (or an error after Enter) -> "Sent (not verified yet)", re-checked read-only (every 10 min, max 6), NEVER resent by itself. `maybe-sent` never auto-retries; a manual resend asks "Check Messenger first, it may already be sent". A restart in the middle of a send does not type again (`typed` in the saved queue).
+- [x] A2 Reader reads only the message pane of a real conversation (`facebook._THREAD_MESSAGES_JS`, `_accept_read`): wrong page / new-message screen / other person's header / no message rows -> reads NOTHING; UI strings and contact lists rejected (`chat_noise.py`). Fixtures `fb_thread.html`, `fb_contacts.html`.
+- [x] A3 Cleanup at agent start (`chat_noise.cleanup`, idempotent) removes bogus bubbles; the app drops them too (`removedMessageIds`). Dry run on a COPY of the real database: Maalik Saad 12 contact names, Rashid Owaisy 4 UI lines, Sc Flow 1 "youtu.be"; genuine replies kept.
+- [ ] A4 **NOT DONE**: the real Messenger thread was NOT inspected. The running agent holds the browser profile; stopping it was denied by the permission system and no workaround was attempted. The reader and fixtures are MODELLED on Messenger's accessibility structure, not captured from the real page.
+- [x] A5 One timeline line per issue with "(tried N times)"; old repeated lines are merged.
+- [x] A6 "Stop all chatting" is saved in the database: banner "Chatting is stopped" + "Resume chatting" (Inbox and Leads); survives restart; while stopped nothing starts, sends, replies or comments.
+- [x] B7 Exact comment links in AI Analysis, "Why this person?", Leads, lead detail, Inbox (`comment_links.py`, `/comment/links`, app backfill). Cause: matches were made before the sync (no ids) and cached. Dry run on the copy: 56 of 64 old comment matches get the exact link; the other 8 comments are no longer in the synced data (post link stays).
+- [x] C8 "Check status" is visible for every source, also Joined.
+- [x] C9 / 10 Tests: pytest 349, vitest 207, tsc, build, smoke `round3_client.py` (28) and `round4_client.py` (13).
+
+## Round 4 decisions / notes
+- The old Stop press (old code) was not saved: after the restart chatting is active until Stop is pressed again.
+- The reader fails closed: if real Messenger differs from the model, thread history is not read (the newest reply still arrives through the inbox row preview). Needs one real check.
+- Data repairs run at the first start of the new agent (nothing was changed in the real database in this round).

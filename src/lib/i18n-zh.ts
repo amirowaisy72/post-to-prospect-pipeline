@@ -657,4 +657,12 @@ export const ZH: Record<string, string> = {
   "This chat has a problem": "此聊天有问题",
   "This is what the agent's browser showed when the problem happened.": "这是问题发生时代理浏览器显示的画面。",
   "Failed to send to Messenger": "发送到 Messenger 失败",
+  "Chatting is stopped": "聊天已停止",
+  "nothing is sent or replied until you resume.": "恢复之前不会发送或回复任何内容。",
+  "Resume chatting": "恢复聊天",
+  "Chatting resumed": "聊天已恢复",
+  "Could not resume: {error}": "无法恢复：{error}",
+  "Check Messenger first, it may already be sent. Send it now?": "请先查看 Messenger，消息可能已经发送。现在仍要发送吗？",
+  "Sent (not verified yet) — the agent checks again later and never sends it twice by itself.": "已发送（尚未核实）——代理稍后会再次检查，绝不会自行发送两次。",
+  "Send again…": "再次发送…",
 };

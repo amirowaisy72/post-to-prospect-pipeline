@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { ExternalLink, MessageSquarePlus, Search, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -93,6 +94,7 @@ function LeadsPage() {
 
   return (
     <>
+      <ChatStoppedBanner />
       <PageHeader
         title={t("Leads")}
         description={t(

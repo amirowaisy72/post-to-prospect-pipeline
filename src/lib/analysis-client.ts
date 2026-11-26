@@ -62,6 +62,8 @@ export interface AnalysisMatch {
   postTitle: string;
   /** Exact link of the comment/post behind this match ('' for old records: re-sync). */
   commentUrl?: string;
+  /** Facebook id of the matched comment / reply. */
+  commentId?: string;
   lastActiveAt: string | null;
   activityCount: number;
   /** Category tag from the query's training (e.g. "beginner"). */

@@ -25,7 +25,10 @@ export const AGENT_ZH: [RegExp, string][] = [
   [/^One polite follow-up comment posted (.*)$/i, "已发布一条礼貌的跟进评论 $1"],
   [/^No response after a few days$/i, "几天后仍无回复"],
   [/^Commented on (.*)$/i, "已评论 $1"],
+  [/^Sent \(not verified yet\) - it is checked again later and never sent twice$/i, "已发送（尚未核实）——稍后会再次检查，绝不会发送两次"],
+  [/^Sent message confirmed in Messenger$/i, "已在 Messenger 中确认消息已发送"],
   // problems
+  [/^The message may already be sent\. Check Messenger first\. It was not sent again\.$/i, "消息可能已经发送。请先查看 Messenger。不会再次发送。"],
   [/^This person cannot be messaged \(privacy settings, or not available on Messenger\)\.?$/i, "无法向此人发送消息（隐私设置，或对方在 Messenger 上不可用）。"],
   [/^Could not open the right chat with (.*)\. The agent tried 3 ways and did not type anything\.$/i, "无法打开与 $1 的正确聊天。代理尝试了 3 种方式，没有输入任何内容。"],
   [/^Could not open the right chat\. The agent tried 3 ways and did not type anything\.$/i, "无法打开正确的聊天。代理尝试了 3 种方式，没有输入任何内容。"],
@@ -45,6 +48,8 @@ export const AGENT_ZH: [RegExp, string][] = [
 
 export function translateAgentText(text: string, lang: "en" | "zh"): string {
   if (lang !== "zh" || !text) return text;
+  const times = /^(.*?) \(tried (\d+) times\)$/.exec(text.trim());
+  if (times) return `${translateAgentText(times[1] ?? "", lang)}（已尝试 ${times[2]} 次）`;
   const t = text.trim();
   for (const [re, zh] of AGENT_ZH) {
     const m = re.exec(t);

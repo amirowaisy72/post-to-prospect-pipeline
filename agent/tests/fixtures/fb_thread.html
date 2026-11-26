@@ -1,0 +1,24 @@
+<!doctype html>
+<html><body style="margin:0;font-family:sans-serif">
+<!-- A Messenger conversation, MODELLED on Messenger's accessibility structure (role="main", a
+     "Messages in conversation with ..." grid of role="row", screen-reader sender headings).
+     NOT captured from the real page; names and texts are made up. -->
+<div role="navigation" aria-label="Chats" style="position:absolute;left:0;top:0;width:300px">
+  <div role="row"><div dir="auto">Other Person</div><div dir="auto">sidebar preview text</div></div>
+</div>
+<div role="main" style="position:absolute;left:320px;top:0;width:800px">
+  <h2>Sample Person</h2>
+  <div dir="auto">Active now</div>
+  <div role="grid" aria-label="Messages in conversation with Sample Person" style="width:800px">
+    <div role="row"><div dir="auto" style="width:300px;margin:0 auto;text-align:center">Messages and calls are secured with end-to-end encryption.</div></div>
+    <div role="row"><h5 style="position:absolute;left:-9999px">You sent</h5>
+      <div dir="auto" style="width:300px;margin-left:480px">Hi Sample! I saw your comment about needing a tool.</div></div>
+    <div role="row"><h5 style="position:absolute;left:-9999px">Sample Person</h5>
+      <div dir="auto" style="width:260px;margin-left:40px">Yes, which tool is it?</div></div>
+    <div role="row"><a href="https://youtu.be/abc"><div dir="auto" style="width:200px;margin-left:480px">youtu.be</div></a></div>
+    <div role="row"><div dir="auto" style="width:260px;margin-left:40px">Please send the link</div></div>
+    <div role="row"><div role="button"><div dir="auto" style="margin-left:40px">Reply</div></div></div>
+  </div>
+  <div contenteditable="true" aria-label="Message" style="width:600px;height:30px"></div>
+</div>
+</body></html>

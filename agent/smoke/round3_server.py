@@ -85,6 +85,7 @@ PAGE = FakePage()
 browser.BROWSER._get_page = lambda account, headed: PAGE
 browser.BROWSER._fresh_tab = lambda account: PAGE
 
+import analysis_engine  # noqa: E402
 import chat  # noqa: E402
 import main  # noqa: E402
 import selfheal  # noqa: E402
@@ -173,6 +174,9 @@ class FakeFB:
         STATE["sent"].append([name, text])
         THREADS[page.url] = name
         save_world()
+        if STATE.get("unverified"):  # the send happened, the thread does not show it yet
+            (ctx or {})["unverified"] = True
+            return True, "sent (not verified yet)"
         return True, "sent and confirmed after reload"
 
     # ---- group status (Part B)
@@ -208,6 +212,24 @@ async def _addsource(request: Request):
     b = await request.json()
     db.upsert_source(b["id"], b["name"], b.get("type", "group"), b["url"], None, b.get("status", "not-joined"), "acc-1")
     return {"ok": True}
+
+
+@t.post("/_t/seedlinks")
+async def _seed(request: Request):
+    """A synced post plus an OLD analysis run whose match only knows the post link."""
+    post = "https://www.facebook.com/groups/9/posts/5000/"
+    who = "https://www.facebook.com/groups/9/user/100000000111/"
+    db.upsert_source("s9", "G", "group", "https://www.facebook.com/groups/9/", None, "joined", "acc-1")
+    pid = db.save_post({"source_id": "s9", "account_id": "acc-1", "post_url": post, "author_name": "A", "author_url": "",
+                        "text": "post", "collected_at": "2026-01-01T00:00:00+00:00",
+                        "comments": [{"author_name": "Person One", "author_url": who, "text": "I need a tool", "fb_comment_id": "71", "replies": []}]})
+    analysis_engine.init(db)
+    match = {"personKey": "k", "name": "Person One", "profileUrl": who, "where": "comment", "quote": "need a tool",
+             "postId": pid, "postUrl": post, "commentUrl": ""}
+    with db._connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO analysis_runs (id, account_id, created_at, status, matches) VALUES ('r9', 'acc-1', 'now', 'done', ?)",
+                     (json.dumps([match]),))
+    return {"post": post, "profile": who}
 
 
 @t.post("/_t/navigate")

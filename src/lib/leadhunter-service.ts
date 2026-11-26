@@ -1831,6 +1831,10 @@ export interface LiveChatThread {
   problem?: string;
   problemText?: string;
   assist?: boolean;
+  /** Round 4: sent, but not visible in Messenger yet (checked again later, never resent by itself). */
+  unverified?: boolean;
+  /** Bogus messages the agent deleted: the app removes them too. */
+  removedMessageIds?: string[];
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;
@@ -1918,7 +1922,10 @@ export function sendStatusCaption(m: ChatMessage, nowMs: number): string {
  * re-render.
  */
 export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppState {
-  const JUNK = /^(messenger|all chats loaded\.?|notifications|see previous notifications|unread message:.*|messages and calls are secured.*)$/i;
+  const JUNK = /^(messenger|all chats loaded\.?|notifications|see previous notifications|unread message:.*|messages and calls are secured.*|your contacts|meta ai|you unsent a message|reacted .*to your message)$/i;
+  const gone = new Set(live.flatMap((t) => t.removedMessageIds ?? []));
+  if (gone.size > 0 && state.chatMessages.some((m) => gone.has(m.id)))
+    state = { ...state, chatMessages: state.chatMessages.filter((m) => !gone.has(m.id)) };
   if (state.chatMessages.some((m) => m.role === "candidate" && JUNK.test(m.text.trim()))) state = { ...state, chatMessages: state.chatMessages.filter((m) => !(m.role === "candidate" && JUNK.test(m.text.trim()))) };
   const byId = new Map(state.chatMessages.map((m) => [m.id, m]));
   let changed = false;
@@ -1927,6 +1934,7 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
   for (const thread of live) {
     if (!state.threads.some((t) => t.id === thread.threadId)) continue;
     for (const lm of thread.messages) {
+      if (gone.has(lm.id)) continue;
       const existing = byId.get(lm.id);
       if (existing) {
         // The agent always sends the stage keys (null when a message
@@ -1993,4 +2001,63 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
     }
   }
   return result;
+}
+
+// ---------------------------------------------------------------------
+// Round 4: exact comment links for leads / chats saved without a comment id
+// ---------------------------------------------------------------------
+export const hasCommentId = (url: string | undefined | null): boolean => /[?&](reply_)?comment_id=\d+/.test(url ?? "");
+
+export interface CommentLinkQuery {
+  key: string;
+  profileUrl: string;
+  name: string;
+  postUrl: string;
+  postId: string;
+  texts: string[];
+}
+
+/** Leads and chats that came from a comment but only know the post link. */
+export function missingCommentLinks(state: AppState): CommentLinkQuery[] {
+  const out: CommentLinkQuery[] = [];
+  for (const l of state.leads) {
+    if (l.quoteWhere === "post" || hasCommentId(l.commentUrl) || !l.sourcePostUrl) continue;
+    out.push({
+      key: `lead:${l.id}`,
+      profileUrl: l.profileUrl,
+      name: l.name,
+      postUrl: l.sourcePostUrl,
+      postId: l.sourcePostId ?? "",
+      texts: [l.quotedComment ?? ""],
+    });
+  }
+  for (const t of state.threads) {
+    if (t.sourceType === "post" || hasCommentId(t.commentUrl) || !t.sourceUrl) continue;
+    out.push({
+      key: `thread:${t.id}`,
+      profileUrl: t.profileUrl,
+      name: t.profileName,
+      postUrl: t.sourceUrl,
+      postId: "",
+      texts: [t.sourceText],
+    });
+  }
+  return out;
+}
+
+/** Store the found links on the leads and chats (a chat also takes its lead's link). */
+export function applyCommentLinks(state: AppState, links: { key: string; commentUrl: string; commentId: string }[]): AppState {
+  const by = new Map(links.filter((l) => hasCommentId(l.commentUrl)).map((l) => [l.key, l]));
+  if (by.size === 0) return state;
+  const leads = state.leads.map((l) => {
+    const f = by.get(`lead:${l.id}`);
+    return f ? { ...l, commentUrl: f.commentUrl, commentId: f.commentId } : l;
+  });
+  const next = { ...state, leads };
+  const threads = state.threads.map((t) => {
+    if (hasCommentId(t.commentUrl)) return t;
+    const url = by.get(`thread:${t.id}`)?.commentUrl ?? leadForThread(next, t)?.commentUrl;
+    return hasCommentId(url) ? { ...t, commentUrl: url as string } : t;
+  });
+  return { ...next, threads };
 }

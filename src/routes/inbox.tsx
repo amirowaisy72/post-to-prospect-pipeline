@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { AgentHelpCard } from "@/components/agent-help-card";
+import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
 import { FbLink } from "@/components/fb-link";
@@ -327,8 +328,14 @@ function InboxPage() {
   });
   const retryProblem = async () => {
     if (!selected) return;
+    const maybeSent = selLive?.problem === "maybe-sent";
+    if (maybeSent && !window.confirm(t("Check Messenger first, it may already be sent. Send it now?"))) return;
     setProblemBusy("retry");
-    const r = await chatRetry(state.settings.agentUrl, { threadId: selected.id, ...caps() });
+    const r = await chatRetry(state.settings.agentUrl, {
+      threadId: selected.id,
+      ...caps(),
+      ...(maybeSent ? { confirmedResend: true } : {}),
+    });
     setProblemBusy("");
     if (!r.ok) toast.error(r.error);
     else toast.success(t("Retrying — the agent tries 3 ways to open the chat. Nothing is sent twice."));
@@ -462,6 +469,9 @@ function InboxPage() {
 
   const retryMessage = (message: ChatMessage) => {
     if (!selected || sending) return;
+    const maybeSent =
+      selLive?.problem === "maybe-sent" || /may (already )?(be|have been) sent|not verified|not found after reload/i.test(message.sendStageDetail ?? "");
+    if (maybeSent && !window.confirm(t("Check Messenger first, it may already be sent. Send it now?"))) return;
     setSending(true);
     void startChatDelivery(selected, message.id)
       .then((ok) => {
@@ -623,6 +633,7 @@ function InboxPage() {
 
       {/* Things that need you (appear only when there is something) */}
       <div className="max-h-[32vh] shrink-0 overflow-y-auto px-3 pt-2 empty:hidden sm:px-4">
+        <ChatStoppedBanner />
         <AgentHelpCard />
         <AgentQuestionsCard />
         <AgentSchedulesCard />
@@ -976,6 +987,21 @@ function InboxPage() {
                         {t("Write another")}
                       </Button>
                     </div>
+                  </div>
+                )}
+                {selLive?.unverified && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-center text-[11px] text-muted-foreground" role="status">
+                    <span>{t("Sent (not verified yet) — the agent checks again later and never sends it twice by itself.")}</span>
+                    <button
+                      type="button"
+                      className="underline hover:text-primary"
+                      onClick={() => {
+                        const last = messages.filter((m) => m.role === "agent").at(-1);
+                        if (last && window.confirm(t("Check Messenger first, it may already be sent. Send it now?"))) void sendOwnMessage(selected.id, last.text);
+                      }}
+                    >
+                      {t("Send again…")}
+                    </button>
                   </div>
                 )}
                 {selLive?.linkPending && (

@@ -31,10 +31,12 @@ import {
   chatLimits,
   commentApprove,
   commentReject,
+  commentLinks,
   commentStartBatch,
   chatHealth,
   chatMessagesPage,
   chatStart,
+  chatResume,
   chatStop,
   chatThreads,
   chatWatch,
@@ -176,6 +178,9 @@ interface StoreValue {
   sendChatWatch: () => Promise<boolean>;
   /** Stop ALL chatting immediately (agent watcher + in-flight sends). */
   stopAllChatting: () => Promise<boolean>;
+  /** "Stop all chatting" is on (kept by the agent across restarts). */
+  chatStopped: boolean;
+  resumeChatting: () => Promise<boolean>;
   // --- Agent Control (src/routes/agent-control.tsx) -----------------
   // These return the agent's answer as-is (no toasts) — the page
   // renders each outcome inline, success or failure.
@@ -202,6 +207,7 @@ export interface LiveInfo {
   problem: string;
   problemText: string;
   assist: boolean;
+  unverified: boolean;
   events: { id: string; kind: string; text: string; createdAt: string; shot?: string }[];
   comment: LiveChatThread["comment"] | null;
 }
@@ -219,6 +225,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   >({});
   const [liveInfo, setLiveInfo] = useState<Record<string, LiveInfo>>({});
   const [limits, setLimits] = useState<ChatLimits | null>(null);
+  const [chatStopped, setChatStopped] = useState(false);
+  const chatStoppedRef = useRef(false);
+  chatStoppedRef.current = chatStopped;
+
+  // Leads / chats saved before their source was synced get the exact comment link from the agent.
+  const askedLinks = useRef(new Set<string>());
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(() => {
+      const todo = svc.missingCommentLinks(stateRef.current).filter((q) => !askedLinks.current.has(q.key)).slice(0, 500);
+      if (todo.length === 0) return;
+      void commentLinks(stateRef.current.settings.agentUrl, todo).then((r) => {
+        if (!r.ok || !Array.isArray(r.value.links)) return; // agent not running: asked again later
+        for (const q of todo) askedLinks.current.add(q.key);
+        setState((prev) => svc.applyCommentLinks(prev, r.value.links));
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, state.leads.length, state.threads.length]);
 
   // Opening messages for new leads are written by the LOCAL model
   // (Ollama via the agent), one lead at a time so the PC never
@@ -882,6 +907,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               t.channel === "messenger" &&
               stateRef.current.threads.find((x) => x.id === t.threadId)?.channel === "comment",
           );
+          chatStoppedRef.current = !!threads.value.stopped;
+          setChatStopped(!!threads.value.stopped);
           setState((prev) => svc.mergeLiveThreads(prev, threads.value.threads));
           if (turned) window.setTimeout(() => void value.sendChatWatch(), 0);
           const q: Record<string, { state: string; waitingSince: string | null }> = {};
@@ -894,6 +921,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               problem: t.problem ?? "",
               problemText: t.problemText ?? "",
               assist: !!t.assist,
+              unverified: !!t.unverified,
               events: t.events ?? [],
               comment: t.comment ?? null,
             };
@@ -906,6 +934,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return { online: true, watching: threads.ok ? threads.value.watching : health.value.watching };
       },
       sendChatWatch: async () => {
+        if (chatStoppedRef.current) return false; // stopped: only Resume starts it again
         const s = stateRef.current;
         const accountId = s.activeAccountId;
         const account = s.accounts.find((a) => a.id === accountId);
@@ -934,6 +963,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           dailyCap: svc.dailyChatLimit(account, nowIso()),
         });
         if (!r.ok) {
+          if (/chatting is stopped/i.test(r.error)) {
+            // The agent refuses on purpose: show the banner, not an error.
+            chatStoppedRef.current = true;
+            setChatStopped(true);
+            return false;
+          }
           toast.error(tr("Chat watcher failed: {error}", { error: r.error }));
           return false;
         }
@@ -945,7 +980,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           toast.error(tr("Stop failed: {error}", { error: r.error }));
           return false;
         }
+        chatStoppedRef.current = true;
+        setChatStopped(true);
         toast.success(tr("All chatting stopped"));
+        return true;
+      },
+      chatStopped,
+      resumeChatting: async () => {
+        const r = await chatResume(stateRef.current.settings.agentUrl);
+        if (!r.ok) {
+          toast.error(tr("Could not resume: {error}", { error: r.error }));
+          return false;
+        }
+        chatStoppedRef.current = false;
+        setChatStopped(false);
+        toast.success(tr("Chatting resumed"));
+        void value.sendChatWatch();
         return true;
       },
       // --- Agent Control (no toasts — the page renders outcomes) ---
@@ -977,7 +1027,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       unwatchAgent: () => agentUnwatch(stateRef.current.settings.agentUrl),
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
-  }, [state, hydrated, apply, replyQueue, liveInfo, limits]);
+  }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped]);
 
   // After a reload: finish any opening messages still pending.
   useEffect(() => {

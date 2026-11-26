@@ -392,17 +392,15 @@ function RowActions({
           {isPage ? tr("Follow") : tr("Join")}
         </Button>
       )}
-      {source.status !== "joined" && source.status !== "following" && (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={checkBusy || disabled}
-          onClick={() => void checkStatus()}
-          title={tr("The agent opens the group / page and reads its real status")}
-        >
-          {checkBusy ? tr("Checking…") : tr("Check status")}
-        </Button>
-      )}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={checkBusy}
+        onClick={() => void checkStatus()}
+        title={tr("The agent opens the group / page and reads its real status")}
+      >
+        {checkBusy ? tr("Checking…") : tr("Check status")}
+      </Button>
       {source.status === "questions" && (
         <Button
           size="sm"

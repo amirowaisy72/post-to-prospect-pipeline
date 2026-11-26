@@ -69,6 +69,8 @@ import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlparse
 
+import chat_noise
+
 if TYPE_CHECKING:  # typing only — no Playwright import at runtime top-level
     from playwright.sync_api import Page
 
@@ -1079,34 +1081,65 @@ _DIAG_ARIA_JS = (
     "}"
 )
 
-# JS: read one Messenger thread's messages. Marker "chat-thread-messages".
-# Returns [{text, side}] in DOM order (consecutive duplicates collapsed,
-# like client-hunting's read_thread). Side is a bounding-rect heuristic:
-# my bubbles sit on the right half of the message list, theirs on the
-# left. When the rect cannot be read the side is "unknown" and the
-# Python side falls back to comparing text against the agent's own sent
-# texts. Test doubles return canned data when they see the marker.
+# JS: read the messages of ONE open Messenger conversation. Marker "chat-thread-messages".
+# Round 4: it reads ONLY the message pane of a real conversation - never the contacts list, the
+# "new message" screen, the sidebar or any UI text - and fails closed: when it cannot find the
+# conversation it returns {"rejected": why} and nothing is read.
+# Returns {"header": name shown on top, "rows": [{text, side}]} in DOM order; side is "me" /
+# "them" / "unknown" (screen-reader label or sender heading first, bubble alignment second).
 _THREAD_MESSAGES_JS = r"""() => {
  /* chat-thread-messages */
- const box = document.querySelector('div[contenteditable="true"]'); let list = box; while (list && (list.getBoundingClientRect().width < 450 || list.getBoundingClientRect().height < 300)) list = list.parentElement; if (!box) return []; list = list || document.body;
- const rect = list.getBoundingClientRect();
- const bb = box ? box.getBoundingClientRect() : rect; const cl = bb.left - 160, cr = bb.right + 45; const mid = (cl + cr) / 2;
- const out = [];
- const nodes = document.querySelectorAll('[dir="auto"]');
- let prev = null;
- for (const n of nodes) {
-   const t = (n.innerText || '').trim();
-   if (!t || t === prev || /^(messenger|enter|active now|active today|seen|sent|delivered|today|yesterday|you sent|\d{1,2}:\d{2}\s?(am|pm)?)$/i.test(t)) continue;
-   prev = t; try { const q = n.getBoundingClientRect(); const bt = box ? box.getBoundingClientRect().top : 99999; if (q.top < 130 || q.left < cl || q.right > cr || q.top > bt || Math.abs((q.left + q.right) / 2 - mid) < 20 || /end-to-end|secured with/i.test(t)) continue; } catch (e) {}
-   let side = 'unknown';
-   try {
-     const r = n.getBoundingClientRect();
-     if (r && r.width) side = (r.left + r.width / 2) > mid ? 'me' : 'them';
-   } catch (e) {}
-   out.push({text: t, side: side});
+ const SKIP = '[role="navigation"],[role="complementary"],[role="listbox"],[role="option"],[role="banner"],[role="menu"],[role="dialog"]';
+ const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+ if (/\/messages\/new(\/|$)/.test(location.pathname)) return {rejected: 'new message screen'};
+ const main = document.querySelector('[role="main"]');
+ if (!main) return {rejected: 'no conversation pane'};
+ if (main.querySelector('input[aria-label^="Send message to" i], input[placeholder="To:" i], input[aria-label="To:" i], [role="combobox"][aria-label^="To" i]'))
+   return {rejected: 'new message screen'};
+ const box = main.querySelector('div[contenteditable="true"]');
+ if (!box) return {rejected: 'no message box'};
+ const pane = main.querySelector('[aria-label^="Messages in conversation" i]')
+   || main.querySelector('[role="grid"][aria-label*="message" i]')
+   || main.querySelector('[role="log"]') || main.querySelector('[role="grid"]');
+ const rows = Array.from((pane || main).querySelectorAll('[role="row"]')).filter(r => !r.closest(SKIP));
+ if (!rows.length) return {rejected: 'no message rows'};
+ let header = '';
+ for (const h of main.querySelectorAll('h1, h2, [role="heading"]')) {
+   if (pane && pane.contains(h)) continue;
+   const t = norm(h.innerText); if (t && t.length < 80) { header = t; break; }
  }
- return out;
+ if (!header && pane) header = norm((pane.getAttribute('aria-label') || '').replace(/^messages in conversation (with|titled)\s*/i, ''));
+ const pr = (pane || main).getBoundingClientRect();
+ const mid = pr.left + pr.width / 2;
+ const out = [];
+ let sender = '';
+ for (const row of rows) {
+   const labels = [row.getAttribute('aria-label') || ''].concat(Array.from(row.querySelectorAll('[aria-label]')).slice(0, 6).map(e => e.getAttribute('aria-label') || ''));
+   const head = row.querySelector('h3, h4, h5, h6');
+   const headText = head ? norm(head.innerText || head.textContent) : '';
+   if (headText) sender = headText;
+   const mineByLabel = labels.some(l => /^(you sent|you replied|sent by you)\b/i.test(norm(l))) || /^you sent\b/i.test(headText);
+   const leaves = Array.from(row.querySelectorAll('div[dir="auto"], span[dir="auto"]')).filter(n =>
+     !n.querySelector('div[dir="auto"], span[dir="auto"]') && !n.closest('a, h1, h2, h3, h4, h5, h6, [role="button"], [contenteditable="true"]') && !n.closest(SKIP));
+   for (const n of leaves) {
+     const text = norm(n.innerText);
+     if (!text) continue;
+     const r = n.getBoundingClientRect();
+     if (!r.width) continue;
+     let side = 'unknown';
+     const center = r.left + r.width / 2;
+     if (mineByLabel) side = 'me';
+     else if (headText && !/^you\b/i.test(headText)) side = 'them';
+     else if (center > mid + 20) side = 'me';
+     else if (center < mid - 20) side = 'them';
+     else continue;   // centred text = system line (dates, "secured with encryption", ...)
+     if (out.length && out[out.length - 1].text === text && out[out.length - 1].side === side) continue;
+     out.push({text: text, side: side});
+   }
+ }
+ return {header: header, rows: out};
 }"""
+
 
 
 def _comment_text_for(page, anchor) -> str:
@@ -2465,9 +2498,10 @@ class FacebookWorker:
             try:
                 self._wait_composer(page)
                 page.wait_for_timeout(1500)
-                rows = page.evaluate(_THREAD_MESSAGES_JS) or []
+                got = page.evaluate(_THREAD_MESSAGES_JS) or []
             except Exception:
-                rows = []
+                got = []
+            rows = self._accept_read(page, thread_url, got, ctx)
             out = []
             for row in rows if isinstance(rows, list) else []:
                 if not isinstance(row, dict):
@@ -2476,16 +2510,46 @@ class FacebookWorker:
                 if not text:
                     continue
                 side = row.get("side") or "unknown"
+                if chat_noise.is_ui_noise(text):
+                    continue
                 out.append(
                     {
                         "text": text,
                         "side": side if side in ("me", "them") else "unknown",
                     }
                 )
+            if chat_noise.looks_like_contact_list([m["text"] for m in out]):
+                _note(ctx, f"read thread: this looks like the contacts list, nothing read ({thread_url})")
+                return []
             return out
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"read thread failed ({thread_url}): {exc}")
             return []
+
+    def _accept_read(self, page, thread_url, got, ctx) -> list:
+        """The rows of a read, only when the open page really is THAT conversation with the
+        expected person; otherwise nothing."""
+        try:
+            now = str(page.url or "")
+        except Exception:
+            now = ""
+        want = re.search(r"/messages/(?:e2ee/)?t/(\d+)", thread_url or "")
+        have = re.search(r"/messages/(?:e2ee/)?t/(\d+)", now)
+        if "/messages/new" in now or (want and have and want.group(1) != have.group(1)):
+            _note(ctx, f"read thread: another page is open ({now}), nothing read")
+            return []
+        if isinstance(got, list):
+            return got
+        if not isinstance(got, dict) or got.get("rejected"):
+            _note(ctx, f"read thread: not a conversation ({(got or {}).get('rejected') if isinstance(got, dict) else 'no answer'})")
+            return []
+        name = ((ctx or {}).get("profile_name") or "").strip().lower()
+        header = str(got.get("header") or "").strip().lower()
+        if name and header and not any(part in header for part in name.split() if len(part) > 1):
+            _note(ctx, f"read thread: the chat on screen is '{header}', expected '{name}' - nothing read")
+            return []
+        rows = got.get("rows")
+        return rows if isinstance(rows, list) else []
 
     def send_thread_message(
         self, page: Page, thread_url: str, text: str, ctx: dict | None
@@ -2499,6 +2563,9 @@ class FacebookWorker:
         """
         if _should_stop(ctx):
             return False, "stopped"
+        if ctx is not None:
+            ctx["enter_pressed"] = False
+            ctx["unverified"] = False
         try:
             _pace(ctx)
             if not thread_url.startswith("compose:") and not self._goto(
@@ -2616,6 +2683,10 @@ class FacebookWorker:
                 page.wait_for_timeout(800)
             except Exception:
                 time.sleep(0.8)
+            if ctx is not None:
+                if callable(ctx.get("before_send")):
+                    ctx["before_send"]()  # from here on a restart must never type it again
+                ctx["enter_pressed"] = True
             page.keyboard.press("Enter")
             try:
                 page.wait_for_timeout(2500)
@@ -2623,6 +2694,10 @@ class FacebookWorker:
                 time.sleep(2.5)
             if self.message_limit_reached(page):
                 return False, "Facebook message request limit reached"
+            if self._still_in_box(box, text):
+                if ctx is not None:
+                    ctx["enter_pressed"] = False
+                return False, "the message stayed in the message box - it was not sent"
             if thread_url.startswith("compose:"):
                 import chat_open
 
@@ -2689,12 +2764,30 @@ class FacebookWorker:
                 ).strip()[-40:]
                 if probe and probe in re.sub(r"\s+", " ", body):
                     return True, "sent and confirmed after reload"
-                return False, "sent but NOT found after reload"
             except Exception:
-                return False, "could not verify after reload"
+                pass
+            # The send itself happened. A new chat often does not show it for a while:
+            # it is Sent, only not verified yet - and it is NEVER sent again by itself.
+            if ctx is not None:
+                ctx["unverified"] = True
+            return True, "sent (not verified yet)"
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"send message failed ({thread_url}): {exc}")
+            if (ctx or {}).get("enter_pressed"):
+                ctx["unverified"] = True
+                return True, "sent (not verified yet)"
             return False, str(exc)
+
+    def _still_in_box(self, box, text) -> bool:
+        """True only when the message box clearly still holds our text (it did not go out)."""
+        try:
+            left = box.inner_text(timeout=2000)
+        except Exception:
+            return False
+        if not isinstance(left, str):
+            return False
+        probe = " ".join((text or "").split())[-30:]
+        return bool(probe) and probe in " ".join(left.split())
 
     _POPUP_BUTTONS = (
         'div[role="button"]:has-text("Not now")',

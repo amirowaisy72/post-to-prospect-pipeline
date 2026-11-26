@@ -25,6 +25,7 @@ The AI never "chooses" posts, so no post is left unused.
 
 from __future__ import annotations
 
+import comment_links
 import hashlib
 import json
 import math
@@ -1249,6 +1250,10 @@ def _worker(db, run_id, params):
         def add_match(p, v):
             row = _match_row(p, v)
             row["foundAt"] = found_at.get(p["key"]) or v.get("at") or _iso()
+            try:  # the exact comment link / id, also for verdicts cached before a sync
+                comment_links.enrich_match(db, row)
+            except Exception:
+                pass
             matches[p["key"]] = row
 
         todo = {}
@@ -1540,7 +1545,19 @@ def _view(d, with_matches=True):
 
 def run_view(db, run_id):
     row = _get_row(db, run_id)
-    return _view(row) if row else None
+    if not row:
+        return None
+    out = _view(row)
+    matches = out.get("matches") or []
+    changed = 0
+    for m in matches:
+        try:
+            changed += 1 if comment_links.enrich_match(db, m) else 0
+        except Exception:
+            pass
+    if changed and row["status"] not in ("running", "stop-requested") and run_id not in _ACTIVE:
+        _save_run(db, run_id, matches=matches)  # kept with the match from now on
+    return out
 
 
 def list_runs(db, account_id=""):

@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 import first_message
 import followups
 import local_llm
+import chat_noise
 import selfheal
 import shots
 import questions
@@ -469,6 +470,21 @@ def watched_count() -> int:
         return len(_WATCH.get("threads") or [])
 
 
+STOP_SETTING = "chatStopped"
+
+
+def stopped_by_owner() -> bool:
+    """"Stop all chatting" was pressed and not resumed yet (kept across restarts)."""
+    try:
+        return db.get_setting(STOP_SETTING, "") == "1"
+    except Exception:
+        return False
+
+
+def set_stopped_by_owner(value: bool) -> None:
+    db.set_setting(STOP_SETTING, "1" if value else "")
+
+
 def request_stop() -> None:
     """Halt all chatting: the watcher loop and any in-flight first
     message check this between steps."""
@@ -689,6 +705,8 @@ def restore_queue() -> int:
     Every restored item is checked for an already-sent copy first
     (checkSent), so nothing is ever typed twice."""
     n = 0
+    if stopped_by_owner():
+        return 0  # nothing is sent while chatting is stopped
     for row in db.queue_list():
         payload = dict(row["payload"])
         thread_id = payload.get("threadId") or row["thread_id"]
@@ -849,11 +867,13 @@ def _import_history(thread_id, messages):
         (m.get("role"), (m.get("text") or "").strip())
         for m in db.list_chat_messages(thread_id)
     }
+    if chat_noise.looks_like_contact_list([m.get("text") or "" for m in messages]):
+        return  # the contacts list is never a conversation
     n = len(messages)
     for i, m in enumerate(messages):
         text = (m.get("text") or "").strip()
         role = {"me": "agent", "them": "candidate"}.get(m.get("side"))
-        if not text or not role or (role, text) in have or _is_system_text(text):
+        if not text or not role or (role, text) in have or _is_system_text(text) or chat_noise.is_link_preview(text):
             continue
         have.add((role, text))
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - (n - i) * 2))
@@ -922,6 +942,7 @@ def _is_system_text(t):
     low = (t or "").strip().lower()
     return (
         (not low)
+        or chat_noise.is_ui_noise(low)
         or low.startswith(_SYSTEM_PREFIXES)
         or low in ("messenger", "unread message", "new message")
     )
@@ -1271,6 +1292,7 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
                     break
                 sent_any = True
                 last_part = part
+                mark_unverified(thread_id, ctx)
             if sent_any:
                 summary["replied"] += 1
                 db.set_chat_thread(thread_id, last_seen_text=last_part)
@@ -1334,6 +1356,7 @@ def watch_once(worker, page, note=None) -> dict:
     summary["ok"] = True
     try:
         recover_links(worker, page, ctx, note)
+        verify_unverified(worker, page, dict(ctx), note)
     except Exception as exc:  # noqa: BLE001
         note(f"chat: link recovery failed: {exc}")
     db.purge_finished_replies()  # nothing is ever written to done / completed chats
@@ -1509,6 +1532,51 @@ def recover_links(worker, page, ctx, note=None) -> int:
             note(f"chat: recovered the chat link for {t.get('profile_name')}")
             fixed += 1
     return fixed
+
+
+VERIFY_EVERY_MINUTES = 10
+VERIFY_MAX_TRIES = 6
+
+
+def mark_unverified(thread_id, ctx) -> None:
+    """The send happened but the message is not visible yet: Sent, to be checked later."""
+    if not (ctx or {}).pop("unverified", False):
+        return
+    db.set_chat_thread(thread_id, unverified=1, verify_tries=0, verify_checked_at=_now_iso())
+    db.add_chat_event(thread_id, "info", "Sent (not verified yet) - it is checked again later and never sent twice")
+
+
+def verify_unverified(worker, page, ctx, note=None, now=None) -> int:
+    """Read-only: look again for messages that are Sent but not verified yet."""
+    note = note or (lambda m: None)
+    now = now or datetime.now(timezone.utc)
+    confirmed = 0
+    for t in db.list_chat_threads():
+        url = t.get("messenger_thread_url") or ""
+        if not t.get("unverified") or not url or (t.get("verify_tries") or 0) >= VERIFY_MAX_TRIES:
+            continue
+        try:
+            last = datetime.fromisoformat(t.get("verify_checked_at") or "")
+            if now - last < timedelta(minutes=VERIFY_EVERY_MINUTES):
+                continue
+        except ValueError:
+            pass
+        sent = [m for m in db.list_chat_messages(t["id"]) if m.get("role") == "agent" and m.get("delivery") == "sent"]
+        if not sent:
+            continue
+        ctx["profile_name"] = t.get("profile_name") or ""
+        try:
+            found = selfheal.text_already_there(worker.read_thread_messages(page, url, ctx), sent[-1].get("text") or "")
+        except Exception:
+            found = False
+        if found:
+            db.set_chat_thread(t["id"], unverified=0)
+            db.add_chat_event(t["id"], "info", "Sent message confirmed in Messenger")
+            confirmed += 1
+        else:
+            db.set_chat_thread(t["id"], verify_tries=(t.get("verify_tries") or 0) + 1, verify_checked_at=now.isoformat())
+        break  # one chat per pass keeps it gentle
+    return confirmed
 
 
 def record_problem(thread_id, page, detail, message_id="", account_id=""):
@@ -1692,6 +1760,21 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
         return result
+    # A restart happened after this text had been typed: it may be sent - never type it again.
+    if payload.get("typed"):
+        result["detail"] = "first message failed: it may already be sent (interrupted while sending) - check Messenger first"
+        set_send_stage(message_id, "failed", result["detail"])
+        _record_failed_first_message()
+        db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        record_problem(thread_id, page, result["detail"], message_id)
+        queue_done(thread_id)
+        return result
+
+    def _before_send():
+        if any(r["thread_id"] == thread_id for r in db.queue_list()):
+            db.queue_put(thread_id, dict(payload, typed=True), time.time())
+
+    ctx["before_send"] = _before_send
     sent_any = False
     last_error = ""
     if payload.get("aiFirst"):
@@ -1751,12 +1834,13 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-        if selfheal.classify_failure(result["detail"]) in (selfheal.OTHER, selfheal.UNAVAILABLE):
+        if selfheal.classify_failure(result["detail"]) in (selfheal.OTHER, selfheal.UNAVAILABLE, selfheal.MAYBE_SENT):
             record_problem(thread_id, page, result["detail"], message_id)
         return result
     set_send_stage(message_id, "sent")
     db.set_chat_thread(thread_id, problem="")
     queue_done(thread_id)
+    mark_unverified(thread_id, ctx)
     note(f"chat: first message to {payload.get('profileName') or ''} sent {int((time.time() - t_open) * 1000)} ms after the chat open started")
     now_iso = _now_iso()
     db.set_chat_thread(thread_id, first_sent_at=now_iso, channel="messenger")

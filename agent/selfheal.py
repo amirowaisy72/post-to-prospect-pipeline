@@ -63,7 +63,7 @@ def classify_failure(detail: str) -> str:
         return EMPTY_PAGE
     if "cannot confirm" in low:
         return CANNOT_CONFIRM
-    if "not found after reload" in low or "could not verify" in low:
+    if "not found after reload" in low or "could not verify" in low or "may already be sent" in low:
         return MAYBE_SENT
     return OTHER
 
@@ -99,6 +99,9 @@ def next_step(detail: str, attempt: int) -> dict:
         return {"action": "human", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
     if kind == RATE_LIMIT:
         return {"action": "pause", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
+    if kind == MAYBE_SENT:
+        # NEVER resent by itself: only the owner's explicit click can send again.
+        return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
     if kind in (CAP, STOPPED, UNAVAILABLE):
         return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": False}
     if kind == CANNOT_CONFIRM:
@@ -111,7 +114,7 @@ def next_step(detail: str, attempt: int) -> dict:
             "action": "retry", "kind": kind, "wait": backoff_for(attempt),
             "strict": False, "check_sent": False, "relaunch": True,
         }
-    # MAYBE_SENT and OTHER: look for the text before anything is re-sent.
+    # OTHER: look for the text before anything is re-sent.
     return {
         "action": "retry", "kind": kind, "wait": OTHER_RETRY_SECONDS if kind == OTHER else backoff_for(attempt),
         "strict": True, "check_sent": True,
@@ -215,6 +218,7 @@ def problem_kind(detail: str) -> str:
         CANNOT_CONFIRM: "cannot-open",
         EMPTY_PAGE: "page-not-loading",
         CAP: "cap",
+        MAYBE_SENT: "maybe-sent",
     }.get(k, "other")
 
 
@@ -236,7 +240,7 @@ def plain_error(detail: str) -> str:
     if k == CAP:
         return "The daily limit was reached (today's sending limit). Nothing was sent."
     if k == MAYBE_SENT:
-        return "The message may have been sent but could not be verified. It was not sent twice."
+        return "The message may already be sent. Check Messenger first. It was not sent again."
     if "message box not found" in low:
         return "The chat opened but Facebook showed no message box."
     return d[:240] if len(d) > 240 else d

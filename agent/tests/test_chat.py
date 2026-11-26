@@ -854,7 +854,7 @@ class TestChatEndpoints:
         # Stop halts everything and forgets the key/config.
         stopped = client.post("/chat/stop", json={})
         assert stopped.status_code == 200
-        assert stopped.json() == {"watching": False}
+        assert stopped.json() == {"watching": False, "stopped": True}
         assert chat.is_watching() is False
 
 

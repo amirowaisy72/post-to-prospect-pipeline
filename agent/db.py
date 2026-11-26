@@ -46,6 +46,9 @@ __all__ = [
     "add_chat_event",
     "list_chat_events",
     "queue_put",
+    "merge_repeated_events",
+    "remove_chat_messages",
+    "list_removed_message_ids",
     "drop_unsent_agent_messages",
     "queue_delete",
     "queue_list",
@@ -205,7 +208,13 @@ CREATE TABLE IF NOT EXISTS chat_events (
     kind TEXT NOT NULL DEFAULT 'info',
     text TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    shot TEXT NOT NULL DEFAULT ''
+    shot TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 1
+);
+-- Round 4: bogus messages that were deleted (the app removes them too).
+CREATE TABLE IF NOT EXISTS removed_messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_events_thread ON chat_events (thread_id);
 -- Round 2: the comment flow (reach a lead by commenting under their comment).
@@ -295,12 +304,17 @@ def init_db(path=None) -> Path:
             ("first_sent_at", "TEXT"),
             ("problem", "TEXT NOT NULL DEFAULT ''"),
             ("open_ms", "INTEGER NOT NULL DEFAULT 0"),
+            ("unverified", "INTEGER NOT NULL DEFAULT 0"),
+            ("verify_tries", "INTEGER NOT NULL DEFAULT 0"),
+            ("verify_checked_at", "TEXT"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
         ecols = {r[1] for r in conn.execute("PRAGMA table_info(chat_events)")}
         if "shot" not in ecols:
             conn.execute("ALTER TABLE chat_events ADD COLUMN shot TEXT NOT NULL DEFAULT ''")
+        if "count" not in ecols:
+            conn.execute("ALTER TABLE chat_events ADD COLUMN count INTEGER NOT NULL DEFAULT 1")
         scols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
         for col, ddl in (
             ("join_state", "TEXT NOT NULL DEFAULT ''"),
@@ -699,6 +713,9 @@ def set_chat_thread(thread_id, **fields):
         "first_sent_at",
         "problem",
         "open_ms",
+        "unverified",
+        "verify_tries",
+        "verify_checked_at",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -764,6 +781,19 @@ def add_chat_event(thread_id, kind, text, created_at=None, shot=""):
 
     created_at = created_at or datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
+        if kind in _ONE_LINE_KINDS:  # one line per issue, with a counter
+            rows = conn.execute(
+                "SELECT id, kind, text, count FROM chat_events WHERE thread_id=? ORDER BY created_at DESC", (thread_id,)
+            ).fetchall()
+            for r in rows:
+                if r["kind"] == "sent":
+                    break
+                if r["kind"] == kind and _issue_of(r["text"]) == _issue_of(text):
+                    conn.execute(
+                        "UPDATE chat_events SET count=?, text=?, created_at=?, shot=CASE WHEN ?='' THEN shot ELSE ? END WHERE id=?",
+                        (r["count"] + 1, text or "", created_at, shot or "", shot or "", r["id"]),
+                    )
+                    return
         conn.execute(
             "INSERT INTO chat_events (id, thread_id, kind, text, created_at, shot) VALUES (?, ?, ?, ?, ?, ?)",
             (_new_id(), thread_id, kind, text or "", created_at, shot or ""),
@@ -777,6 +807,48 @@ def drop_unsent_agent_messages(thread_id):
             "DELETE FROM chat_messages WHERE thread_id=? AND role='agent' AND delivery IN ('failed', 'pending-messenger')",
             (thread_id,),
         )
+
+
+_ONE_LINE_KINDS = ("retry", "problem", "limit", "error")
+
+
+def _issue_of(text) -> str:
+    """Two timeline lines are the same issue when only numbers / the cut-off tail differ."""
+    t = "".join(c for c in (text or "").lower() if not c.isdigit())
+    return " ".join(t.split("|")[0].split())[:70]
+
+
+def merge_repeated_events():
+    """Old repeated lines become one line with a counter (the newest stays)."""
+    with _connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM chat_events ORDER BY thread_id, created_at")]
+        keep: dict = {}
+        for r in rows:
+            if r["kind"] == "sent":
+                keep = {k: v for k, v in keep.items() if k[0] != r["thread_id"]}
+                continue
+            if r["kind"] not in _ONE_LINE_KINDS:
+                continue
+            key = (r["thread_id"], r["kind"], _issue_of(r["text"]))
+            old = keep.get(key)
+            if old:
+                r["count"] = old["count"] + r["count"]
+                conn.execute("DELETE FROM chat_events WHERE id=?", (old["id"],))
+                conn.execute("UPDATE chat_events SET count=? WHERE id=?", (r["count"], r["id"]))
+            keep[key] = r
+
+
+def remove_chat_messages(thread_id, ids):
+    with _connect() as conn:
+        for mid in ids:
+            conn.execute("DELETE FROM chat_messages WHERE id=? AND thread_id=?", (mid, thread_id))
+            conn.execute("INSERT OR IGNORE INTO removed_messages (id, thread_id) VALUES (?, ?)", (mid, thread_id))
+
+
+def list_removed_message_ids(thread_id):
+    with _connect() as conn:
+        rows = conn.execute("SELECT id FROM removed_messages WHERE thread_id=?", (thread_id,)).fetchall()
+    return [r["id"] for r in rows]
 
 
 def queue_put(thread_id, payload, due_at):

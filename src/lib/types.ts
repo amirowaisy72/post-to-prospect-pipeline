@@ -104,6 +104,8 @@ export interface Lead {
   /** You edited the message by hand: it is never regenerated or overwritten. */
   firstMessageEdited?: boolean;
   /** Exact link to the comment/post this person was found in ('' = re-sync to get it). */
+  /** Facebook id of the exact comment / reply this lead came from. */
+  commentId?: string;
   commentUrl?: string;
 }
 
