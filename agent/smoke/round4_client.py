@@ -59,7 +59,7 @@ def wait(cond, secs=60, what=""):
 def item(name, uid, n):
     return {"accountId": "acc-1", "threadId": f"thread-{n}", "messageId": f"msg-{n}",
             "profileUrl": f"https://www.facebook.com/groups/1/user/{uid}/", "profileName": name, "sourceType": "comment",
-            "sourceText": "I need a tool", "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool. I can help you with that.",
+            "sourceText": "I need a tool", "origin": "hand", "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool. I can help you with that.",
             "dailyCap": 45, "newChatCap": 12}
 
 

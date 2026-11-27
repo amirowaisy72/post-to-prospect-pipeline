@@ -97,8 +97,11 @@ export interface Lead {
   /** pending = the local AI is still writing it; ready = written by
    * the AI or edited by you; fallback = the AI was unavailable and a
    * plain template was used (you can regenerate). */
-  /** "none" = no message is written: their own words state no need, or the audit flagged them. */
+  /** "none" = no message is written: their own words state no need, or the audit flagged them.
+   * "fallback" = the AI could not write one (the text stays empty - there is no template). */
+  /** The analysis query that found this person (the audit uses the same verdict). */
   firstMessageState?: "pending" | "ready" | "fallback" | "none";
+  query?: string;
   /** Why there is no first message. */
   noMessageReason?: string;
   /** A stored opening message that must not be used any more (kept, never sent). */
@@ -239,6 +242,8 @@ export interface ChatThread {
   commentUrl?: string;
   /** "Wrong lead (auto-audit)": nothing automatic is sent to this chat. */
   audit?: { reason: string };
+  /** Why the first message was not sent ("Needs your review"). */
+  hold?: string;
   /** "not-a-fit" = closed after they said no / were not a fit. */
   outcome?: string;
 }
@@ -261,6 +266,9 @@ export type ChatDelivery =
   | "received";
 
 export interface ChatMessage {
+  /** Who wrote an outgoing message: the AI (with its prompt version) or you. */
+  origin?: "ai" | "hand";
+  promptVersion?: string;
   id: string;
   threadId: string;
   role: ChatMessageRole;
@@ -277,10 +285,6 @@ export interface ChatMessage {
 
 /** The editable chat script the agent follows in every thread. */
 export interface ChatScript {
-  /** First-message template. Placeholders: {name}, {sourceKind}, {sourceText}. */
-  firstMessageTemplate: string;
-  /** Short self-introduction used in the first message. */
-  introduction: string;
   /** Tone and style rules for every reply. */
   tone: string;
   /** Hard rules the agent must never break. */

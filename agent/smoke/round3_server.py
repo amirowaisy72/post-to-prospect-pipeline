@@ -206,10 +206,14 @@ def fake_judge(cfg, prompt, *a):
     own = prompt.split("THIS PERSON'S OWN TEXTS:")[1].split("CONTEXT (written")[0]
     text = own.split("] ", 1)[1].strip()
     solves = "no" if "reused content" in own else "yes"  # everybody else: "a seeker", as small models do
+    if "I need help with my videos" in own and cfg.get("model") == "llama3.1:8b":
+        solves = "no"  # the second check refuses this one
     return json.dumps({"who": "seeker", "need": "videos", "solves": solves, "quote": text[:80]}), ""
 
 
 def fake_generate(prompt, model="", url="", **k):
+    if "FIRST Messenger message" in prompt:
+        return "Hi Sidra! I saw your post asking why your video is not going viral. I can help you with that. What do you post?", ""
     if "Classify the LAST message" in prompt:
         return '{"intent": "unclear", "sure": "no"}', ""
     if "one word: YES or NO" in prompt:
@@ -284,6 +288,18 @@ async def _cases(request: Request):
                       "comments": [] if own_post else [{"author_name": c["name"], "author_url": who, "text": c["text"], "replies": []}]})
         out[c["id"]] = {"name": c["name"], "url": who, "text": c["text"], "other": c.get("otherText", ""), "expect": c["expect"]}
     return {"criteria": criteria, "cases": out}
+
+
+@t.post("/_t/seedsidra")
+async def _sidra(request: Request):
+    """Sidra asks a question in Roman Urdu; Doubt is refused by the second check."""
+    db.upsert_source("s6", "R6", "group", "https://www.facebook.com/groups/6/", None, "joined", "acc-1")
+    for n, name, uid, text in ((1, "Sidra Test", "200000000601", "Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de"),
+                               (2, "Doubt Person", "200000000602", "I need help with my videos")):
+        db.save_post({"source_id": "s6", "account_id": "acc-1", "post_url": f"https://www.facebook.com/groups/6/posts/{n}/",
+                      "author_name": name, "author_url": f"https://www.facebook.com/groups/6/user/{uid}/", "text": text,
+                      "collected_at": "2026-01-01T00:00:00+00:00", "comments": []})
+    return {"ok": True}
 
 
 @t.post("/_t/navigate")

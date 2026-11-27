@@ -864,7 +864,7 @@ export function leadHasChat(state: AppState, lead: Lead): boolean {
 
 /** Current opening-message prompt version (must equal
  * first_message.PROMPT_VERSION in the agent; a test checks it). */
-export const FIRST_MESSAGE_VERSION = "fm5";
+export const FIRST_MESSAGE_VERSION = "fm6";
 
 /** A lead that is still to be worked: no chat yet and not set aside
  * by an older Reject. Leads with a chat live in "In Inbox". */
@@ -895,11 +895,82 @@ const OLD_BAD_OPENER =
  * template or is known-bad (asks the person for advice), because an
  * old hand edit cannot be told apart from an AI message. */
 export function firstMessageIsStale(lead: Lead): boolean {
+  if (lead.firstMessage && forbiddenText(lead.firstMessage)) return true;
   if (lead.firstMessageEdited) return false;
   if (lead.firstMessageState === "pending") return false;
   if (!lead.firstMessage?.trim()) return false;
-  if (lead.firstMessageVersion) return lead.firstMessageVersion !== FIRST_MESSAGE_VERSION;
-  return lead.firstMessageState === "fallback" || OLD_BAD_OPENER.test(lead.firstMessage);
+  return lead.firstMessageVersion !== FIRST_MESSAGE_VERSION;
+}
+
+// The retired template / self-introduction, and audit reasons: never a message. (Same as send_gate.py.)
+const TEMPLATE_TEXT =
+  /first\s+steps?\s+in\s+investing|simple\s+plan\s+and\s+no\s+pressure|\{\s*(name|sourceText|sourceKind|introduction)\s*\}|\bI\s+(read|saw)\s+your\s+(post|comment)\s+where\s+you\s+said\b|我看到了你的(帖子|评论)：“/i;
+const AUDIT_TEXT =
+  /^\W*(verification\s+said|wrong\s+lead|seeker\s+but|(helper|promoter\s*\/\s*seller|promoter)\b\s*(:|$)|no\s+need(\s+of\s+their\s+own|\s*:)|rejected\s*:|asks\s+for\b|their\s+own\s+words\s+do\s+not|no\s+text\s+written|you\s+marked\s+this\s+person)/i;
+export const forbiddenText = (text: string): boolean => TEMPLATE_TEXT.test(text) || AUDIT_TEXT.test(text.trim());
+
+/** A first message that may be sent: your own edit, or the AI's with the current prompt. */
+export function firstMessageReady(lead: Lead | undefined): boolean {
+  const text = lead?.firstMessage?.trim();
+  if (!lead || !text || forbiddenText(text) || lead.firstMessageState === "pending") return false;
+  return !!lead.firstMessageEdited || (lead.firstMessageState === "ready" && lead.firstMessageVersion === FIRST_MESSAGE_VERSION);
+}
+
+/** Saved data from older versions: a template or audit reason is never kept as a message.
+ * Chats where nothing was ever sent go back to "Not started"; sent history is not touched. */
+export function cleanOldTexts(state: AppState): AppState {
+  let changed = false;
+  const leads = state.leads.map((l) => {
+    const text = l.firstMessage?.trim() ?? "";
+    const bad = !!text && (forbiddenText(text) || text === l.audit?.reason || l.firstMessageState === "fallback");
+    const reasonShown = !!l.audit && !!l.noMessageReason;
+    if (!bad && !reasonShown) return l;
+    changed = true;
+    const { noMessageReason: _n, ...rest } = l;
+    if (!bad) return rest;
+    const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...kept } = rest;
+    return { ...kept, firstMessageState: l.audit ? ("none" as const) : ("pending" as const), oldFirstMessage: old as string };
+  });
+  const real = new Set(
+    state.chatMessages.filter((m) => m.delivery === "sent" || m.delivery === "received").map((m) => m.threadId),
+  );
+  const drop = new Set(
+    state.chatMessages
+      .filter((m) => m.role === "agent" && m.delivery !== "sent" && !real.has(m.threadId) && forbiddenText(m.text))
+      .map((m) => m.id),
+  );
+  if (drop.size === 0) return changed ? { ...state, leads } : state;
+  const back = new Set(state.chatMessages.filter((m) => drop.has(m.id)).map((m) => m.threadId));
+  let next: AppState = { ...state, leads };
+  for (const id of back) next = revertToNotStarted(next, id);
+  return { ...next, chatMessages: next.chatMessages.filter((m) => !drop.has(m.id)) };
+}
+
+const SENDING = new Set(["typing message", "verifying sent", "sent"]);
+
+/** Queued first messages go back to "Not sent" (Stop all chatting / Cancel). */
+export function cancelUnsent(state: AppState, onlyThreadId?: string): AppState {
+  const waiting = new Set(
+    state.chatMessages
+      // a message already being typed / checked is left to the agent: it may be sent
+      .filter((m) => m.delivery === "pending-messenger" && !SENDING.has(m.sendStage ?? "") && (!onlyThreadId || m.threadId === onlyThreadId))
+      .map((m) => m.threadId),
+  );
+  let next = state;
+  for (const id of waiting) {
+    const mine = next.chatMessages.filter((m) => m.threadId === id);
+    if (mine.some((m) => m.delivery === "sent" || m.delivery === "received")) {
+      next = {
+        ...next,
+        chatMessages: next.chatMessages.map((m) =>
+          m.threadId === id && m.delivery === "pending-messenger"
+            ? { ...m, delivery: "failed" as const, sendStage: "failed", sendStageDetail: "cancelled - nothing was sent" }
+            : m,
+        ),
+      };
+    } else next = revertToNotStarted(next, id);
+  }
+  return next;
 }
 
 /** Mark every stale opening message of this account's open leads as
@@ -1048,20 +1119,30 @@ export function startNotStartedChats(
   way: "messenger" | "comment",
   newId: (prefix: string) => string,
   now: string,
-): { state: AppState; started: { thread: ChatThread; messageId: string; lead: Lead | undefined }[] } {
+): { state: AppState; started: { thread: ChatThread; messageId: string; lead: Lead | undefined }[]; preparing: number } {
   let next = state;
   const started: { thread: ChatThread; messageId: string; lead: Lead | undefined }[] = [];
+  let preparing = 0;
   for (const id of threadIds) {
     const thread = next.threads.find((t) => t.id === id);
     if (!thread || thread.status !== "not-started") continue;
     const lead = leadForThread(next, thread);
     // a wrong lead is never started; without a stated need there is no first message
     if (thread.audit || lead?.audit || (way === "messenger" && lead?.firstMessageState === "none")) continue;
+    if (way === "messenger" && !firstMessageReady(lead)) {
+      // no message yet (or an old one): the AI writes it first; the chat stays "Not started"
+      if (lead) {
+        preparing += 1;
+        next = requestLeadFirstMessage(next, lead.id);
+      }
+      continue;
+    }
     const messageId = newId("msg");
-    const updated: ChatThread = { ...thread, status: "active", channel: way };
+    const { hold: _h, ...clean } = thread;
+    const updated: ChatThread = { ...clean, status: "active", channel: way };
     next = { ...next, threads: next.threads.map((t) => (t.id === id ? updated : t)) };
     if (way === "messenger") {
-      const text = (lead?.firstMessage ?? "").trim() || composeFirstMessage(next.chatScript, updated);
+      const text = lead!.firstMessage!.trim(); // exactly the text shown in the panel
       const msg: ChatMessage = {
         id: messageId,
         threadId: id,
@@ -1069,12 +1150,14 @@ export function startNotStartedChats(
         text,
         createdAt: now,
         delivery: "pending-messenger",
+        origin: lead!.firstMessageEdited ? "hand" : "ai",
+        ...(lead!.firstMessageVersion ? { promptVersion: lead!.firstMessageVersion } : {}),
       };
       next = { ...next, chatMessages: [msg, ...next.chatMessages] };
     }
     started.push({ thread: updated, messageId, lead });
   }
-  return { state: next, started };
+  return { state: next, started, preparing };
 }
 
 /** A Problem chat is reached through a comment instead: it becomes a comment-channel chat and the
@@ -1123,6 +1206,11 @@ export function createLeadChats(
   const started: StartedLeadChat[] = [];
   let failed = 0;
   for (const lead of leads) {
+    const text = lead.firstMessage?.trim() ?? "";
+    if (!text || forbiddenText(text)) {
+      failed += 1;
+      continue;
+    }
     const messageId = newId("msg");
     const instr = effectiveInstructions(state, lead);
     const r = createChatThread(
@@ -1136,7 +1224,9 @@ export function createLeadChats(
         sourceUrl: lead.sourcePostUrl ?? "",
         shortlistNote: lead.category ?? "",
         firstMessageDelivery: "pending-messenger",
-        ...(lead.firstMessage ? { firstMessageText: lead.firstMessage } : {}),
+        firstMessageText: text,
+        firstMessageOrigin: lead.firstMessageEdited ? ("hand" as const) : ("ai" as const),
+        ...(lead.firstMessageVersion ? { firstMessagePromptVersion: lead.firstMessageVersion } : {}),
         ...(instr.topic ? { topic: instr.topic } : {}),
         ...(instr.endGoal ? { endGoal: instr.endGoal } : {}),
       },
@@ -1211,6 +1301,18 @@ export function setNoFirstMessage(state: AppState, leadId: string, reason: strin
       if (l.id !== leadId || l.firstMessageState !== "pending") return l;
       const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = l;
       return { ...rest, firstMessageState: "none" as const, noMessageReason: reason, ...(old ? { oldFirstMessage: old } : {}) };
+    }),
+  };
+}
+
+/** The AI could not write a message: there is none (try again, or type your own). */
+export function setFirstMessageFailed(state: AppState, leadId: string, error: string): AppState {
+  return {
+    ...state,
+    leads: state.leads.map((l) => {
+      if (l.id !== leadId || l.firstMessageState !== "pending") return l;
+      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = l;
+      return { ...rest, firstMessageState: "fallback" as const, noMessageReason: error, ...(old ? { oldFirstMessage: old } : {}) };
     }),
   };
 }
@@ -1398,31 +1500,32 @@ export function meetsSourcingRules(
 // Inbox — DM chats with shortlisted candidates (v1: in-app only)
 // ---------------------------------------------------------------------------
 
-/**
- * Default chat script. The user has not provided the real script text
- * yet — this is a sensible starting point they can edit in the Inbox
- * tab. Goal: convince the client and finally push them.
- */
+/** Default instructions for replies. There is NO first-message template: every first message is
+ * written by the AI for that one person, or typed by you. */
 export const DEFAULT_CHAT_SCRIPT: ChatScript = {
-  firstMessageTemplate:
-    "Hi {name}! I read your {sourceKind} where you said “{sourceText}”. {introduction}",
-  introduction:
-    "I'm Amir — I help people take their first steps in investing safely, with a simple plan and no pressure. Would love to hear what you're aiming for.",
   tone: "Friendly and short. Warm, personal, never pushy. One idea per message — no long paragraphs.",
   rules: [
-    "Always reference their exact comment or post first — never open cold.",
+    "Answer what they actually said.",
     "Never promise guaranteed returns or a fixed profit.",
     "Never ask for money, passwords, or account access.",
     "If they say no or stop replying, thank them and stop — do not chase.",
     "Keep every message under 3 short sentences.",
   ].join("\n"),
-  goal: "Convince the client that a simple, safe first step in investing is worth taking, and finally push them to book a short introductory call.",
+  goal: "Understand what the person needs and help with exactly that. Share details only when they ask.",
 };
 
-/** Fill any missing script fields (e.g. from data saved by an older version) with defaults. */
+/** Saved scripts from older versions: only tone / rules / goal survive; the retired template,
+ * self-introduction and the old default goal are dropped. */
 export function mergeChatScript(saved: Partial<ChatScript> | null | undefined): ChatScript {
-  return { ...DEFAULT_CHAT_SCRIPT, ...(saved ?? {}) };
+  const pick = (k: keyof ChatScript) => {
+    const v = saved?.[k];
+    return typeof v === "string" && v.trim() && !OLD_DEFAULT_GOAL.test(v) && !/first message|exact comment or post first/i.test(v)
+      ? v
+      : DEFAULT_CHAT_SCRIPT[k];
+  };
+  return { tone: pick("tone"), rules: pick("rules"), goal: pick("goal") };
 }
+const OLD_DEFAULT_GOAL = /safe first step in investing/i;
 
 /** A Facebook profile link: facebook.com host with a profile path. */
 export function isFacebookProfileUrl(raw: string): boolean {
@@ -1456,9 +1559,11 @@ export interface CreateThreadInput {
    * only); the store passes "pending-messenger" when it hands the
    * message to the chat agent. */
   firstMessageDelivery?: ChatDelivery;
-  /** Use this exact first message (e.g. the one written for a lead)
-   * instead of composing one from the script template. */
+  /** The first message (written by the AI for this person, or typed by you). Without one the
+   * chat is created "Not started" and nothing can be sent. */
   firstMessageText?: string;
+  firstMessageOrigin?: "ai" | "hand";
+  firstMessagePromptVersion?: string;
   /** What the AI should talk about / the end goal of this chat. */
   topic?: string;
   endGoal?: string;
@@ -1467,35 +1572,11 @@ export interface CreateThreadInput {
 export interface CreateThreadResult {
   state: AppState;
   thread: ChatThread;
-  firstMessage: ChatMessage;
-}
-
-function fillTemplate(template: string, values: Record<string, string>): string {
-  return Object.entries(values).reduce(
-    (out, [key, value]) => out.split(`{${key}}`).join(value),
-    template,
-  );
+  firstMessage: ChatMessage | null;
 }
 
 /**
- * Compose the agent's first message for a thread from the current
- * script: the template references their comment/post, then the
- * introduction. Pure — no sending, no network.
- */
-export function composeFirstMessage(script: ChatScript, thread: ChatThread): string {
-  const sourceKind = thread.sourceType === "comment" ? "comment" : "post";
-  const sourceText =
-    thread.sourceText.length > 160 ? `${thread.sourceText.slice(0, 160)}…` : thread.sourceText;
-  return fillTemplate(script.firstMessageTemplate, {
-    name: thread.profileName,
-    sourceKind,
-    sourceText,
-    introduction: script.introduction,
-  }).trim();
-}
-
-/**
- * Start a new chat thread. Validates the profile link (must look like
+ * Create a chat thread. Validates the profile link (must look like
  * a Facebook profile URL) and blocks a second active thread for the
  * same profile — one conversation per person. The agent's first
  * message is composed from the script; its delivery is "in-app" by
@@ -1558,21 +1639,26 @@ export function createChatThread(
     shortlistNote: input.shortlistNote.trim(),
     ...(input.topic?.trim() ? { topic: input.topic.trim() } : {}),
     ...(input.endGoal?.trim() ? { endGoal: input.endGoal.trim() } : {}),
-    status: "active",
+    status: input.firstMessageText?.trim() ? "active" : "not-started",
     createdAt: now,
   };
-  const firstMessage: ChatMessage = {
-    id: messageId,
-    threadId: thread.id,
-    role: "agent",
-    text: input.firstMessageText?.trim() || composeFirstMessage(state.chatScript, thread),
-    createdAt: now,
-    delivery: input.firstMessageDelivery ?? "in-app",
-  };
+  const text = input.firstMessageText?.trim() ?? "";
+  const firstMessage: ChatMessage | null = text
+    ? {
+        id: messageId,
+        threadId: thread.id,
+        role: "agent",
+        text,
+        createdAt: now,
+        delivery: input.firstMessageDelivery ?? "in-app",
+        origin: input.firstMessageOrigin ?? "hand",
+        ...(input.firstMessagePromptVersion ? { promptVersion: input.firstMessagePromptVersion } : {}),
+      }
+    : null;
   const next: AppState = {
     ...state,
     threads: [thread, ...state.threads],
-    chatMessages: [firstMessage, ...state.chatMessages],
+    chatMessages: firstMessage ? [firstMessage, ...state.chatMessages] : state.chatMessages,
   };
   return {
     ok: true,
@@ -1615,6 +1701,7 @@ export function addChatMessage(
     text,
     createdAt: input.now,
     delivery: "in-app",
+    ...(input.role === "agent" ? { origin: "hand" as const } : {}),
   };
   const next: AppState = { ...state, chatMessages: [...state.chatMessages, message] };
   return {
@@ -1743,24 +1830,10 @@ export function deleteChatThread(
 /** Validate and save the editable chat script. */
 export function updateChatScript(state: AppState, script: ChatScript): Result<AppState> {
   const next: ChatScript = {
-    firstMessageTemplate: script.firstMessageTemplate.trim(),
-    introduction: script.introduction.trim(),
     tone: script.tone.trim(),
     rules: script.rules.trim(),
     goal: script.goal.trim(),
   };
-  if (!next.firstMessageTemplate)
-    return { ok: false, error: "The first-message template cannot be empty." };
-  if (
-    !next.firstMessageTemplate.includes("{name}") &&
-    !next.firstMessageTemplate.includes("{sourceText}")
-  ) {
-    return {
-      ok: false,
-      error:
-        "The first-message template should use {name} or {sourceText} so it references what they said.",
-    };
-  }
   if (!next.goal)
     return {
       ok: false,
@@ -1860,6 +1933,8 @@ export interface LiveChatThread {
   review?: { draft: string; reason: string; intent: string; close: boolean } | null;
   outcome?: string;
   audit?: { reason: string } | null;
+  /** Why a first message was not sent ('' = nothing held). */
+  hold?: string;
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;
@@ -1949,6 +2024,14 @@ export function sendStatusCaption(m: ChatMessage, nowMs: number): string {
 export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppState {
   const JUNK = /^(messenger|all chats loaded\.?|notifications|see previous notifications|unread message:.*|messages and calls are secured.*|your contacts|meta ai|you unsent a message|reacted .*to your message)$/i;
   const gone = new Set(live.flatMap((t) => t.removedMessageIds ?? []));
+  // The agent took an unsent message back (Stop, Cancel, or the pre-send check).
+  for (const thread of live) {
+    if (thread.status !== "not-started") continue;
+    const mine = state.chatMessages.filter((m) => m.threadId === thread.threadId);
+    if (!mine.some((m) => gone.has(m.id)) || mine.some((m) => m.delivery === "sent" || m.delivery === "received")) continue;
+    if (state.threads.find((t) => t.id === thread.threadId)?.status === "not-started") continue;
+    state = revertToNotStarted(state, thread.threadId);
+  }
   if (gone.size > 0 && state.chatMessages.some((m) => gone.has(m.id)))
     state = { ...state, chatMessages: state.chatMessages.filter((m) => !gone.has(m.id)) };
   if (state.chatMessages.some((m) => m.role === "candidate" && JUNK.test(m.text.trim()))) state = { ...state, chatMessages: state.chatMessages.filter((m) => !(m.role === "candidate" && JUNK.test(m.text.trim()))) };
@@ -2025,6 +2108,13 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
       result = setThreadStatus(result, t.id, "completed");
     }
   }
+  // It did go out after all (Stop came too late): the chat is not "Not started".
+  for (const thread of live) {
+    const t = result.threads.find((x) => x.id === thread.threadId);
+    if (t?.status === "not-started" && thread.status === "active" && thread.messages.some((m) => m.role === "agent" && m.delivery === "sent")) {
+      result = { ...result, threads: result.threads.map((x) => (x.id === t.id ? { ...x, status: "active" as const } : x)) };
+    }
+  }
   // "Done - not a fit" (applied once: reopening the chat by hand stays your choice) and audit flags.
   for (const thread of live) {
     let t = result.threads.find((x) => x.id === thread.threadId);
@@ -2032,6 +2122,18 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
     if (thread.outcome === "not-a-fit" && t.outcome !== "not-a-fit" && t.status !== "not-started") {
       result = setThreadStatus(result, t.id, "done");
       result = { ...result, threads: result.threads.map((x) => (x.id === thread.threadId ? { ...x, outcome: "not-a-fit" } : x)) };
+      t = result.threads.find((x) => x.id === thread.threadId)!;
+    }
+    if (thread.hold !== undefined && (t.hold ?? "") !== thread.hold) {
+      const hold = thread.hold;
+      result = {
+        ...result,
+        threads: result.threads.map((x) => {
+          if (x.id !== thread.threadId) return x;
+          const { hold: _h, ...rest } = x;
+          return hold ? { ...rest, hold } : rest;
+        }),
+      };
       t = result.threads.find((x) => x.id === thread.threadId)!;
     }
     if (thread.audit !== undefined && (t.audit?.reason ?? null) !== (thread.audit?.reason ?? null)) {
@@ -2129,6 +2231,8 @@ export interface AuditPerson {
   name: string;
   state: "queued" | "ok" | "flagged" | "dismissed" | "error";
   reason: string;
+  /** Your own decision ("good" / "not"): final. */
+  manual?: string;
   /** A real piece of the person's own words. */
   quote: string;
   /** False = the quoted text we stored was written by someone else. */
@@ -2147,12 +2251,11 @@ export function applyAudit(state: AppState, people: AuditPerson[]): AppState {
     if (p.state === "flagged") {
       if (l.audit?.reason === p.reason && !l.firstMessage) return l;
       changed = true;
-      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = l;
+      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, noMessageReason: _n, ...rest } = l;
       return {
         ...rest,
         audit: { reason: p.reason },
         firstMessageState: "none" as const,
-        noMessageReason: p.reason,
         ...(old ? { oldFirstMessage: old } : {}),
       };
     }
@@ -2206,5 +2309,6 @@ export function auditItems(state: AppState, known: Set<string>) {
       accountId: l.accountId,
       claimedText: l.quotedComment ?? "",
       where: l.quoteWhere ?? "comment",
+      ...(l.query ? { criteria: l.query } : {}),
     }));
 }

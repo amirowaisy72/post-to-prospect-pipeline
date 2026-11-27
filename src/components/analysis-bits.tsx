@@ -20,7 +20,7 @@ export const writeLS = (k: string, v: string) => {
   }
 };
 
-export function toLead(m: AnalysisMatch, accountId: string): Lead {
+export function toLead(m: AnalysisMatch, accountId: string, query = ""): Lead {
   return {
     id: `lead-${crypto.randomUUID()}`,
     name: m.name,
@@ -37,6 +37,7 @@ export function toLead(m: AnalysisMatch, accountId: string): Lead {
     quoteWhere: m.where === "post" ? "post" : "comment",
     contextText: (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
     firstMessageState: "pending",
+    ...(query ? { query } : {}),
     ...((m.commentUrl || m.reference?.commentUrl) ? { commentUrl: (m.commentUrl || m.reference?.commentUrl) as string } : {}),
     ...(m.commentId ? { commentId: m.commentId } : {}),
   };

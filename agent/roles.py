@@ -76,6 +76,8 @@ _PROBLEM = re.compile(
     r"|\b(nahi|nhi|ni)\s+(ho|aa|a|mil)\s*(rahi|raha|rha|rhi|rhy|rahe|rahy)\b|\bmy\b[^.?!]{0,40}\b(dropped|decreased|stopped|disabled|rejected)\b",
     _I,
 )
+# "me too" / "I do too and I'm close": agreeing with someone else states no need of their own.
+_AGREE = re.compile(r"^\W*(i\s+do\s+too|me\s+too|same\s+here|same\s+with\s+me|me\s+also|i\s+also)\b", _I)
 _BARE_WORDS = {
     "yes", "yeah", "yep", "no", "ok", "okay", "done", "same", "me", "too", "interested", "inbox", "follow",
     "followed", "thanks", "thank", "you", "nice", "good", "great", "wow", "hi", "hello", "dm", "check",
@@ -95,6 +97,8 @@ def text_role(text: str, kind: str = "comment") -> str:
         return "ask"
     if _PROMO_WEAK.search(t):
         return "promo"
+    if len(t) < 60 and _AGREE.search(t):
+        return "bare"
     words = re.findall(r"[^\W\d_]+", t.lower())
     if not words or all(w in _BARE_WORDS for w in words) or (len(words) <= 1 and len(t) < 15):
         return "bare"

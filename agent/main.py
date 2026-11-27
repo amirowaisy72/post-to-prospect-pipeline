@@ -47,6 +47,7 @@ from urllib.parse import urlparse
 import ai_roles
 import local_llm
 import audit
+import send_gate
 import chat
 import first_message
 import db
@@ -89,6 +90,13 @@ def _startup_maintenance() -> None:
         if n:
             agent_log(f"made {n} cut-off timeline line(s) readable")
         audit.init(db)
+        send_gate.init(db)
+        n = send_gate.cancel_bad_unsent(db)
+        if n:
+            agent_log(f"cancelled {n} unsent message(s) holding an old template / audit text")
+        n = audit.reconcile(db)
+        if n:
+            agent_log(f"audit: {n} person(s) now follow the analysis verdict / your decision")
     except Exception as exc:  # noqa: BLE001
         agent_log(f"preparing the audit failed: {exc}")
     try:
@@ -498,7 +506,7 @@ def _start_queue_loop():
         if chat.stop_requested():
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
-        if chat.thread_forgotten(thread_id):
+        if chat.thread_forgotten(thread_id) or chat.cancelled(thread_id):
             continue
         account_id = payload.get("accountId") or ""
         cap = int(payload.get("dailyCap") or 0)
@@ -531,7 +539,7 @@ def _start_queue_loop():
         if chat.stop_requested():
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
-        if chat.thread_forgotten(thread_id):
+        if chat.thread_forgotten(thread_id) or chat.cancelled(thread_id):
             continue
         if not first and not waited and not _sleep_interruptible(chat.start_gap_seconds()):
             chat.fail_start(payload, "stopped - nothing was sent")
@@ -547,6 +555,11 @@ def _start_queue_loop():
             if got:
                 break
             threading.Event().wait(2.0)
+        if chat.cancelled(thread_id):  # cancelled while waiting for its turn
+            if got:
+                _chat_start_busy = False
+                _chat_start_thread_id = ""
+            continue
         if not got:
             if not chat.thread_forgotten(thread_id):
                 chat.fail_start(payload, "stopped - nothing was sent")
@@ -1163,6 +1176,14 @@ def get_job_endpoint(job_id: str):
 # ----------------------------------------------------------------------
 # Inbox live chat
 # ----------------------------------------------------------------------
+def _origin_fields(body: dict) -> dict:
+    """Who wrote the text (the pre-send gate needs it): ai + prompt version, or hand."""
+    out = {"origin": str(body.get("origin") or ""), "promptVersion": str(body.get("promptVersion") or "")}
+    if body.get("panelText") is not None:
+        out["panelText"] = str(body.get("panelText"))
+    return out
+
+
 @app.post("/chat/start")
 async def chat_start_endpoint(request: Request):
     """Send the first message to a newly approved candidate.
@@ -1213,7 +1234,7 @@ async def chat_start_endpoint(request: Request):
         "sourceType": body.get("sourceType") or "comment",
         "sourceText": body.get("sourceText") or "",
         "firstMessage": first_message,
-        "aiFirst": bool(body.get("aiFirst")),
+        **_origin_fields(body),
         "script": body.get("script") if isinstance(body.get("script"), dict) else {},
         # The first message is written by the LOCAL model only (never a cloud one).
         "model": (body.get("model") or "").strip(),
@@ -1224,6 +1245,10 @@ async def chat_start_endpoint(request: Request):
         "dailyCap": daily_cap,
         "newChatCap": _int(body.get("newChatCap")),
     }
+    if payload.get("origin"):
+        send_gate.set_origin(db, payload["messageId"], payload["origin"], payload.get("promptVersion") or "",
+                             payload["sourceText"])
+    chat._CANCELLED.discard(thread_id)
     thread = threading.Thread(target=_run_chat_start, args=(payload,), daemon=True)
     thread.start()
     return JSONResponse(
@@ -1288,7 +1313,7 @@ async def chat_start_batch_endpoint(request: Request):
                 "sourceType": it.get("sourceType") or "comment",
                 "sourceText": it.get("sourceText") or "",
                 "firstMessage": first_message,
-                "aiFirst": False,
+                **_origin_fields(it),
                 "script": {},
                 "model": "",
                 "provider": "ollama",
@@ -1327,12 +1352,12 @@ def chat_first_message_endpoint(body: dict = Body(default_factory=dict)):
     if not refused and audit.foreign_claim(db, profile_url, quote):
         refused = "The quoted text was written by someone else, not by this person"
     if refused:
-        return {"text": "", "language": "english", "source": "none", "noNeed": True, "error": refused,
+        return {"text": "", "language": "english", "source": "none", "refused": True, "error": refused,
                 "promptVersion": first_message.PROMPT_VERSION}
     url = (body.get("ollamaUrl") or "").strip()
     analysis_model = (body.get("model") or "").strip() if (body.get("provider") or "ollama") == "ollama" else ""
     model, _note = ai_roles.write_model(body.get("writeModel") or "", analysis_model, url)
-    return first_message.generate(
+    result = first_message.generate(
         name,
         (body.get("where") or "comment").strip(),
         quote,
@@ -1344,6 +1369,9 @@ def chat_first_message_endpoint(body: dict = Body(default_factory=dict)):
         topic=(body.get("topic") or "").strip(),
         end_goal=(body.get("endGoal") or "").strip(),
     )
+    if result.get("source") == "ai":  # the gate later accepts exactly this text for this person
+        send_gate.remember(db, profile_url, name, result["text"], quote, result["promptVersion"])
+    return result
 
 
 @app.post("/chat/watch")
@@ -1740,6 +1768,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                     if waiting.get("state") == "review" else None
                 ),
                 "outcome": row.get("outcome") or "",
+                "hold": row.get("hold_reason") or "",
                 "audit": {"reason": flag["reason"]} if flag else None,
                 "messages": [_message_view(m) for m in messages],
             }
@@ -1767,6 +1796,17 @@ async def chat_resume_endpoint():
     if chat.restore_queue():
         _ensure_start_queue_thread()
     return {"stopped": False}
+
+
+@app.post("/chat/cancel")
+async def chat_cancel_endpoint(request: Request):
+    """Cancel one queued, not yet sent message."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    ok, detail = chat.request_cancel(str(body.get("threadId") or ""))
+    if not ok:
+        return JSONResponse(status_code=409, content={"detail": detail})
+    return {"ok": True, "detail": detail}
 
 
 @app.post("/chat/draft/approve")
@@ -2288,16 +2328,18 @@ def _payload_for_thread(thread_id: str, body: dict) -> dict | None:
     text = ((body.get("firstMessage") or "").strip()) or (first or {}).get("text") or ""
     if not text:
         return None
+    saved = send_gate.get_origin(db, (first or {}).get("id") or "")
     return {
+        "origin": saved.get("origin") or "",
+        "promptVersion": saved.get("pv") or "",
         "accountId": row.get("account_id") or body.get("accountId") or "",
         "threadId": thread_id,
         "messageId": (first or {}).get("id") or "",
         "profileUrl": row.get("profile_url") or "",
         "profileName": row.get("profile_name") or "",
-        "sourceType": "comment",
-        "sourceText": "",
+        "sourceType": row.get("source_type") or "comment",
+        "sourceText": saved.get("source_text") or row.get("source_text") or "",
         "firstMessage": text,
-        "aiFirst": False,
         "script": {},
         "model": "",
         "provider": "ollama",

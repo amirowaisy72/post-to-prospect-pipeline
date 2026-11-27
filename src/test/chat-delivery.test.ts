@@ -43,6 +43,7 @@ const INPUT = {
   sourceText: "I have 20 lakh saved and never invested, where do I start?",
   sourceUrl: "https://www.facebook.com/groups/111/posts/1",
   shortlistNote: "Rich Beginner",
+  firstMessageText: "Hi Sana, I can help with that. What have you tried?",
 };
 
 function withThread(): AppState {

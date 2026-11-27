@@ -43,7 +43,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/page-header";
 import { tAgent, useLang, useT } from "@/lib/i18n";
 import { dailyChatLimit, leadForThread, outreachSettings, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
-import { mockInboxReply } from "@/lib/mock-chat";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
 
@@ -135,6 +134,7 @@ function InboxPage() {
     replyQueue,
     liveInfo,
     limits,
+    cancelQueued,
     approveDraft,
     discardDraft,
     dismissAudit,
@@ -281,7 +281,8 @@ function InboxPage() {
   // flagged chats and replies waiting for you live under "Needs attention"; flagged ones leave the other lists
   const flagOf = (th: ChatThread) => th.audit?.reason ?? "";
   const reviewOf = (th: ChatThread) => (th.status === "active" ? (liveInfo[th.id]?.review ?? null) : null);
-  const wantsYou = (th: ChatThread) => !!flagOf(th) || !!reviewOf(th);
+  const holdOf = (th: ChatThread) => th.hold ?? "";
+  const wantsYou = (th: ChatThread) => !!flagOf(th) || !!reviewOf(th) || !!holdOf(th);
   const inView = (th: ChatThread, v: View) =>
     v === "all" ? true : v === "attention" ? wantsYou(th) : th.status === v && !flagOf(th);
   const countOf = (v: View) => sortedAll.filter((x) => inView(x, v)).length;
@@ -471,9 +472,7 @@ function InboxPage() {
     setShortlistNote("");
     setNewOpen(false);
     setSelectedId(created.thread.id);
-    // Pass the state the thread was just created in - the store ref does not contain it yet.
-    setSending(true);
-    void startChatDelivery(created.thread, created.firstMessageId, created.state).finally(() => setSending(false));
+
   };
 
   const retryMessage = (message: ChatMessage) => {
@@ -538,18 +537,6 @@ function InboxPage() {
     if (!selected || !replyText.trim()) return;
     if (addChatMessage(selected.id, "candidate", replyText)) setReplyText("");
   };
-  const generateReply = () => {
-    if (!selected) return;
-    const text = mockInboxReply({
-      profileName: selected.profileName,
-      sourceType: selected.sourceType,
-      sourceText: selected.sourceText,
-      script: state.chatScript,
-      history: messages.map((m) => ({ role: m.role, text: m.text })),
-    });
-    addChatMessage(selected.id, "agent", text);
-  };
-
   const instructionsChanged =
     !!selected && (topicText.trim() !== (selected.topic ?? "") || goalText.trim() !== (selected.endGoal ?? ""));
   const saveInstructions = () => {
@@ -749,7 +736,7 @@ function InboxPage() {
                               {wantsYou(th) && (
                                 <span
                                   className="grid size-4 shrink-0 place-items-center rounded-full bg-warning text-[10px] font-bold leading-none text-warning-foreground"
-                                  title={flagOf(th) ? `${t("Wrong lead (auto-audit)")} — ${flagOf(th)}` : tAgent(reviewOf(th)?.reason ?? "")}
+                                  title={flagOf(th) ? `${t("Wrong lead (auto-audit)")} — ${flagOf(th)}` : tAgent(reviewOf(th)?.reason ?? holdOf(th))}
                                   aria-label={flagOf(th) ? t("Wrong lead") : t("Needs your review")}
                                 >
                                   !
@@ -792,7 +779,10 @@ function InboxPage() {
                               <Badge variant={statusVariant(th.status)}>{doneLabel(th)}</Badge>
                             )}
                             {flagOf(th) && <Badge variant="danger">{t("Wrong lead")}</Badge>}
-                            {reviewOf(th) && <Badge variant="warning">{t("Needs your review")}</Badge>}
+                            {(reviewOf(th) || holdOf(th)) && <Badge variant="warning">{t("Needs your review")}</Badge>}
+                            {th.status === "not-started" && leadForThread(state, th)?.firstMessageState === "pending" && (
+                              <Badge variant="info">{t("Preparing message")}</Badge>
+                            )}
                             {channelBadge(th)}
                           </span>
                         </span>
@@ -992,6 +982,17 @@ function InboxPage() {
                   <div className="mx-auto max-w-xl space-y-3 rounded-xl border bg-card p-4 text-sm">
                     <p className="font-semibold">{t("Not started — nothing has been sent to this person.")}</p>
                     <p className="text-xs text-muted-foreground">{t("Pick how to reach them:")}</p>
+                    {holdOf(selected) && (
+                      <p className="rounded-md border border-warning/40 bg-warning/10 p-2 text-xs" role="alert">
+                        <strong>{t("Needs your review")}</strong> — {tAgent(holdOf(selected))}
+                      </p>
+                    )}
+                    {selLead?.firstMessageState === "pending" && (
+                      <p className="text-xs text-muted-foreground" role="status">{t("Preparing message…")}</p>
+                    )}
+                    {selLead && !selLead.firstMessage && selLead.noMessageReason && (
+                      <p className="text-xs text-muted-foreground">{t("Why there is no message:")} {selLead.noMessageReason}</p>
+                    )}
                     {selLead?.firstMessage && (
                       <blockquote className="rounded-md border-l-2 border-primary bg-muted/50 p-2 text-xs italic text-muted-foreground">
                         {selLead.firstMessage}
@@ -1135,6 +1136,13 @@ function InboxPage() {
                               {captionOf(m)} · {timeOf(m.createdAt)}
                             </span>
                           </p>
+                          {mine && m.delivery === "pending-messenger" && (
+                            <div className="flex justify-end">
+                              <Button variant="outline" size="sm" onClick={() => void cancelQueued(selected.id)}>
+                                {t("Cancel")}
+                              </Button>
+                            </div>
+                          )}
                           {mine && (m.delivery === "in-app" || m.delivery === "failed") && (
                             <div className={`flex ${mine ? "justify-end" : ""}`}>
                               <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
@@ -1343,9 +1351,7 @@ function InboxPage() {
                         <Button size="sm" onClick={addReply} disabled={!replyText.trim()}>
                           <Send /> {t("Add reply")}
                         </Button>
-                        <Button size="sm" variant="outline" onClick={generateReply}>
-                          <Sparkles /> {t("Generate agent reply")}
-                        </Button>
+
                       </div>
                       <p className="text-xs text-muted-foreground">
                         {t("Local draft helper — when the agent is watching, live replies are written automatically by the local AI. Use this only to draft a reply by hand.")}

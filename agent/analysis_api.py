@@ -94,8 +94,9 @@ def build_router(db) -> APIRouter:
         ok = await asyncio.to_thread(F.set_label, db, account, criteria, key, label)
         if not ok:
             return _err("label must be yes, no or empty")
-        if label == "no":
-            await asyncio.to_thread(F.drop_from_runs, db, account, criteria, key)
+        import audit
+
+        await asyncio.to_thread(audit.set_override, db, key, {"yes": "good", "no": "not"}.get(label, ""), account, criteria)
         return {"ok": True}
 
     @r.post("/analysis/clarify-questions")

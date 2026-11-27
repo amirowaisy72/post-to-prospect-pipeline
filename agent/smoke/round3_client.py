@@ -71,7 +71,7 @@ def item(name, uid, n):
         "accountId": "acc-1", "threadId": f"thread-{n}", "messageId": f"msg-{n}",
         "profileUrl": f"https://www.facebook.com/groups/1/user/{uid}/", "profileName": name,
         "sourceType": "comment", "sourceText": "I need a tool for AI videos",
-        "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool for AI videos. I can help you with that.",
+        "origin": "hand", "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool for AI videos. I can help you with that.",
         "dailyCap": 45, "newChatCap": 12,
     }
 

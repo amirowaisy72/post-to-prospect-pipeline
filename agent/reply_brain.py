@@ -193,7 +193,7 @@ def strip_contact_sentences(text: str) -> str:
 def redact(text: str) -> str:
     """The owner's script without its links and phone numbers (everything else stays)."""
     t = re.sub(r"(?i)(https?://|www\.|wa\.me/|t\.me/)\S+", "", text or "")
-    t = re.sub(r"(?i)[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly|be)(/\S*)?", "", t)
+    t = re.sub(r"(?i)\b[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly|be)\b(/\S*)?", "", t)
     return _PHONE_RE.sub("", t)
 
 

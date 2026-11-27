@@ -28,6 +28,11 @@ def _chat_gate_open(monkeypatch):
     import chat
     import reply_brain
 
+    import send_gate
+
+    monkeypatch.setattr(send_gate, "REQUIRE_ORIGIN", False)  # tests/test_round6.py turns it on
+    chat._CANCELLED.clear()
+    chat._IN_FLIGHT.clear()
     monkeypatch.setattr(chat, "REVIEW_DEFAULT", False)
     monkeypatch.setattr(reply_brain, "ai_intent", lambda *a, **k: ("question", True))
     monkeypatch.setattr(reply_brain, "on_topic", lambda *a, **k: True)

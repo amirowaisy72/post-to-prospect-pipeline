@@ -63,6 +63,7 @@ import audit
 import chat_noise
 import reply_brain
 import selfheal
+import send_gate
 import shots
 import questions
 import safety
@@ -522,6 +523,78 @@ def request_stop() -> None:
     _STOP.set()
     clear_watch()
     clear_start_queue("stopped - nothing was sent")
+    try:
+        for row in db.queue_list():  # anything saved for later is cancelled too
+            if row["thread_id"] not in _IN_FLIGHT:
+                cancel_unsent(row["thread_id"], STOPPED_TEXT)
+        db.hold_all_replies()
+    except Exception as exc:  # noqa: BLE001 - stopping must never fail
+        print("chat: cancelling the queue failed:", exc, flush=True)
+
+
+STOPPED_TEXT = "stopped - nothing was sent"
+_IN_FLIGHT: set = set()  # chats whose first send is running on the browser right now
+_CANCELLED: set = set()  # the owner pressed Cancel: the running send stops at its next step
+
+
+def cancelled(thread_id: str) -> bool:
+    return thread_id in _CANCELLED
+
+
+def cancel_unsent(thread_id: str, reason: str = "Cancelled - nothing was sent", only_ids=None, hold: str = "") -> bool:
+    """Take a not-yet-sent message back. A chat where nothing was ever sent goes back to
+    "Not started" (its unsent message is removed); in a running chat the message is only
+    marked "not sent". Messages that were sent or received are never touched."""
+    if not thread_id or thread_forgotten(thread_id):
+        return False
+    with _START_LOCK:
+        queued = [p for p in _START_QUEUE if p.get("threadId") == thread_id] + [
+            p for _, p in _RETRY if p.get("threadId") == thread_id
+        ]
+        _START_QUEUE[:] = [p for p in _START_QUEUE if p.get("threadId") != thread_id]
+        _RETRY[:] = [(d, p) for d, p in _RETRY if p.get("threadId") != thread_id]
+    queue_done(thread_id)
+    if thread_id not in _IN_FLIGHT:
+        _CANCELLED.add(thread_id)  # an item the queue loop already picked up is dropped too
+    row = db.get_chat_thread(thread_id)
+    if row is None:
+        return bool(queued)
+    messages = db.list_chat_messages(thread_id)
+    real = any(m.get("delivery") in ("sent", "received") for m in messages)
+    unsent = [
+        m for m in messages
+        if m.get("role") == "agent" and m.get("delivery") != "sent" and (only_ids is None or m["id"] in only_ids)
+    ]
+    for m in unsent:
+        set_send_stage(m["id"], "failed", reason)
+    if not real:
+        db.remove_chat_messages(thread_id, [m["id"] for m in unsent])
+        db.set_chat_thread(thread_id, status="not-started", last_error="", problem="", hold_reason=hold)
+    else:
+        for m in unsent:
+            if m.get("delivery") == "pending-messenger":
+                db.save_chat_message(m["id"], thread_id, "agent", m.get("text") or "", "failed")
+        if row.get("status") == "starting":
+            db.set_chat_thread(thread_id, status="active", last_error="")
+    db.add_chat_event(thread_id, "info", reason)
+    return True
+
+
+def request_cancel(thread_id: str) -> tuple[bool, str]:
+    """The Cancel button on a queued message."""
+    row = db.get_chat_thread(thread_id)
+    if row is None:
+        return False, "unknown chat"
+    waiting = any(r["thread_id"] == thread_id for r in db.queue_list()) or any(
+        m.get("role") == "agent" and m.get("delivery") == "pending-messenger" for m in db.list_chat_messages(thread_id)
+    )
+    if not waiting:
+        return False, "There is no unsent message to cancel"
+    if thread_id in _IN_FLIGHT:
+        _CANCELLED.add(thread_id)  # it stops before typing / sending
+        return True, "stopping"
+    cancel_unsent(thread_id)
+    return True, "cancelled"
 
 
 def stop_requested() -> bool:
@@ -680,6 +753,11 @@ def enqueue_starts(payloads: list[dict]) -> int:
             payload.get("sourceText") or "",
             status="starting",
         )
+        _CANCELLED.discard(thread_id)
+        db.set_chat_thread(thread_id, hold_reason="")
+        if payload.get("origin"):
+            send_gate.set_origin(db, message_id, payload["origin"], payload.get("promptVersion") or "",
+                                 payload.get("sourceText") or "")
         if message_id:
             db.save_chat_message(
                 message_id,
@@ -790,6 +868,10 @@ def fail_start(payload: dict, reason: str) -> None:
     thread_id = payload.get("threadId") or ""
     message_id = payload.get("messageId") or ""
     if not thread_id or thread_forgotten(thread_id):
+        return
+    if reason.startswith("stopped"):
+        set_send_stage(message_id, "failed", reason)
+        cancel_unsent(thread_id, reason)
         return
     set_send_stage(message_id, "failed", reason)
     queue_done(thread_id)
@@ -1579,27 +1661,6 @@ def watch_once(worker, page, note=None) -> dict:
 # ----------------------------------------------------------------------
 # First message (chat start)
 # ----------------------------------------------------------------------
-def _ai_first_message(payload, fallback, note):
-    """Unique opener per person, written by the LOCAL model."""
-    script = payload.get("script") or {}
-    result = first_message.generate(
-        payload.get("profileName") or "",
-        payload.get("sourceType") or "comment",
-        payload.get("sourceText") or "",
-        script,
-        model=payload.get("model") or "",
-        provider=payload.get("provider") or "ollama",
-        ollama_url=payload.get("ollamaUrl") or "",
-    )
-    if result.get("source") != "ai":
-        note(
-            f"chat: AI first message failed ({result.get('error') or 'empty'}) - using template"
-        )
-        return fallback
-    print("chat: first message written locally")
-    return result["text"]
-
-
 def _find_already_sent(worker, page, ctx, payload, text):
     """Look for an earlier, possibly-sent copy of ``text``: first in the
     known thread, then in the Messenger inbox / Message Requests rows.
@@ -1738,10 +1799,14 @@ def record_problem(thread_id, page, detail, message_id="", account_id=""):
 
 
 def start_chat(worker, page, payload: dict, note=None) -> dict:
+    thread_id = payload.get("threadId") or ""
     set_activity("busy", "New chat: " + str(payload.get("profileName") or ""))
+    _IN_FLIGHT.add(thread_id)
     try:
         return _start_chat_inner(worker, page, payload, note)
     finally:
+        _IN_FLIGHT.discard(thread_id)
+        _CANCELLED.discard(thread_id)
         set_activity("idle")
 
 
@@ -1803,21 +1868,33 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
                 created_at=_now_iso(),
             )
 
-    # A FIRST message never goes to a wrong lead or on someone else's words. (In a chat that
-    # already runs, a message you type yourself is still yours to send.)
+    # A FIRST message never goes to a wrong lead, on someone else's words, or with a text the
+    # gate refuses. (In a chat that already runs, a message you type yourself is yours to send.)
+    # The gate runs here, before the browser is touched, and again right before typing.
     started = any(m.get("role") == "agent" and m.get("delivery") == "sent" for m in db.list_chat_messages(thread_id))
-    refused = "" if started else audit.flag_for(db, profile_url)
-    refused = f"{audit.LABEL}: {refused}" if refused else ""
-    if not refused and not started and audit.foreign_claim(db, profile_url, payload.get("sourceText") or ""):
-        refused = "The quoted text was written by someone else, not by this person"
-    if refused:
-        result["detail"] = f"{refused} - not sent"
+
+    def _held(reason: str) -> dict:
+        """The pre-send gate said no: nothing is sent, the chat waits for the owner."""
+        result["detail"] = f"Needs your review: {reason}"
         set_send_stage(message_id, "failed", result["detail"])
-        _record_failed_first_message()
         queue_done(thread_id)
-        db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-        db.add_chat_event(thread_id, "audit", result["detail"])
+        if started:
+            if message_id and not thread_forgotten(thread_id):
+                db.save_chat_message(message_id, thread_id, "agent", first_message, "failed")
+            db.set_chat_thread(thread_id, status="active", hold_reason=reason)
+            db.add_chat_event(thread_id, "info", result["detail"])
+        else:
+            cancel_unsent(thread_id, result["detail"], hold=reason)
         return result
+
+    flagged = "" if started else audit.flag_for(db, profile_url)
+    forbidden = f"{audit.LABEL}: {flagged}" if flagged else ""
+    if not forbidden and not started and audit.foreign_claim(db, profile_url, payload.get("sourceText") or ""):
+        forbidden = "The quoted text was written by someone else, not by this person"
+    if not forbidden:
+        forbidden = send_gate.forbidden_text(db, first_message) if started else send_gate.check(db, payload)
+    if forbidden:
+        return _held(forbidden)
     if count_sent_today(account_id) >= cap:
         result["detail"] = (
             f"daily limit reached ({cap} messages today) — " "no outbound"
@@ -1829,7 +1906,14 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     # A deleted thread's send aborts here too: the global stop flag
     # is cleared by a later set_watch, but the per-thread forgotten
     # flag is never cleared — a re-synced watcher cannot resume it.
-    stopped = lambda: stop_requested() or thread_forgotten(thread_id)  # noqa: E731
+    stopped = lambda: stop_requested() or thread_forgotten(thread_id) or cancelled(thread_id)  # noqa: E731
+
+    def _not_sent() -> dict:
+        """Stopped / cancelled before anything went out: back to "Not sent"."""
+        result["detail"] = "stopped before sending"
+        set_send_stage(message_id, "failed", result["detail"])
+        cancel_unsent(thread_id, STOPPED_TEXT if stop_requested() else "Cancelled - nothing was sent")
+        return result
     ctx = {
         "should_stop": stopped,
         "pace": lambda: time.sleep(2.5),
@@ -1910,11 +1994,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     except Exception:
         pass
     if stopped():
-        result["detail"] = "stopped before sending"
-        set_send_stage(message_id, "failed", result["detail"])
-        _record_failed_first_message()
-        db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-        return result
+        return _not_sent()
     # A restart happened after this text had been typed: it may be sent - never type it again.
     if payload.get("typed"):
         result["detail"] = "first message failed: it may already be sent (interrupted while sending) - check Messenger first"
@@ -1932,16 +2012,18 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     ctx["before_send"] = _before_send
     sent_any = False
     last_error = ""
-    if payload.get("aiFirst"):
-        first_message = _ai_first_message(payload, first_message, note)
-    parts = split_messages(first_message)
+    if started:
+        parts = split_messages(first_message)
+    else:  # a first message goes out exactly as shown, in one piece
+        late = send_gate.check(db, payload)
+        if late:
+            return _held(late)
+        parts = [re.sub(r"\s*[\r\n]+\s*", " ", first_message)]
     for index, part in enumerate(parts):
         if stopped():
-            result["detail"] = "stopped before sending"
-            set_send_stage(message_id, "failed", result["detail"])
-            _record_failed_first_message()
-            db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-            return result
+            if sent_any:
+                break
+            return _not_sent()
         if count_sent_today(account_id) >= cap:
             result["detail"] = (
                 f"daily limit reached ({cap} messages " "today) — stopped"
@@ -1984,6 +2066,8 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
                 note(f"chat: message request limit reached - new chats paused until {until}")
             break
         sent_any = True
+    if not sent_any and stopped() and (stop_requested() or cancelled(thread_id)):
+        return _not_sent()
     if not sent_any:
         result["detail"] = f"first message failed: {last_error or 'unknown'}"
         set_send_stage(message_id, "failed", result["detail"])

@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS lead_audit (
     checked_at TEXT
 );
 """
+_OVERRIDES = """
+CREATE TABLE IF NOT EXISTS manual_override (
+    person_key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,          -- good | not   (your decision: final)
+    updated_at TEXT NOT NULL
+);
+"""
+NOT_BY_YOU = "You marked this person as not a lead"
 _LOCK = threading.Lock()
 _PROGRESS = {"running": False, "done": 0, "total": 0, "current": "", "error": ""}
 
@@ -49,6 +57,122 @@ _PROGRESS = {"running": False, "done": 0, "total": 0, "current": "", "error": ""
 def init(db) -> None:
     with db._connect() as conn:
         conn.executescript(_SCHEMA)
+        conn.executescript(_OVERRIDES)
+
+
+def overrides(db) -> dict:
+    """{person_key: 'good' | 'not'} - the owner's own decisions."""
+    init(db)
+    with db._connect() as conn:
+        return {r["person_key"]: r["label"] for r in conn.execute("SELECT person_key, label FROM manual_override")}
+
+
+def set_override(db, key: str, label: str, account_id: str = "", criteria: str = "", at: str = "") -> None:
+    """Your decision about a person, with its time. '' removes it."""
+    init(db)
+    with db._connect() as conn:
+        if label not in ("good", "not"):
+            conn.execute("DELETE FROM manual_override WHERE person_key=?", (key,))
+            return
+        conn.execute(
+            "INSERT OR REPLACE INTO manual_override (person_key, label, updated_at) VALUES (?,?,?)",
+            (key, label, at or _now()),
+        )
+        conn.execute(
+            "UPDATE lead_audit SET state=?, checked_at=? WHERE person_key=?",
+            ("dismissed" if label == "good" else "flagged", at or _now(), key),
+        )
+        if label == "not":
+            conn.execute("UPDATE lead_audit SET reason=? WHERE person_key=?", (NOT_BY_YOU, key))
+    if label == "not":
+        _stop_chats(db, key, NOT_BY_YOU)
+
+
+def note_match(db, key: str, criteria: str) -> None:
+    """A current analysis matched this person: an older automatic flag no longer holds."""
+    row = get(db, key)
+    if not row or row["state"] != "flagged" or key in overrides(db):
+        return
+    import analysis_engine as E
+
+    with db._connect() as conn:
+        conn.execute(
+            "UPDATE lead_audit SET state='ok', reason=?, criteria=?, pv=?, checked_at=? WHERE person_key=?",
+            ("The analysis matched this person", criteria, E.PROMPT_VERSION, _now(), key),
+        )
+
+
+def stored_verdict(db, key: str, criteria: str) -> dict | None:
+    """The verdict an analysis already gave this person for this query - when it is still
+    valid: same prompt version and the person wrote nothing new. Never judged twice."""
+    import analysis_engine as E
+    import analysis_index as X
+
+    if not criteria:
+        return None
+    E.init(db)
+    ch = E.crit_hash(criteria)
+    with db._connect() as conn:
+        r = conn.execute(
+            "SELECT fingerprint, stage2 FROM analysis_people WHERE crit_hash=? AND person_key=?", (ch, key)
+        ).fetchone()
+        scopes = [json.loads(x["scope"] or "[]") for x in conn.execute("SELECT scope FROM analysis_runs WHERE crit_hash=?", (ch,))]
+    if not r or not r["stage2"]:
+        return None
+    v = json.loads(r["stage2"])
+    if v.get("pv") != E.PROMPT_VERSION or E.wrong_helper(v):
+        return None
+    X.refresh(db)
+    for scope in [None, *scopes]:
+        p = X.load_people(db, [key], scope or None, "").get(key)
+        if p and p["fp"] == r["fingerprint"]:
+            return v
+    return None
+
+
+def save_verdict(db, key: str, criteria: str, p: dict, v: dict) -> None:
+    """Keep an audit's verdict where the analysis keeps its own: one verdict per person."""
+    import analysis_engine as E
+
+    E.init(db)
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO analysis_people (crit_hash, person_key, fingerprint, stage1, stage2, updated_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (E.crit_hash(criteria), key, p["fp"], None, json.dumps(v), _now()),
+        )
+
+
+def reconcile(db) -> int:
+    """Old audit results brought in line: your "good lead" becomes a lasting override, and a
+    flag that contradicts the stored analysis verdict is lifted."""
+    init(db)
+    import analysis_engine as E
+
+    E.init(db)
+    n = 0
+    done = overrides(db)
+    with db._connect() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM lead_audit")]
+    latest = _queries_by_person(db)
+    for r in rows:
+        key = r["person_key"]
+        if key in done:
+            continue
+        if r["state"] == "dismissed":
+            set_override(db, key, "good", at=r.get("checked_at") or "")
+            n += 1
+            continue
+        if r["state"] != "flagged":
+            continue
+        for criteria in dict.fromkeys([(latest.get(key) or ("",))[0], r.get("criteria") or ""]):
+            v = stored_verdict(db, key, criteria)
+            if v is not None and v.get("match"):
+                note_match(db, key, criteria)
+                n += 1
+            if v is not None:
+                break  # the newest query that judged them decides
+    return n
 
 
 def _now() -> str:
@@ -72,6 +196,9 @@ def get(db, key: str) -> dict | None:
 
 def flag_for(db, profile_url: str) -> str:
     """The reason when this person is flagged as a wrong lead, else ''."""
+    mine = overrides(db).get(person_key(profile_url))
+    if mine:
+        return NOT_BY_YOU if mine == "not" else ""
     row = get(db, person_key(profile_url))
     return (row["reason"] or LABEL) if row and row["state"] == "flagged" else ""
 
@@ -80,14 +207,28 @@ def listing(db) -> list[dict]:
     init(db)
     with db._connect() as conn:
         rows = conn.execute("SELECT * FROM lead_audit ORDER BY checked_at").fetchall()
-    return [
-        {
-            "personKey": r["person_key"], "name": r["name"], "profileUrl": r["profile_url"], "state": r["state"],
-            "reason": r["reason"], "quote": r["own_quote"], "claimOk": bool(r["claim_ok"]),
-            "claimedText": r["claimed_text"], "checkedAt": r["checked_at"],
-        }
-        for r in rows
-    ]
+    mine = overrides(db)
+    out = []
+    for r in rows:
+        state, reason = r["state"], r["reason"]
+        decided = mine.get(r["person_key"])
+        if decided:
+            state = "dismissed" if decided == "good" else "flagged"
+            reason = NOT_BY_YOU if decided == "not" else reason
+        out.append({
+            "personKey": r["person_key"], "name": r["name"], "profileUrl": r["profile_url"], "state": state,
+            "reason": reason, "quote": r["own_quote"], "claimOk": bool(r["claim_ok"]), "criteria": r["criteria"],
+            "claimedText": r["claimed_text"], "checkedAt": r["checked_at"], "manual": decided or "",
+        })
+    known = {r["person_key"] for r in rows}
+    for key, decided in mine.items():
+        if key not in known:
+            out.append({
+                "personKey": key, "name": "", "profileUrl": "", "state": "dismissed" if decided == "good" else "flagged",
+                "reason": "" if decided == "good" else NOT_BY_YOU, "quote": "", "claimOk": True, "criteria": "",
+                "claimedText": "", "checkedAt": None, "manual": decided,
+            })
+    return out
 
 
 def progress() -> dict:
@@ -138,9 +279,10 @@ def enqueue(db, items: list[dict], force: bool = False) -> int:
 
     init(db)
     n = 0
+    mine = overrides(db)
     for it in items:
         key = it.get("personKey") or person_key(it.get("profileUrl") or "")
-        if not key:
+        if not key or key in mine:  # your decision is final: never audited again
             continue
         old = get(db, key)
         claimed = (it.get("claimedText") or "").strip()
@@ -250,8 +392,16 @@ def check(db, row: dict, cfg: dict, vcfg: dict | None) -> dict:
         claim_ok = 0 if foreign_claim(db, row.get("profile_url") or "", claimed) else 1
     criteria = (row.get("criteria") or "").strip()
     training = E.get_training(db, row.get("account_id") or "", criteria) if criteria else None
-    # the same two stages as an analysis: the strong model must agree before anyone is "ok"
-    v, err = E.judge_person(cfg, vcfg, criteria or ANY_NEED, p, training)
+    # One verdict per person: the analysis verdict is used as it is. Only when their text or the
+    # prompt version changed are they judged again - with the same full two-stage pipeline.
+    v, err = stored_verdict(db, key, criteria), ""
+    if v is not None and vcfg and v.get("candidate") and v.get("verified") is None:
+        v = None  # the second check never ran
+    if v is None:
+        v, err = E.judge_person(cfg, vcfg, criteria or ANY_NEED, p, training)
+        if v is not None and criteria and synced:
+            v.setdefault("pv", E.PROMPT_VERSION)
+            save_verdict(db, key, criteria, p, v)
     if v is None:
         return {"state": "error", "reason": err, "who": "", "claim_ok": claim_ok, "own_quote": "", "model": cfg["model"]}
     who = "(by rule)" if v.get("byRule") else (v.get("verifiedBy") or cfg["model"])
@@ -272,26 +422,34 @@ def threads_of(db, key: str) -> list[dict]:
     return [t for t in db.list_chat_threads() if person_key(t.get("profile_url") or "") == key]
 
 
-def apply_flag(db, row: dict, reason: str) -> None:
-    """Stop everything automatic for this person and let the ranking learn. Deletes nothing."""
+def _stop_chats(db, key: str, reason: str) -> None:
+    """Nothing automatic goes to this person any more. A chat that already has messages is
+    only flagged: its messages are never edited or deleted."""
     import chat
     import followups
 
-    key = row["person_key"]
     for t in threads_of(db, key):
         tid = t["id"]
-        db.delete_reply(tid)  # only the waiting auto-reply; no message is removed
-        chat.drop_queued(tid)
+        db.delete_reply(tid)  # only the waiting auto-reply
         followups.clear(tid)
-        for m in db.list_chat_messages(tid):
-            if m.get("role") == "agent" and m.get("delivery") == "pending-messenger":
-                db.save_chat_message(m["id"], tid, "agent", m.get("text") or "", "failed")
-        if t.get("status") == "starting":
-            db.set_chat_thread(tid, status="failed", last_error=f"{LABEL}: not sent")
+        real = any(m.get("delivery") in ("sent", "received") for m in db.list_chat_messages(tid))
+        waiting = any(r["thread_id"] == tid for r in db.queue_list())
+        if not real and (waiting or t.get("status") == "starting"):
+            chat.cancel_unsent(tid, f"{LABEL}: not sent")
+        else:
+            chat.drop_queued(tid)
         action = db.get_comment_action(tid)
         if action and action["state"] not in ("failed", "held", "no-response"):
             db.upsert_comment_action(tid, state="held")
         db.add_chat_event(tid, "audit", f"{LABEL}: {reason}")
+
+
+def apply_flag(db, row: dict, reason: str) -> None:
+    """Stop everything automatic for this person and let the ranking learn. Deletes no chat."""
+    key = row["person_key"]
+    if overrides(db).get(key) == "good":
+        return
+    _stop_chats(db, key, reason)
     criteria = (row.get("criteria") or "").strip()
     if criteria:
         import analysis_feedback as F
@@ -300,12 +458,14 @@ def apply_flag(db, row: dict, reason: str) -> None:
 
 
 def dismiss(db, key: str) -> bool:
-    """The owner says it IS a good lead: lift the flag and teach the ranking."""
+    """The owner says it IS a good lead: final, and the ranking learns."""
     row = get(db, key)
     if not row:
+        if overrides(db).get(key):
+            set_override(db, key, "good")
+            return True
         return False
-    with db._connect() as conn:
-        conn.execute("UPDATE lead_audit SET state='dismissed', checked_at=? WHERE person_key=?", (_now(), key))
+    set_override(db, key, "good")
     if (row.get("criteria") or "").strip():
         import analysis_feedback as F
 

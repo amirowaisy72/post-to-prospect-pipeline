@@ -365,7 +365,10 @@ function AnalysisHome() {
                         </p>
                         {g.live && newest && <p className="mt-1 text-xs text-muted-foreground">{newest.progress.message}</p>}
                       </div>
-                      <Badge variant="outline" className="tabular">{g.best} {tr("matches")}</Badge>
+                      <Badge variant="outline" className="tabular">
+                        {g.best} {tr("matches")}
+                        {newest ? ` · ${newest.rejectedCount ?? 0} ${tr("rejected by the checks")}` : ""}
+                      </Badge>
                       {newest && <RunStatusBadge run={newest} />}
                       <ChevronRight className="size-4 text-muted-foreground" />
                     </CardContent>

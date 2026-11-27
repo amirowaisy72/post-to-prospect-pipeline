@@ -69,16 +69,7 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
             <section className="mt-6">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("First message")}</h3>
               {lead.firstMessageState === "pending" ? (
-                <p className="mt-1.5 text-sm text-muted-foreground">{t("The local AI is writing the opening message… (the agent must be running; it continues by itself.)")}</p>
-              ) : lead.firstMessageState === "none" ? (
-                <>
-                  <p className="mt-1.5 text-sm text-muted-foreground">{lead.noMessageReason || t("No first message")}</p>
-                  {!lead.audit && (
-                    <Button size="sm" variant="outline" className="mt-2" onClick={() => regenerateLeadFirstMessage(lead.id)}>
-                      <Sparkles /> {t("Write with AI")}
-                    </Button>
-                  )}
-                </>
+                <p className="mt-1.5 text-sm text-muted-foreground">{t("Preparing message… (the agent must be running; it continues by itself.)")}</p>
               ) : (
                 <>
                   <Textarea
@@ -86,18 +77,11 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
                     className="mt-1.5"
                     rows={4}
                     value={msg}
-                    disabled={hasThread}
+                    disabled={hasThread && !!lead.audit}
                     onChange={(e) => setMsg(e.target.value)}
-                    placeholder={t("No opening message yet — press Write with AI.")}
+                    placeholder={t("No first message yet — press Write with AI, or type your own.")}
                   />
-                  {lead.firstMessageState === "fallback" && (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {t("The AI was not available, so this is a plain template. Edit it or press Write with AI again.")}
-                    </p>
-                  )}
-                  {hasThread ? (
-                    <p className="mt-1 text-xs text-muted-foreground">{t("A chat already started with this person — see Inbox.")}</p>
-                  ) : (
+                  {!lead.audit && (
                     <div className="mt-2 flex gap-2">
                       <Button size="sm" disabled={!msg.trim() || msg.trim() === (lead.firstMessage ?? "")} onClick={() => editLeadFirstMessage(lead.id, msg)}>
                         {t("Save message")}
@@ -108,6 +92,11 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
                     </div>
                   )}
                 </>
+              )}
+              {lead.noMessageReason && !lead.firstMessage && (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {t("Why there is no message:")} {lead.noMessageReason}
+                </p>
               )}
             </section>
 

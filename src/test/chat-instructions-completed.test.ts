@@ -54,6 +54,7 @@ function withChat(l: Lead = lead()): AppState {
       sourceText: "x",
       sourceUrl: "",
       shortlistNote: "",
+      firstMessageText: "Hi Sana, I can help with that. What have you tried?",
     },
     "acc-1",
     "msg-1",

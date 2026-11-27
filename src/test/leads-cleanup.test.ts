@@ -61,12 +61,13 @@ describe("opening message regenerated before chat start when from an older promp
     expect(firstMessageIsStale(lead(1, { firstMessageVersion: "fm1" }))).toBe(true);
     expect(firstMessageIsStale(lead(1, { firstMessageVersion: "fm1", firstMessageEdited: true }))).toBe(false);
   });
-  it("a message from before versions existed is stale only when plain-template or known-bad", () => {
+  it("a message from before versions existed is written again (only your own edit is kept)", () => {
     const legacy = (over: Partial<Lead> = {}): Lead => {
       const { firstMessageVersion: _v, ...rest } = lead(1, over);
       return rest;
     };
-    expect(firstMessageIsStale(legacy())).toBe(false); // may be a hand edit: left alone
+    expect(firstMessageIsStale(legacy())).toBe(true);
+    expect(firstMessageIsStale(legacy({ firstMessageEdited: true }))).toBe(false); // your edit: left alone
     expect(firstMessageIsStale(legacy({ firstMessageState: "fallback" }))).toBe(true);
     expect(firstMessageIsStale(legacy({ firstMessage: "Wondering what you think are some common reasons and tips?" }))).toBe(true);
   });

@@ -24,6 +24,7 @@ const lead = (i: number, over: Partial<Lead> = {}): Lead => ({
   quoteWhere: "comment",
   firstMessage: `Hi Person ${i}! I read your comment.`,
   firstMessageState: "ready",
+  firstMessageVersion: "fm6",
   ...over,
 });
 
@@ -144,7 +145,7 @@ describe("Leads page", () => {
     expect(saved().chatMessages).toHaveLength(0);
   });
 
-  it("rewrites an opening message from an old prompt just before sending, never a hand-edited one", async () => {
+  it("an old message is written again first and NOT sent; hand-edited and current ones go", async () => {
     const asked: string[] = [];
     const base = globalThis.fetch as unknown as (u: string, i?: RequestInit) => Promise<Response>;
     vi.stubGlobal(
@@ -153,7 +154,7 @@ describe("Leads page", () => {
         if (String(url).endsWith("/chat/first-message")) {
           const body = JSON.parse(String(init?.body)) as { name: string };
           asked.push(body.name);
-          return json({ text: `Fresh opener for ${body.name}`, language: "english", source: "ai", error: "", promptVersion: "fm5" });
+          return json({ text: `Fresh opener for ${body.name}`, language: "english", source: "ai", error: "", promptVersion: "fm6" });
         }
         return base(url, init);
       }),
@@ -164,7 +165,7 @@ describe("Leads page", () => {
         seedState("2020-01-01", [
           lead(1, { firstMessage: "Wondering what you think are some common reasons and tips?", firstMessageVersion: "fm1" }),
           lead(2, { firstMessage: "My own words, hand written", firstMessageVersion: "fm1", firstMessageEdited: true }),
-          lead(3, { firstMessage: "Hi Person 3, I can help. What do you need?", firstMessageVersion: "fm5" }),
+          lead(3, { firstMessage: "Hi Person 3, I can help. What do you need?", firstMessageVersion: "fm6" }),
         ]),
       ),
     );
@@ -172,12 +173,15 @@ describe("Leads page", () => {
     await selectAll();
     fireEvent.click(await screen.findByRole("button", { name: /Send first message/ }));
     await waitFor(() => expect(batches).toHaveLength(1));
-    expect(asked).toEqual(["Person 1"]); // only the stale, not-edited one is rewritten
-    const items = batches[0] as { firstMessage: string; profileName: string }[];
-    const byName = Object.fromEntries(items.map((i) => [i.profileName, i.firstMessage]));
-    expect(byName["Person 1"]).toBe("Fresh opener for Person 1");
-    expect(byName["Person 2"]).toBe("My own words, hand written");
-    expect(byName["Person 3"]).toBe("Hi Person 3, I can help. What do you need?");
+    const items = batches[0] as { firstMessage: string; profileName: string; origin: string }[];
+    const byName = Object.fromEntries(items.map((i) => [i.profileName, i]));
+    expect(Object.keys(byName).sort()).toEqual(["Person 2", "Person 3"]); // Person 1 waits
+    expect(byName["Person 2"]).toMatchObject({ firstMessage: "My own words, hand written", origin: "hand" });
+    expect(byName["Person 3"]).toMatchObject({ firstMessage: "Hi Person 3, I can help. What do you need?", origin: "ai" });
+    await waitFor(() => expect(asked).toEqual(["Person 1"])); // only the stale one is written again
+    await waitFor(() => expect(saved().leads[0]!.firstMessage).toBe("Fresh opener for Person 1"));
+    expect(saved().threads.filter((t) => t.status === "not-started")).toHaveLength(1);
+    expect(batches).toHaveLength(1); // it is never sent by itself
   });
 
   it("Decide later leaves everything Not started and sends nothing", async () => {

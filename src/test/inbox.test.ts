@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   addChatMessage,
-  composeFirstMessage,
   createAccount,
   createChatThread,
   isFacebookProfileUrl,
@@ -10,7 +9,6 @@ import {
   setThreadStatus,
   updateChatScript,
 } from "@/lib/leadhunter-service";
-import { mockInboxReply } from "@/lib/mock-chat";
 import { createSeedState } from "@/lib/seed";
 import type { AppState } from "@/lib/types";
 
@@ -36,6 +34,7 @@ const INPUT = {
   sourceText: "I have 20 lakh saved and never invested, where do I start?",
   sourceUrl: "https://www.facebook.com/groups/111/posts/1",
   shortlistNote: "Rich Beginner",
+  firstMessageText: "Hi Sana, I can help you get started. What have you tried so far?",
 };
 
 describe("isFacebookProfileUrl", () => {
@@ -54,19 +53,20 @@ describe("isFacebookProfileUrl", () => {
 });
 
 describe("createChatThread", () => {
-  it("creates the thread and composes the first message from the script", () => {
+  it("never makes up a first message: without one the chat is Not started", () => {
+    const empty = createChatThread(withAccount(), { ...INPUT, firstMessageText: "" }, "acc-1", "msg-0", NOW);
+    expect(empty.ok && empty.value.thread.status).toBe("not-started");
+    expect(empty.ok && empty.value.state.chatMessages).toHaveLength(0);
     const r = createChatThread(withAccount(), INPUT, "acc-1", "msg-1", NOW);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.value.thread.profileName).toBe("Sana Mirza");
     expect(r.value.thread.status).toBe("active");
-    expect(r.value.firstMessage.role).toBe("agent");
-    // The opener references their exact comment and introduces the agent.
-    expect(r.value.firstMessage.text).toContain("I have 20 lakh saved and never invested");
-    expect(r.value.firstMessage.text).toContain("Sana");
-    expect(r.value.firstMessage.text).toContain("comment");
+    expect(r.value.firstMessage?.role).toBe("agent");
+    // exactly the given text: nothing is composed from a template
+    expect(r.value.firstMessage?.text).toBe(INPUT.firstMessageText);
     // Honesty: v1 never claims the message went to Messenger.
-    expect(r.value.firstMessage.delivery).toBe("in-app");
+    expect(r.value.firstMessage?.delivery).toBe("in-app");
     expect(r.value.state.threads).toHaveLength(1);
     expect(r.value.state.chatMessages).toHaveLength(1);
   });
@@ -112,27 +112,6 @@ describe("createChatThread", () => {
     const done = setThreadStatus(first.value.state, "thread-1", "done");
     const second = createChatThread(done, { ...INPUT, id: "thread-2" }, "acc-1", "msg-2", NOW);
     expect(second.ok).toBe(true);
-  });
-});
-
-describe("composeFirstMessage", () => {
-  it("fills {name}, {sourceKind} and {sourceText} from the thread", () => {
-    const state = withAccount();
-    const text = composeFirstMessage(state.chatScript, {
-      id: "thread-1",
-      accountId: "acc-1",
-      profileUrl: INPUT.profileUrl,
-      profileName: "Hamza",
-      sourceType: "post",
-      sourceText: "Looking to invest 50 lakh this year.",
-      sourceUrl: "",
-      shortlistNote: "",
-      status: "active",
-      createdAt: NOW,
-    });
-    expect(text).toContain("Hamza");
-    expect(text).toContain("post");
-    expect(text).toContain("Looking to invest 50 lakh this year.");
   });
 });
 
@@ -200,39 +179,9 @@ describe("updateChatScript", () => {
     });
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value.chatScript.goal).toBe("Push them to a call this week.");
-    expect(updateChatScript(state, { ...state.chatScript, firstMessageTemplate: "" }).ok).toBe(
+    expect(updateChatScript(state, { ...state.chatScript, goal: "" }).ok).toBe(
       false,
     );
     expect(updateChatScript(state, { ...state.chatScript, goal: "  " }).ok).toBe(false);
-  });
-});
-
-describe("mockInboxReply (Gemini draft seam)", () => {
-  it("drafts a follow-up that references the candidate's last reply", () => {
-    const state = withAccount();
-    const draft = mockInboxReply({
-      profileName: "Sana Mirza",
-      sourceType: "comment",
-      sourceText: INPUT.sourceText,
-      script: state.chatScript,
-      history: [
-        { role: "agent", text: "Hi Sana!" },
-        { role: "candidate", text: "How do I start with 20 lakh?" },
-      ],
-    });
-    expect(draft.length).toBeGreaterThan(0);
-    expect(draft).toContain("Sana");
-  });
-
-  it("backs off politely when the candidate says no", () => {
-    const state = withAccount();
-    const draft = mockInboxReply({
-      profileName: "Sana Mirza",
-      sourceType: "comment",
-      sourceText: INPUT.sourceText,
-      script: state.chatScript,
-      history: [{ role: "candidate", text: "Not interested, thanks" }],
-    });
-    expect(draft.toLowerCase()).toContain("no problem");
   });
 });

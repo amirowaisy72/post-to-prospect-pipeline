@@ -39,6 +39,12 @@ export const AGENT_ZH: [RegExp, string][] = [
   [/^The reply may not answer their last message(.*)$/i, "回复可能没有回应对方的最后一条消息$1"],
   [/^It holds a link \/ contact although they have not asked for it(.*)$/i, "对方尚未索要，回复却包含链接/联系方式$1"],
   [/^It repeats (.*)$/i, "回复内容重复：$1"],
+  // Round 6: cancel, stop and the pre-send check
+  [/^Cancelled - nothing was sent$/i, "已取消——未发送任何内容"],
+  [/^Needs your review: (.*)$/i, "需要你审核：$1"],
+  [/^Chatting was stopped - approve it again(.*)$/i, "聊天曾被停止——请重新批准$1"],
+  [/^This is the old template message, which is never used$/i, "这是旧模板消息，永远不会使用"],
+  [/^This is an audit reason, not a message$/i, "这是审核原因，不是消息"],
   // problems
   [/^The message may already be sent\. Check Messenger first\. It was not sent again\.$/i, "消息可能已经发送。请先查看 Messenger。不会再次发送。"],
   [/^This person cannot be messaged \(privacy settings, or not available on Messenger\)\.?$/i, "无法向此人发送消息（隐私设置，或对方在 Messenger 上不可用）。"],

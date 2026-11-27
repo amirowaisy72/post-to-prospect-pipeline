@@ -67,7 +67,6 @@ function AnalysisQueryPage() {
   // The limit you just typed shows at once (the agent's own progress catches up a moment later).
   const [pendingLimit, setPendingLimit] = useState<{ runId: string; n: number } | null>(null);
   const [labels, setLabels] = useState<Record<string, "yes" | "no">>({});
-  const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [attention, setAttention] = useState(false);
 
   useEffect(() => {
@@ -121,19 +120,20 @@ function AnalysisQueryPage() {
   const settings = { provider, model: model.trim(), geminiKey, ollamaUrl: state.settings.ollamaUrl, excludeUrls: state.leads.map((l) => l.profileUrl), verifyModel: state.settings.verifyModel ?? "" };
   const focusRun = focus ? full[focus.id] : undefined;
 
-  // one row per person, best result across all runs of this query
-  const ranked = useMemo(() => {
-    const best = new Map<string, AnalysisMatch>();
-    for (const r of Object.values(full))
-      for (const m of r.matches) {
-        const cur = best.get(m.personKey);
-        if (!cur || m.combined > cur.combined) best.set(m.personKey, m);
-      }
-    const list = [...best.values()];
+  // One list of matches and one of rejected people for this query: the newest run that judged a
+  // person decides. Every number on the page comes from these two lists.
+  const [ranked, rejected] = useMemo(() => {
+    const good = new Map<string, AnalysisMatch>();
+    const bad = new Map<string, AnalysisMatch>();
+    for (const r of Object.values(full).sort((a, b) => b.createdAt.localeCompare(a.createdAt))) {
+      for (const m of r.matches) if (!good.has(m.personKey) && !bad.has(m.personKey)) good.set(m.personKey, m);
+      for (const m of r.rejected ?? []) if (!good.has(m.personKey) && !bad.has(m.personKey)) bad.set(m.personKey, m);
+    }
+    const list = [...good.values()];
     if (sort === "new") list.sort((a, b) => (b.foundAt ?? "").localeCompare(a.foundAt ?? "") || b.combined - a.combined);
     else if (sort === "recent") list.sort((a, b) => (b.lastActiveAt ?? "").localeCompare(a.lastActiveAt ?? "") || b.combined - a.combined);
     else list.sort((a, b) => b.combined - a.combined);
-    return list;
+    return [list, [...bad.values()]] as const;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attemptKey, full, sort]);
   const decide = async (m: AnalysisMatch, label: "yes" | "no" | "") => {
@@ -148,19 +148,17 @@ function AnalysisQueryPage() {
       else delete next[m.personKey];
       return next;
     });
+    void load();
     if (label === "no") {
-      setHidden((cur) => new Set(cur).add(m.personKey));
       toast.success(tr("Marked as not a lead. This person will not come back for this query."));
     } else if (label === "yes") toast.success(tr("Saved. The next runs will look for people like this."));
   };
   const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
-  const notInLeads = ranked.filter((m) => !m.audit && !inLeads(m) && labels[m.personKey] !== "no");
-  const flagged = ranked.filter((m) => !!m.audit);
-  // "today's candidates": people first found in the last 24 hours
+  const notInLeads = ranked.filter((m) => !inLeads(m));
+  // "New today": matches first found in the last 24 hours
   const isNew = (m: AnalysisMatch) => !!m.foundAt && Date.now() - Date.parse(m.foundAt) < 86_400_000;
   const newCount = ranked.filter(isNew).length;
-  const visible = ranked.filter((m) => !m.audit && !hidden.has(m.personKey) && labels[m.personKey] !== "no");
-  const shown = attention ? flagged : onlyNew ? visible.filter(isNew) : visible;
+  const shown = attention ? rejected : onlyNew ? ranked.filter(isNew) : ranked;
   const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const safePage = Math.min(page, pages - 1);
   const pageItems = shown.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
@@ -206,12 +204,12 @@ function AnalysisQueryPage() {
   };
   const addOne = (m: AnalysisMatch) => {
     if (inLeads(m)) return;
-    saveLeads([toLead(m, accountId)], focus?.progress.posts ?? 0);
+    saveLeads([toLead(m, accountId, criteriaText)], focus?.progress.posts ?? 0);
     toast.success(`${m.name} added to Leads`);
   };
   const addAll = () => {
     if (notInLeads.length === 0) return;
-    saveLeads(notInLeads.map((m) => toLead(m, accountId)), focus?.progress.posts ?? 0);
+    saveLeads(notInLeads.map((m) => toLead(m, accountId, criteriaText)), focus?.progress.posts ?? 0);
     toast.success(`${notInLeads.length} people added to Leads`);
   };
 
@@ -237,6 +235,7 @@ function AnalysisQueryPage() {
     );
 
   const p = focus.progress;
+  const summary = tr("{n} matches, {m} rejected by the checks", { n: ranked.length, m: rejected.length });
   const percent = (() => {
     if (focus.status === "done") return 100;
     const indexed = p.toCheck !== undefined;
@@ -284,7 +283,10 @@ function AnalysisQueryPage() {
             <p className="text-base font-semibold text-foreground">{anchor.criteria}</p>
           </div>
           <div className="flex items-center justify-between text-sm">
-            <span className="text-foreground">{p.message}</span>
+            <span className="text-foreground">
+              {live || focus.status === "failed" ? p.message : summary}
+              {!live && p.partial ? ` ${tr("Target reached — the rest were not checked.")}` : ""}
+            </span>
             <span className="text-muted-foreground tabular">{percent}%</span>
           </div>
           <Progress value={percent} />
@@ -302,9 +304,9 @@ function AnalysisQueryPage() {
           </div>
           {p.verifyNote && <p className="text-xs text-warning">{p.verifyNote}</p>}
           {p.verifyModel && (
-            <p className="text-xs text-muted-foreground tabular">
-              {tr("Second check with")} <span className="font-mono">{p.verifyModel}</span>: {p.verified ?? 0} {tr("confirmed")}, {p.verifyRejected ?? 0} {tr("rejected")}
-              {p.unverified ? `, ${p.unverified} ${tr("still waiting (Resume checks them)")}` : ""}
+            <p className="text-xs text-muted-foreground">
+              {tr("Second check with")} <span className="font-mono">{p.verifyModel}</span>
+              {p.unverified ? ` · ${p.unverified} ${tr("still waiting (Resume checks them)")}` : ""}
             </p>
           )}
           {(p.prefiltered ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.prefiltered} {tr("skipped by rules (promoters, helpers, short replies)")}</p>}
@@ -334,20 +336,22 @@ function AnalysisQueryPage() {
         </CardContent>
       </Card>
 
-      {focusRun && ranked.length > 0 && (
+      {focusRun && ranked.length + rejected.length > 0 && (
         <div className="mt-6 space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="mr-2 text-lg font-bold text-foreground">{tr("Results")}</h2>
-            <Badge variant="success"><Sparkles className="size-3" /> {visible.length} {tr("people")}</Badge>
-            <Badge variant="neutral">{visible.filter(inLeads).length} {tr("in Leads")}</Badge>
-            <Button size="sm" variant={onlyNew ? "default" : "outline"} onClick={() => { setOnlyNew(!onlyNew); setPage(0); }}>
+            <Button size="sm" variant={!attention && !onlyNew ? "default" : "outline"} onClick={() => { setAttention(false); setOnlyNew(false); setPage(0); }}>
+              <Sparkles /> {tr("Matches")} ({ranked.length})
+            </Button>
+            <Button size="sm" variant={onlyNew && !attention ? "default" : "outline"} title={tr("Matches first found in the last 24 hours")}
+              onClick={() => { setOnlyNew(true); setAttention(false); setPage(0); }}>
               {tr("New today (")}{newCount})
             </Button>
-            {flagged.length > 0 && (
-              <Button size="sm" variant={attention ? "default" : "outline"} onClick={() => { setAttention(!attention); setPage(0); }}>
-                {tr("Needs attention")} ({flagged.length})
-              </Button>
-            )}
+            <Button size="sm" variant={attention ? "default" : "outline"} onClick={() => { setAttention(true); setPage(0); }}>
+              {tr("Rejected by checks")} ({rejected.length})
+            </Button>
+            <Badge variant="neutral">{ranked.filter(inLeads).length} {tr("in Leads")}</Badge>
+            {onlyNew && !attention && <span className="text-xs text-muted-foreground">{tr("Matches first found in the last 24 hours")}</span>}
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Select value={sort} onValueChange={(v) => { setSort(v as typeof sort); setPage(0); }}>
                 <SelectTrigger className="w-[160px]" aria-label={tr("Sort results")}><SelectValue /></SelectTrigger>
@@ -361,6 +365,7 @@ function AnalysisQueryPage() {
               <Button asChild variant="link" size="sm"><Link to="/leads">{tr("View Leads →")}</Link></Button>
             </div>
           </div>
+          {pageItems.length === 0 && <p className="text-sm text-muted-foreground">{tr("Nobody in this list.")}</p>}
           <div className="grid gap-3 md:grid-cols-2">
             {pageItems.map((m) => {
               const added = inLeads(m);
@@ -378,10 +383,15 @@ function AnalysisQueryPage() {
                         <Badge variant="accent" className="tabular">{m.score}%</Badge>
                       </div>
                     </div>
-                    {m.audit && (
+                    {m.rejectedBy && (
                       <p className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-foreground" role="status">
-                        <strong>{tr("Wrong lead (auto-audit)")}</strong> — {m.audit.reason}
+                        <strong>
+                          {m.rejectedBy === "you" ? tr("Rejected by you") : m.rejectedBy === "audit" ? tr("Rejected by the audit") : tr("Rejected by the second check")}
+                        </strong>
                       </p>
+                    )}
+                    {m.who && (
+                      <p className="text-xs text-muted-foreground">{tr("Role:")} {m.who}</p>
                     )}
                     <p className="text-sm text-foreground">{m.reason}</p>
                     <div>
@@ -439,16 +449,16 @@ function AnalysisQueryPage() {
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5">
                         <Button size="sm" variant={labels[m.personKey] === "yes" ? "default" : "outline"} aria-label={tr("Good lead")}
-                          onClick={() => void decide(m, labels[m.personKey] === "yes" ? "" : "yes")}>
-                          <ThumbsUp /> {tr("Good")}
+                          onClick={() => void decide(m, labels[m.personKey] === "yes" && !m.rejectedBy ? "" : "yes")}>
+                          <ThumbsUp /> {m.rejectedBy ? tr("This is a good lead") : tr("Good")}
                         </Button>
                         <Button size="sm" variant="outline" aria-label={tr("Not a lead")} onClick={() => void decide(m, "no")}>
                           <ThumbsDown /> {tr("Not a lead")}
                         </Button>
                         {added ? (
                           <Badge variant="success"><CheckCircle2 className="size-3" /> {tr("In Leads")}</Badge>
-                        ) : (
-                          <Button size="sm" disabled={!!m.audit} onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> {tr("Add to Leads")}</Button>
+                        ) : m.rejectedBy ? null : (
+                          <Button size="sm" onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> {tr("Add to Leads")}</Button>
                         )}
                       </div>
                     </div>
@@ -469,7 +479,7 @@ function AnalysisQueryPage() {
         </div>
       )}
 
-      {!live && ranked.length === 0 && (
+      {!live && ranked.length === 0 && rejected.length === 0 && (
         <div className="mt-6">
           <EmptyState title={tr("No matching person found yet")}>{tr("Resume, or write the query a bit broader and run a new analysis.")}</EmptyState>
         </div>

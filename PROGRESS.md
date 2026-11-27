@@ -212,3 +212,33 @@ Kept:
 - With review ON the goodbye also waits for your approval; discarding it still closes the chat.
 - A message you type yourself in a running chat is still sent, also for a flagged person; first messages to flagged people are refused.
 - Not tested on real Facebook (fake world only). Round 4 item A4 (real thread inspection) is still open.
+
+---
+
+# ROUND 6 (checklist) - no wrong message, one verdict per person, clear results
+- [x] A1 The old first-message template and "Self-introduction" are removed (types, defaults, saved browser scripts, agent fallback, installer seed). `send_gate.py` names the old phrases only to refuse them.
+- [x] A2 No template / fallback: a first message is the AI's (this person, prompt fm6, validator) or your own edit. Otherwise the chat stays "Not started" / "Preparing message"; no stated need = flagged. It is NOT sent by itself when ready: you press Send again.
+- [x] A3 Message text and audit reason are separate fields; stored rows holding a reason / template as message are migrated (app on load, agent at start).
+- [x] A4 Pre-send gate, before the browser opens and again before typing: shown text, no template / audit reason, AI-for-this-person or hand-edited, own need and language, no link, not sent before. Fail = "Needs your review" with the reason.
+- [x] A5 Non-English words are paraphrased, never pasted; "your post" / "your comment" must be right.
+- [x] A6 Stop all chatting takes every unsent queued message back and empties the saved queue; Resume sends nothing old (waiting reply drafts and approved comments need approval again). Cancel button on queued messages. A message already being typed may still go out.
+- [x] A6 Real database cleaned (backup `agent/leadhunter.db.bak-before-round6`): queue was empty; 2 chats with unsent old-template text cancelled; 63 sent / received messages unchanged.
+- [x] B8 The initiate check uses the stored analysis verdict; re-judged only when the text or prompt version changed, with the same two stages. Judging is temperature 0 with a fixed seed.
+- [x] B9 The author of a question post is never a "helper" (asked once more, then treated as seeker; relevance still decides). Bare agreement ("I do too") states no need.
+- [x] B10 "Good lead" / "Not a lead" are saved as a manual override with time; never re-audited or re-flagged.
+- [x] B11 The audit never edits or deletes messages of a chat that has messages.
+- [x] C12/13 One summary "N matches, M rejected by the checks" in record, list and filters; "Matches", "New today" (found in last 24 h), "Rejected by checks" with role, reason and both buttons.
+- [x] D14/15 pytest 419, vitest 225, tsc, build, smoke round6 (12), round3 (28), round4 (13), round5 (17). Nothing sent, real Facebook untouched, chatting stayed stopped.
+
+## Round 6 measurements (real local models)
+- Regression cases 6/6 (qwen2.5:3b + llama3.1:8b).
+- Gold set, stage 1 only: recall 2/5 = 40% (Round 5: 20%), precision 2/2 = 100%, 0 bad leads accepted. The 3 missed are old "good" labels the rules reject on purpose (promoter, bare "Yes", helper).
+- Writing model llama3.1:8b on the Sidra / Veneta / Mehrou texts: all three gave an English paraphrase (12-70 s each).
+
+## Round 6 decisions / limits
+- "Good lead" stops flags for that person everywhere; a new analysis still judges relevance for its own query. "Not a lead" removes the person from every query. Older per-query labels were not turned into overrides; only Sidra's "good lead" was.
+- Two old audit flags contradicted a newer analysis and were lifted (Ben Jack Wicker, "خاموش زندگی اور محبت"). Ben Jack Wicker's "I do too and I'm close" is a weak match: press "Not a lead" if you agree.
+- The judge prompt version stays v6, so existing good verdicts are kept.
+- Sent history (including old template messages already sent) is kept.
+- Fixed a Round 5 bug: the pattern that hides bare web addresses in your script was broken.
+- Not tested on real Facebook. Round 4 item A4 (real thread inspection) is still open.

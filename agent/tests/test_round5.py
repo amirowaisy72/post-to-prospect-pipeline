@@ -242,7 +242,8 @@ def test_audit_flags_stops_and_learns_without_deleting(monkeypatch):
     assert db.get_reply("t-helper") is None
     assert len(db.list_chat_messages("t-helper")) == before  # nothing deleted
     assert F.get(db, ACC, CRIT)["labels"]["id:600002"] == "no"
-    assert eng.run_view(db, "r1")["matches"][0]["audit"]["reason"]
+    view = eng.run_view(db, "r1")
+    assert view["matches"] == [] and view["rejected"][0]["rejectedBy"] == "audit"
     assert audit.flag_for(db, url(600002)) and not audit.flag_for(db, url(600003))
     assert audit.enqueue(db, audit.collect(db)) == 0  # not judged twice
     assert audit.dismiss(db, "id:600002")
@@ -264,7 +265,7 @@ def test_flagged_person_gets_no_automatic_message(monkeypatch):
     assert r.json()["queued"] == 0 and "Wrong lead" in r.json()["rejected"][0]["reason"]
     assert client.post("/chat/retry", json={"threadId": "t-x"}).status_code in (409, 404)
     first = client.post("/chat/first-message", json={"name": "Wrong One", "quote": "I need help", "profileUrl": url(700001)}).json()
-    assert first["text"] == "" and first["noNeed"]
+    assert first["text"] == "" and first["refused"]
     assert client.get("/chat/threads").json()["threads"][0]["audit"]["reason"] == "helper"
     db.enqueue_reply("t-x", ["how much?"], "how much?")
     chat.set_watch({"accountId": ACC, "threads": [{"threadId": "t-x"}], "script": {}, "dailyCap": 45})

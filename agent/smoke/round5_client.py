@@ -86,7 +86,7 @@ try:
     row = next(p for p in api("GET", "/audit").json()["people"] if p["name"] == bad["name"])
     check(row["claimOk"] is False, "audit: the stored quote was someone else's")
     r = api("POST", "/chat/start-batch", json={"items": [{"accountId": "acc-1", "threadId": "t-bad", "messageId": "m-bad",
-            "profileUrl": bad["url"], "profileName": bad["name"], "firstMessage": "Hi!", "dailyCap": 45}]}).json()
+            "profileUrl": bad["url"], "profileName": bad["name"], "origin": "hand", "firstMessage": "Hi!", "dailyCap": 45}]}).json()
     check(r["queued"] == 0 and "Wrong lead" in r["rejected"][0]["reason"], "a flagged lead is not messaged")
 
     # ---- replies: apology/provider, interested, unclear
@@ -94,7 +94,7 @@ try:
     for n, (name, uid) in enumerate(people.items(), 1):
         api("POST", "/chat/start-batch", json={"items": [{"accountId": "acc-1", "threadId": f"t5-{n}", "messageId": f"m5-{n}",
             "profileUrl": f"https://www.facebook.com/groups/1/user/{uid}/", "profileName": name, "sourceType": "comment",
-            "sourceText": "I need a tool", "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool. I can help.",
+            "sourceText": "I need a tool", "origin": "hand", "firstMessage": f"Hi {name.split()[0]}! I saw your comment about needing a tool. I can help.",
             "dailyCap": 45, "newChatCap": 12}]})
     wait(lambda: all(threads().get(n, {}).get("status") == "active" and threads()[n].get("messengerThreadUrl") for n in people),
          120, "first messages")

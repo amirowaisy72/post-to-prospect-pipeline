@@ -584,7 +584,8 @@ def _llm(cfg, prompt: str, max_tokens=None):
                         "format": "json",
                         "keep_alive": "30m",
                         "options": {
-                            "temperature": 0.1,
+                            "temperature": 0,  # the same text always gets the same verdict
+                            "seed": 7,
                             "num_ctx": cfg.get("num_ctx", 4096),
                             "num_thread": cfg.get("num_thread") or _cpu_threads(),
                             **({"num_predict": max_tokens} if max_tokens else {}),
@@ -872,6 +873,18 @@ def _reference(p, where):
     }
 
 
+HELPER_NOTE = (
+    "\nNOTE: the text above is this person's OWN post. A post is not an answer to anyone, so they are not a "
+    "helper because of it. Judge what they ask for in it."
+)
+
+
+def wrong_helper(v) -> bool:
+    """"Helper" is only possible for a text that answers someone else - never for the person's own question post."""
+    ref = v.get("reference") or {}
+    return v.get("who") == "helper" and v.get("where") == "post" and roles.text_role(ref.get("itemText") or v.get("quote") or "", "post") != "promo"
+
+
 def _judge(cfg, criteria, p, training=None, examples=""):
     prompt = _judge_prompt(criteria, p, training, examples)
     verr, first = "", None
@@ -886,6 +899,12 @@ def _judge(cfg, criteria, p, training=None, examples=""):
                 prompt = _judge_prompt(criteria, p, training, examples, context=False)
                 first = v
                 continue
+            if wrong_helper(v):
+                if attempt == 1:
+                    prompt = _judge_prompt(criteria, p, training, examples) + HELPER_NOTE
+                    first = v
+                    continue
+                v = _as_seeker(p, v)
             return v, ""
         # small models sometimes answer with garbage (e.g. repeat the prompt): ask once more
     return (first, "") if first is not None else (None, verr)
@@ -1013,6 +1032,15 @@ def _verdict(text, p, training=None):
     return _build_verdict(p, where, quote, who, solves, need, category, quote_ok, note), ""
 
 
+def _as_seeker(p, v):
+    """The author of a question is a seeker; relevance stays what the model said."""
+    where = next((i for i in p["items"] if i["kind"] == "post" and i["post_id"] == v.get("postId")), None) or p["items"][0]
+    solves = v.get("solves") or "no"
+    out = _build_verdict(p, where, v.get("quote") or own_substring(where["text"]), "seeker", solves,
+                         v.get("wanted_thing") or "", v.get("category") or "other", v.get("quote_verified", True))
+    return out
+
+
 def judge_person(cfg, vcfg, criteria, p, training=None):
     """The whole two-stage decision for ONE person -> (verdict, error). Used by the audit
     and the gold tools; a run does the same steps in batches. ``vcfg`` None = no strong model."""
@@ -1068,6 +1096,7 @@ def _match_row(p, v):
         "lastActiveAt": p["last"],
         "activityCount": len(p["items"]),
         "verifiedBy": v.get("verifiedBy") or "",
+        "who": v.get("who") or "",
         "promptVersion": v.get("pv") or PROMPT_VERSION,
     }
 
@@ -1388,6 +1417,9 @@ def _worker(db, run_id, params):
                 ).fetchall():
                     known[r["person_key"]] = dict(r)
         fb = feedback_for(db, account, criteria)
+        import audit
+
+        manual = audit.overrides(db)
         found_at = {m["personKey"]: m.get("foundAt") for m in matches.values()}
 
         def add_match(p, v):
@@ -1398,6 +1430,7 @@ def _worker(db, run_id, params):
             except Exception:
                 pass
             matches[p["key"]] = row
+            audit.note_match(db, p["key"], criteria)  # one verdict per person: an old flag is lifted
 
         todo = {}
         pending: list = []  # (person, stage-1 verdict) waiting for the strong model
@@ -1406,7 +1439,7 @@ def _worker(db, run_id, params):
             if _is_trivial(p):
                 prog["trivial"] += 1
                 continue
-            if fb["labels"].get(key) == "no":  # the user rejected this person
+            if fb["labels"].get(key) == "no" or manual.get(key) == "not":  # the user rejected this person
                 matches.pop(key, None)
                 prog["reused"] += 1
                 continue
@@ -1738,15 +1771,79 @@ def _view(d, with_matches=True):
     return out
 
 
-def run_view(db, run_id):
+def split_results(db, row, matches):
+    """(matches, rejected) of one run - the ONE source for every count shown in the app.
+    rejected = candidates the second check refused, plus matches you (or an audit of the
+    same query) rejected. Your own decision always wins."""
+    import analysis_feedback as F
     import audit
 
+    manual = audit.overrides(db)
+    labels = F.get(db, row.get("account_id") or "", row.get("criteria") or "")["labels"]
+    flags = {
+        a["personKey"]: a for a in audit.listing(db)
+        if a["state"] == "flagged" and _same_query(a.get("criteria") or "", row.get("criteria") or "")
+    }
+    good, rejected, seen = [], [], set()
+
+    def refuse(m, by, reason=None):
+        rejected.append({**m, "rejectedBy": by, "reason": reason or m.get("reason") or ""})
+
+    def liked(key):
+        return manual.get(key) == "good" and labels.get(key) != "no"
+
+    for m in matches:
+        key = m.get("personKey")
+        seen.add(key)
+        if manual.get(key) == "not":
+            refuse(m, "you", "You marked this person as not a lead")
+        elif key in flags and manual.get(key) != "good":
+            refuse(m, "audit", flags[key]["reason"])
+        elif labels.get(key) == "no":
+            refuse(m, "you", "You marked this person as not a lead")
+        else:
+            good.append(m)
+    ch = row.get("crit_hash") or crit_hash(row.get("criteria") or "")
+    with db._connect() as conn:
+        rows = conn.execute(
+            "SELECT person_key, stage2 FROM analysis_people WHERE crit_hash=? AND stage2 IS NOT NULL", (ch,)
+        ).fetchall()
+    verdicts = {}
+    for r in rows:
+        try:
+            v = json.loads(r["stage2"])
+        except Exception:
+            continue
+        if v.get("candidate") and v.get("verified") is False:
+            verdicts[r["person_key"]] = v
+    todo = [k for k in verdicts if k not in seen]
+    if todo:
+        import analysis_index as X
+
+        sources = json.loads(row.get("scope") or "[]")
+        people = X.load_people(db, todo, sources, _own_name(db, row.get("account_id") or ""))
+        for key, p in people.items():
+            v = verdicts[key]
+            try:
+                m = _match_row(p, v)
+            except Exception:
+                continue
+            m["foundAt"] = v.get("at")
+            if liked(key) and labels.get(key) == "yes":
+                good.append({**m, "reason": "You marked this as a good lead"})
+            elif manual.get(key) == "not" or labels.get(key) == "no":
+                refuse(m, "you", "You marked this person as not a lead")
+            else:
+                refuse(m, "second-check")
+    return good, rejected
+
+
+def run_view(db, run_id):
     row = _get_row(db, run_id)
     if not row:
         return None
     out = _view(row)
     matches = out.get("matches") or []
-    flags = {a["personKey"]: a for a in audit.listing(db) if a["state"] == "flagged"}
     changed = 0
     for m in matches:
         try:
@@ -1755,10 +1852,8 @@ def run_view(db, run_id):
             pass
     if changed and row["status"] not in ("running", "stop-requested") and run_id not in _ACTIVE:
         _save_run(db, run_id, matches=matches)  # kept with the match from now on
-    for m in matches:  # shown in the app, never stored with the match
-        flag = flags.get(m.get("personKey"))
-        if flag:
-            m["audit"] = {"reason": flag["reason"]}
+    out["matches"], out["rejected"] = split_results(db, row, matches)
+    out["matchCount"], out["rejectedCount"] = len(out["matches"]), len(out["rejected"])
     return out
 
 
@@ -1768,7 +1863,14 @@ def list_runs(db, account_id=""):
             "SELECT * FROM analysis_runs WHERE account_id=? ORDER BY created_at DESC LIMIT 100",
             (account_id,),
         ).fetchall()
-    return [_view(dict(r), with_matches=False) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        v = _view(d, with_matches=False)
+        good, rejected = split_results(db, d, json.loads(d["matches"] or "[]"))
+        v["matchCount"], v["rejectedCount"] = len(good), len(rejected)
+        out.append(v)
+    return out
 
 
 _STOP = {

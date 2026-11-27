@@ -32,7 +32,10 @@ export interface ChatStartInput {
   sourceType: "comment" | "post";
   sourceText: string;
   firstMessage: string;
-  aiFirst?: boolean;
+  /** Who wrote it ("ai" with its prompt version, or "hand") and the text shown to you. */
+  origin?: "ai" | "hand" | "";
+  promptVersion?: string;
+  panelText?: string;
   script?: ChatScript;
   model?: string;
   ollamaUrl?: string;
@@ -126,7 +129,7 @@ export async function chatStart(
   }, 20000);
 }
 
-export type ChatStartItem = Omit<ChatStartInput, "aiFirst" | "script" | "model" | "ollamaUrl">;
+export type ChatStartItem = Omit<ChatStartInput, "script" | "model" | "ollamaUrl">;
 
 /** Queue many first messages at once. The agent sends them one at a
  * time with a human pause between two chats, inside the daily cap. */
@@ -162,7 +165,7 @@ export interface FirstMessageInput {
 export async function chatFirstMessage(
   agentUrl: string,
   input: FirstMessageInput,
-): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template" | "none"; error: string; promptVersion?: string; noNeed?: boolean }>> {
+): Promise<ChatResult<{ text: string; language: string; source: "ai" | "none"; error: string; promptVersion?: string; noNeed?: boolean; refused?: boolean; failed?: boolean; unavailable?: boolean }>> {
   return call(agentUrl, "/chat/first-message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -605,7 +608,7 @@ export const auditView = (agentUrl: string) =>
 export const auditLeads = (
   agentUrl: string,
   b: {
-    items: { profileUrl: string; name: string; accountId: string; claimedText: string; where: string }[];
+    items: { profileUrl: string; name: string; accountId: string; claimedText: string; where: string; criteria?: string }[];
     models: { analysisModel: string; verifyModel: string; writeModel: string; ollamaUrl: string };
   },
 ) => call<{ queued: number }>(agentUrl, "/audit/leads", jsonPost(b), 20000);
@@ -624,3 +627,6 @@ export interface AiRoles {
 export const aiRoles = (agentUrl: string, b: { analysisModel: string; verifyModel: string; writeModel: string; ollamaUrl: string }) =>
   call<AiRoles>(agentUrl, `/ai/roles?${new URLSearchParams(b).toString()}`, undefined, 15000);
 
+/** Cancel one queued, not yet sent message. */
+export const chatCancel = (agentUrl: string, threadId: string) =>
+  call<{ ok: boolean; detail: string }>(agentUrl, "/chat/cancel", jsonPost({ threadId }), 15000);

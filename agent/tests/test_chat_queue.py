@@ -76,9 +76,11 @@ def test_stop_clears_the_queue_and_nothing_is_sent():
     chat.request_stop()
     assert chat.start_queue_size() == 0
     for n in (1, 2, 3):
-        assert db.get_chat_thread(f"thread-{n}")["status"] == "failed"
-        assert db.list_chat_messages(f"thread-{n}")[0]["delivery"] == "failed"
+        # Round 6: Stop cancels what was never sent - the chat is "Not started" again
+        assert db.get_chat_thread(f"thread-{n}")["status"] == "not-started"
+        assert db.list_chat_messages(f"thread-{n}") == []
         assert chat.get_send_stage(f"msg-{n}")["stage"] == "failed"
+    assert db.queue_list() == []
 
 
 def test_forgetting_a_thread_removes_it_from_the_queue():
@@ -219,7 +221,8 @@ class TestQueueLoop:
         chat._STOP.set()  # stop pressed after queueing but before the loop got there
         main._start_queue_loop()
         assert calls == []
-        assert db.get_chat_thread("thread-2")["status"] == "failed"
+        assert db.get_chat_thread("thread-2")["status"] == "not-started"
+        assert db.queue_list() == []
 
 
 class TestBatchEndpoint:

@@ -69,24 +69,13 @@ describe("Inbox new chat delivery", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
   });
 
-  it("sends a fresh New chat's first message to the agent right away", async () => {
-    // Regression: the first message was created and the delivery
-    // hand-off ran in the same tick, before React re-rendered — the
-    // store's ref did not contain the message yet, so the send
-    // silently never happened and the message stayed a draft.
+  it("a New chat sends nothing: the AI writes the first message, you press Send", async () => {
     const fetchMock = vi.fn(async (url: string) => {
-      if (String(url).endsWith("/health")) {
-        return jsonResponse({ chat: { watching: false, threads: 0 } });
-      }
-      if (String(url).endsWith("/chat/threads")) {
-        return jsonResponse({ watching: false, threads: [] });
-      }
-      if (String(url).endsWith("/chat/start")) {
-        return jsonResponse({ threadId: "thread-1", status: "starting" }, 202);
-      }
-      if (String(url).endsWith("/chat/watch")) {
-        return jsonResponse({ watching: true, threads: 1 });
-      }
+      const u = String(url);
+      if (u.endsWith("/health")) return jsonResponse({ chat: { watching: false, threads: 0 } });
+      if (u.includes("/chat/threads")) return jsonResponse({ watching: false, threads: [] });
+      if (u.endsWith("/chat/first-message"))
+        return jsonResponse({ text: "Hi Sana! I can help you start. What have you tried?", language: "english", source: "ai", error: "", promptVersion: "fm6" });
       return jsonResponse({}, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -96,27 +85,15 @@ describe("Inbox new chat delivery", () => {
     fireEvent.change(await screen.findByLabelText("Profile link *"), {
       target: { value: "https://www.facebook.com/sana.mirza" },
     });
-    fireEvent.change(await screen.findByLabelText("Name *"), {
-      target: { value: "Sana Mirza" },
-    });
-    fireEvent.change(await screen.findByLabelText("Their comment *"), {
-      target: { value: "where do I start?" },
-    });
+    fireEvent.change(await screen.findByLabelText("Name *"), { target: { value: "Sana Mirza" } });
+    fireEvent.change(await screen.findByLabelText("Their comment *"), { target: { value: "where do I start?" } });
     fireEvent.click(await screen.findByRole("button", { name: /Start chat/ }));
 
-    // The hand-off marks the message Sending… while the agent works.
-    expect(await screen.findByText(/Sending to Messenger…/)).toBeInTheDocument();
-
     await waitFor(() => {
-      const start = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/chat/start"));
-      expect(start).toBeDefined();
+      const state = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!) as AppState;
+      expect(state.threads[0]!.status).toBe("not-started");
+      expect(state.leads[0]!.firstMessage).toBe("Hi Sana! I can help you start. What have you tried?");
     });
-    const [, startInit] = fetchMock.mock.calls.find(([url]) =>
-      String(url).endsWith("/chat/start"),
-    ) as unknown as [string, RequestInit];
-    const startBody = JSON.parse(String(startInit.body));
-    expect(startBody.profileUrl).toBe("https://www.facebook.com/sana.mirza");
-    expect(startBody.profileName).toBe("Sana Mirza");
-    expect(startBody.firstMessage).toContain("Sana");
+    expect(fetchMock.mock.calls.some(([u]) => /\/chat\/start(-batch)?$/.test(String(u)))).toBe(false);
   });
 });

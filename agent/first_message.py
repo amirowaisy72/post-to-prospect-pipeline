@@ -12,8 +12,8 @@ The owner's chatting script (Leads > Chat settings > "What to talk
 about": intro, tone, steps, rules) is followed here too. Hard safety
 rules live in safety.py and cannot be overridden by a script.
 
-If the local model is not available the caller gets a plain
-template message instead - a lead never ends up without a message.
+There is NO template and no fallback text: if the local model cannot
+write an acceptable message, there is no message (the app asks again).
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import safety
 
 # Bump when the prompt / validation changes: the app regenerates older,
 # not hand-edited opening messages just before a chat starts.
-PROMPT_VERSION = "fm5"
+PROMPT_VERSION = "fm6"
 
 _SCRIPT_LIMIT = 1500
 
@@ -52,22 +52,6 @@ def _trim(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def template_message(
-    name: str, where: str, quote: str, script: dict | None = None, language: str = "english"
-) -> str:
-    """Plain fallback opener (no model): refers to what they wrote."""
-    first = _first_name(name)
-    kind = _kind_word(where)
-    snippet = _trim(quote, 90)
-    if language == "chinese":
-        greet = f"你好{first}！" if first else "你好！"
-        return f"{greet}我看到了你的{'帖子' if kind == 'post' else '评论'}：“{snippet}”。如果你还需要帮助，我很乐意帮忙。"
-    greet = f"Hi {first}! " if first else "Hi! "
-    base = f"{greet}I read your {kind} where you said “{snippet}”."
-    intro = reply_brain.redact((script or {}).get("introduction") or "").strip()
-    return f"{base} {intro}".strip() if intro else f"{base} Would love to help if that is still on your mind."
-
-
 def build_prompt(
     name: str,
     where: str,
@@ -87,9 +71,10 @@ def build_prompt(
         example = "你好小明！我看到了你关于频道没有增长的评论。我可以帮你解决这个问题。你平时主要做什么类型的视频？"
     else:
         example = (
-            "Hi Sana! I saw your comment about needing a tool for AI videos. I can help you with that. "
+            f"Hi Sana! I saw your {kind} about needing a tool for AI videos. I can help you with that. "
             "What kind of videos do you want to make?"
         )
+    foreign = is_foreign(quote)
     lines = [
         "You are a helpful expert writing the FIRST Messenger message to a person who ASKED FOR HELP. "
         "Output the message text only.",
@@ -99,6 +84,13 @@ def build_prompt(
         "These words are the ONLY thing you know about them. Mention only the need stated there; "
         "never add a topic, a detail or a need that is not in those words.",
     ]
+    if foreign:
+        lines.append(
+            "Their words are NOT English. Do not copy or quote them: say their need in your own plain English "
+            "(for example 'why my video is not going viral' becomes 'why your video is not going viral')."
+        )
+    else:
+        lines.append("Do not put their sentence in quotation marks: say the need briefly in your own words.")
     # the post they answered is someone else's text: it is never shown to the writer
     # (that is how a first message once claimed something the person never wrote)
     intro = reply_brain.redact(script.get("introduction") or "").strip()
@@ -195,7 +187,45 @@ def offers_help(text: str) -> bool:
     return bool(_OFFER.search(text or ""))
 
 
-def acceptable(text: str, language: str = "english", has_script: bool = False) -> bool:
+# Roman Urdu / Hindi words that do not occur in English text.
+_ROMAN = frozenset(
+    "hai hain nahi nahin nhi kya kyun kyu kaise kese kar kr karo karein kren krne karne mera meri mere ap aap apka "
+    "rahi raha rahe rha rhi ho hota hoti hoga bata btao batao dein dain koi bhot bohot bahut mujhe mje chahiye "
+    "wajah sakti sakta liye liay lekin aur phir kaisay kon konsi kab yeh ye wo ka ki ke ko se pe pr mein men".split()
+)
+
+
+def _words(text: str) -> list:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def is_foreign(quote: str) -> bool:
+    """Their words are Roman Urdu / Hindi or another script (not English, not Chinese)."""
+    if _NON_LATIN.search(quote or ""):
+        return True
+    return sum(1 for w in _words(quote) if w in _ROMAN) >= 2
+
+
+def pastes_foreign(message: str, quote: str) -> bool:
+    """The message carries their non-English words instead of saying the need in its own language."""
+    if _NON_LATIN.search(message or ""):
+        return True
+    if not is_foreign(quote):
+        return False
+    m, q = _words(message), _words(quote)
+    if sum(1 for w in m if w in _ROMAN and w not in ("men", "se", "pe", "ho", "ye")) >= 2:
+        return True
+    joined = " " + " ".join(m) + " "
+    return any(" " + " ".join(q[i : i + 3]) + " " in joined for i in range(len(q) - 2))
+
+
+def wrong_kind(text: str, where: str) -> bool:
+    """Calls their post a comment, or the other way round: a false claim."""
+    other = "comment" if _kind_word(where) == "post" else "post"
+    return bool(re.search(rf"(?i)\byour\s+(recent\s+)?{other}\b", text or ""))
+
+
+def acceptable(text: str, language: str = "english", has_script: bool = False, quote: str = "", where: str = "") -> bool:
     """A usable opener: not empty, not absurdly short/long, no chat
     labels, right script for the language, never breaking a hard
     safety rule. Without an owner script it must also offer help (the
@@ -220,6 +250,12 @@ def acceptable(text: str, language: str = "english", has_script: bool = False) -
             return False
     elif _CJK.search(text):
         return False
+    if re.search(r"(?i)first\s+steps?\s+in\s+investing|where\s+you\s+said|\{\w+\}", text):
+        return False  # the retired template, or an unfilled placeholder
+    if where and wrong_kind(text, where):
+        return False
+    if quote and language == "english" and pastes_foreign(text, quote):
+        return False
     return has_script or offers_help(text)
 
 
@@ -236,8 +272,8 @@ def generate(
     topic: str = "",
     end_goal: str = "",
 ) -> dict:
-    """{'text', 'language', 'source': 'ai' | 'template', 'error',
-    'promptVersion'}. Never raises. Local model only."""
+    """{'text', 'language', 'source': 'ai' | 'none', 'error', 'promptVersion', 'noNeed'?,
+    'failed'?}. Never raises. Local model only. 'none' = there is NO message."""
     lang = detect_language(quote)
     if not roles.states_need(quote, "post" if (where or "").lower() == "post" else "comment"):
         return {
@@ -263,14 +299,16 @@ def generate(
             post=post,
         )
         text = _clean(text)
-        if err or acceptable(text, lang, has_script):
+        if err or acceptable(text, lang, has_script, quote, where):
             break
-    if err or not acceptable(text, lang, has_script):
+    if err or not acceptable(text, lang, has_script, quote, where):
         return {
-            "text": template_message(name, where, quote, script, lang),
+            "text": "",
             "language": lang,
-            "source": "template",
-            "error": err or "the local model gave an unusable answer",
+            "source": "none",
+            "failed": True,
+            "unavailable": bool(err),
+            "error": err or "The writing model gave no usable message - try again or type your own",
             "promptVersion": PROMPT_VERSION,
         }
     return {"text": text, "language": lang, "source": "ai", "error": "", "promptVersion": PROMPT_VERSION}

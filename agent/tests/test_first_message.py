@@ -84,15 +84,14 @@ def test_generate_retries_urdu_script_then_accepts():
     assert not fm._NON_LATIN.search(r["text"])
 
 
-def test_generate_falls_back_to_template_on_failure():
+def test_generate_has_no_template_fallback():
     r = fm.generate(
         "Sana Mirza", "comment", "where do I start investing?", SCRIPT,
         post=_fake_post([_Resp("boom", 500), _Resp("boom", 500)]),
     )
-    assert r["source"] == "template"
-    assert r["text"].startswith("Hi Sana!")
-    assert "where do I start investing?" in r["text"]
+    assert r["source"] == "none" and r["text"] == "" and r["failed"] and r["unavailable"]
     assert r["error"]
+    assert not hasattr(fm, "template_message")
 
 
 def test_generate_rejects_chat_labels():
@@ -100,7 +99,7 @@ def test_generate_rejects_chat_labels():
         "Sana", "comment", "where do I start?", SCRIPT,
         post=_fake_post(["Me: hello there Sana, nice to meet you today", "Person: hi hi hi hi hi hi hi"]),
     )
-    assert r["source"] == "template"
+    assert r["source"] == "none" and r["text"] == ""
 
 
 def test_resolve_model_never_cloud():
@@ -158,11 +157,10 @@ def test_prompt_makes_the_writer_the_helper():
         assert "in English" in p
 
 
-def test_bad_model_answer_is_retried_then_replaced_by_a_safe_template():
+def test_bad_model_answer_is_retried_then_there_is_no_message():
     r = fm.generate("Ashik Ali", "comment", "Video viral nahi ho rahi please guide kar de", SCRIPT,
                     post=_fake_post([BAD_EXAMPLE, BAD_EXAMPLE]))
-    assert r["source"] == "template"
-    assert not fm.seeks_advice(r["text"])
+    assert r["source"] == "none" and r["text"] == "" and not r["unavailable"]
 
 
 def test_three_kinds_of_leads_get_help_offers_in_their_language():
@@ -177,7 +175,8 @@ def test_three_kinds_of_leads_get_help_offers_in_their_language():
                "你好小红！我看到了你想通过YouTube赚钱的帖子。我可以帮你开始。你现在想做什么类型的视频？"),
     }
     for quote, reply in answers.values():
-        r = fm.generate("Person One", "comment", quote, SCRIPT, post=_fake_post([reply]))
+        where = "post" if "your post" in reply else "comment"  # it must name the right one
+        r = fm.generate("Person One", where, quote, SCRIPT, post=_fake_post([reply]))
         assert r["source"] == "ai"
         assert fm.offers_help(r["text"]) and not fm.seeks_advice(r["text"])
         assert r["language"] == fm.detect_language(quote)

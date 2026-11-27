@@ -14,7 +14,7 @@ import type { AppState } from "@/lib/types";
   undefined;
 
 const STORAGE_KEY = "leadhunter:v2";
-const FIRST_TEXT = `Hi Zainab! I read your comment where you said "I'm new in Stock Market and Trading."`;
+const FIRST_TEXT = "Hi Zainab! I saw you are new to trading. I can help with that. What have you tried?";
 
 /** One account + one active thread whose first message never left the
  * app (created while the agent was down) — the user's live case. */

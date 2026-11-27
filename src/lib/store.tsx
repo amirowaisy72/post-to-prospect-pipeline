@@ -28,6 +28,7 @@ import {
   chatForget,
   chatInstructions,
   auditDismiss,
+  chatCancel,
   auditLeads,
   auditView,
   draftApprove,
@@ -115,7 +116,7 @@ interface StoreValue {
   startChats: (
     threadIds: string[],
     way: "messenger" | "comment",
-  ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; error?: string }>;
+  ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }>;
   /** Round 3: reach a Problem chat through a comment instead (the group must be Joined). */
   reachViaComment: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
   /** Live per-chat info from the agent (not saved): timeline, comment flow, link recovery. */
@@ -151,7 +152,7 @@ interface StoreValue {
     sourceText: string;
     sourceUrl: string;
     shortlistNote: string;
-  }) => { thread: ChatThread; firstMessageId: string; state: AppState } | null;
+  }) => { thread: ChatThread } | null;
   /** Append a message to a thread (agent draft or a pasted candidate reply). */
   addChatMessage: (threadId: string, role: "agent" | "candidate", text: string) => boolean;
   setThreadStatus: (threadId: string, status: ChatThreadStatus) => void;
@@ -189,6 +190,8 @@ interface StoreValue {
   discardDraft: (threadId: string) => Promise<boolean>;
   /** "This is a good lead": lift the audit flag. */
   dismissAudit: (profileUrl: string) => Promise<boolean>;
+  /** Cancel a queued, not yet sent message. */
+  cancelQueued: (threadId: string) => Promise<boolean>;
   /** The audit running on the agent (null = nothing running). */
   auditProgress: AuditProgress | null;
   /** "Stop all chatting" is on (kept by the agent across restarts). */
@@ -234,7 +237,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const firstTemplates = useRef<Record<string, string>>({});
   const [replyQueue, setReplyQueue] = useState<
     Record<string, { state: string; waitingSince: string | null }>
   >({});
@@ -337,8 +339,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           agentDown = true; // leave it pending, try again later
           break;
         }
-        if (r.value.noNeed || r.value.source === "none") {
-          setState((prev) => svc.setNoFirstMessage(prev, lead.id, r.value.error));
+        if (r.value.noNeed || r.value.refused) {
+          setState((prev) =>
+            svc.setNoFirstMessage(prev, lead.id, r.value.refused ? "The checks do not allow a message to this person" : r.value.error),
+          );
+          continue;
+        }
+        if (r.value.source !== "ai" || !r.value.text) {
+          if (r.value.unavailable) {
+            agentDown = true; // the model does not answer: stays "Preparing", tried again later
+            break;
+          }
+          setState((prev) => svc.setFirstMessageFailed(prev, lead.id, r.value.error));
           continue;
         }
         setState((prev) =>
@@ -346,9 +358,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             prev,
             lead.id,
             r.value.text,
-            r.value.source === "ai" ? "ready" : "fallback",
+            "ready",
             true,
-            r.value.source === "ai" && r.value.promptVersion ? { version: r.value.promptVersion } : {},
+            r.value.promptVersion ? { version: r.value.promptVersion } : {},
           ),
         );
       }
@@ -388,7 +400,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const accounts = arrays<AppState["accounts"][number]>(s.accounts);
       const pick = (id: unknown) =>
         typeof id === "string" && accounts.some((a) => a.id === id) ? id : "";
-      setState({
+      setState(svc.cleanOldTexts({
         ...seed,
         ...s,
         accounts,
@@ -412,7 +424,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pick(s.activeAccountId) || pick(s.defaultAccountId) || accounts[0]?.id || "",
         defaultAccountId: pick(s.defaultAccountId) || accounts[0]?.id || "",
         settings: svc.mergeSettings(createDefaultSettings(), s.settings),
-      });
+      }));
       return true;
     };
     // First-run data seed (installer): public/seed.json, served at
@@ -488,18 +500,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         .messagesForThread(s, thread.id)
         .find((m) => m.id === messageId);
       if (!message) return false;
-      const aiFirstNow =
-        message.role === "agent" &&
-        svc.messagesForThread(s, thread.id).filter((m) => m.role === "agent").length <= 1;
-      if (aiFirstNow) {
-        firstTemplates.current[messageId] = firstTemplates.current[messageId] ?? message.text;
-        setState((prev) => ({
-          ...prev,
-          chatMessages: prev.chatMessages.map((m) =>
-            m.id === messageId ? { ...m, text: "The AI is writing the first message…" } : m,
-          ),
-        }));
-      }
       const r = await chatStart(s.settings.agentUrl, {
         accountId: thread.accountId,
         threadId: thread.id,
@@ -508,8 +508,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         profileName: thread.profileName,
         sourceType: thread.sourceType,
         sourceText: thread.sourceText,
-        firstMessage: firstTemplates.current[messageId] ?? message.text,
-        aiFirst: svc.messagesForThread(s, thread.id).filter((m) => m.role === "agent").length <= 1,
+        firstMessage: message.text,
+        panelText: message.text,
+        origin: message.origin ?? "",
+        promptVersion: message.promptVersion ?? "",
         script: s.chatScript,
         // Chat AI is always the local model (Ollama), never a cloud one.
         model: s.settings.provider === "ollama" ? s.settings.model : "",
@@ -520,15 +522,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       });
       if (!r.ok) {
         toast.error(tr("Messenger send failed: {error}", { error: r.error }));
-        const original = firstTemplates.current[messageId];
-        if (original) {
-          setState((prev) => ({
-            ...prev,
-            chatMessages: prev.chatMessages.map((m) =>
-              m.id === messageId ? { ...m, text: original } : m,
-            ),
-          }));
-        }
         return false;
       }
       const marked = svc.markMessageDelivery(
@@ -537,18 +530,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         "pending-messenger",
       );
       if (marked.ok) setState(marked.value);
-      const isAiFirst =
-        message.role === "agent" &&
-        svc.messagesForThread(s, thread.id).filter((m) => m.role === "agent").length <= 1;
-      if (Boolean(isAiFirst) && Boolean(0)) {
-        firstTemplates.current[messageId] = firstTemplates.current[messageId] ?? message.text;
-        setState((prev) => ({
-          ...prev,
-          chatMessages: prev.chatMessages.map((m) =>
-            m.id === messageId ? { ...m, text: "The AI is writing the first message…" } : m,
-          ),
-        }));
-      }
       return true;
     };
     return {
@@ -636,23 +617,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // An opening message written by an older prompt (and not edited by you) is
           // rewritten NOW with the current prompt, just before sending.
           const stale = svc.markStaleFirstMessages(s0, accountId, leadIdsOf(s0));
-          if (stale.count > 0) {
-            toast(tr("Refreshing {n} opening message(s) with the latest prompt…", { n: stale.count }));
-            stateRef.current = stale.state;
-            setState(stale.state);
-            await writeFirstMessages();
-            const waitingFor = new Set(stale.ids);
-            for (
-              let i = 0;
-              i < 60 &&
-              stateRef.current.leads.some((l) => waitingFor.has(l.id) && l.firstMessageState === "pending");
-              i++
-            )
-              await new Promise((res) => window.setTimeout(res, 50));
+          const made = svc.startNotStartedChats(stale.state, ids, "messenger", newId, nowIso());
+          if (made.preparing > 0) {
+            toast(tr("{n} first message(s) are being prepared. Press Send again when they are ready.", { n: made.preparing }));
           }
-          const fresh = stateRef.current;
-          const made = svc.startNotStartedChats(fresh, ids, "messenger", newId, nowIso());
-          if (made.started.length === 0) return none;
+          if (made.started.length === 0) {
+            stateRef.current = made.state;
+            setState(made.state);
+            window.setTimeout(() => void writeFirstMessages(), 0);
+            return { ...none, preparing: made.preparing };
+          }
+          if (made.preparing > 0) window.setTimeout(() => void writeFirstMessages(), 0);
           stateRef.current = made.state;
           setState(made.state);
           const r = await chatStartBatch(
@@ -665,7 +640,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               profileName: thread.profileName,
               sourceType: thread.sourceType,
               sourceText: thread.sourceText,
-              firstMessage: made.state.chatMessages.find((m) => m.id === messageId)?.text ?? "",
+              ...(() => {
+                const m = made.state.chatMessages.find((x) => x.id === messageId);
+                return {
+                  firstMessage: m?.text ?? "",
+                  panelText: m?.text ?? "",
+                  origin: m?.origin ?? ("" as const),
+                  promptVersion: m?.promptVersion ?? "",
+                };
+              })(),
               topic: thread.topic ?? "",
               endGoal: thread.endGoal ?? "",
               dailyCap: cap,
@@ -683,7 +666,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             return { ...none, error: r.error };
           }
           const rejected = new Set(r.value.rejected.map((x) => x.threadId));
-          if (rejected.size > 0) revert(rejected);
+          if (rejected.size > 0) {
+            revert(rejected);
+            const why = new Map(r.value.rejected.map((x) => [x.threadId, x.reason]));
+            setState((prev) => ({
+              ...prev,
+              threads: prev.threads.map((t) => (why.has(t.id) ? { ...t, hold: why.get(t.id)! } : t)),
+            }));
+          }
           void value.sendChatWatch();
           return { ...none, queued: r.value.queued, rejected: rejected.size };
         }
@@ -836,21 +826,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           toast.error(tr("Create an account first — chats belong to an account"));
           return null;
         }
-        const firstMessageId = newId("msg");
-        const r = svc.createChatThread(
-          s,
-          { ...input, id: newId("thread") },
-          accountId,
-          firstMessageId,
-          nowIso(),
-        );
+        const { firstMessageText: _text, ...rest } = input as typeof input & { firstMessageText?: string };
+        const r = svc.createChatThread(s, { ...rest, id: newId("thread") }, accountId, newId("msg"), nowIso());
         if (!r.ok) {
           toast.error(tr(r.error));
           return null;
         }
-        setState(r.value.state);
-        toast.success(tr("Chat started with {name}", { name: r.value.thread.profileName }));
-        return { thread: r.value.thread, firstMessageId, state: r.value.state };
+        let next = r.value.state;
+        if (!svc.leadForThread(next, r.value.thread)) {
+          const t = r.value.thread;
+          next = {
+            ...next,
+            leads: [
+              ...next.leads,
+              {
+                id: newId("lead"), name: t.profileName, profileUrl: t.profileUrl, priority: "other", reason: "Added by you",
+                quotedComment: t.sourceText, sourcePostId: "", sourcePostUrl: t.sourceUrl, accountId, status: "new",
+                quoteWhere: t.sourceType, firstMessageState: "pending",
+              },
+            ],
+          };
+        }
+        stateRef.current = next;
+        setState(next);
+        toast.success(tr("Chat created — the first message is being prepared. Nothing is sent yet."));
+        return { thread: r.value.thread };
       },
       addChatMessage: (threadId, role, text) => {
         const r = svc.addChatMessage(stateRef.current, {
@@ -1043,6 +1043,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         chatStoppedRef.current = true;
         setChatStopped(true);
+        setState((prev) => svc.cancelUnsent(prev));
         toast.success(tr("All chatting stopped"));
         return true;
       },
@@ -1073,6 +1074,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         await syncAudit();
         toast.success(tr("Marked as a good lead"));
+        return true;
+      },
+      cancelQueued: async (threadId) => {
+        const r = await chatCancel(stateRef.current.settings.agentUrl, threadId);
+        if (!r.ok) {
+          toast.error(tr("Could not cancel: {error}", { error: r.error }));
+          return false;
+        }
+        setState((prev) => svc.cancelUnsent(prev, threadId));
+        toast.success(tr("Cancelled — nothing was sent"));
         return true;
       },
       auditProgress,
@@ -1120,10 +1131,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
   }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped, auditProgress, syncAudit]);
 
-  // After a reload: finish any opening messages still pending.
+  // Any lead waiting for its opening message (new, reloaded, or a flag just lifted) gets one.
+  const pendingKey = state.leads.filter((l) => l.firstMessageState === "pending").map((l) => l.id).join(",");
   useEffect(() => {
     if (hydrated) void writeFirstMessages();
-  }, [hydrated, writeFirstMessages]);
+  }, [hydrated, pendingKey, writeFirstMessages]);
 
   const activeKey = state.threads
     .filter((t) => t.status === "active")

@@ -311,6 +311,7 @@ def init_db(path=None) -> Path:
             ("verify_tries", "INTEGER NOT NULL DEFAULT 0"),
             ("verify_checked_at", "TEXT"),
             ("outcome", "TEXT NOT NULL DEFAULT ''"),
+            ("hold_reason", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
@@ -725,6 +726,7 @@ def set_chat_thread(thread_id, **fields):
         "verify_tries",
         "verify_checked_at",
         "outcome",
+        "hold_reason",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -1122,6 +1124,16 @@ def hold_ready_replies() -> None:
             "UPDATE chat_reply_queue SET state='review', reason='Review replies before sending is ON' "
             "WHERE state='ready' AND reason != 'approved' AND attempts = 0"
         )
+
+
+def hold_all_replies() -> None:
+    """Stop all chatting: nothing that was waiting to go out may go out after Resume by itself."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE chat_reply_queue SET state='review', reason='Chatting was stopped - approve it again' "
+            "WHERE state='ready'"
+        )
+        conn.execute("UPDATE comment_actions SET state='review', review=1 WHERE state='approved'")
 
 
 def resolved_event_ids(thread_row, events, messages) -> set:

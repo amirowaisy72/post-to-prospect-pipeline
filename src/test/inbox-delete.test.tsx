@@ -14,7 +14,7 @@ import type { AppState } from "@/lib/types";
   undefined;
 
 const STORAGE_KEY = "leadhunter:v2";
-const ZAINAB_FIRST = `Hi Zainab! I read your comment where you said "I'm new in Stock Market and Trading."`;
+const ZAINAB_FIRST = "Hi Zainab! I saw you are new to trading. I can help with that. What have you tried?";
 const ZAINAB_REPLY = "Hello, I am interested!";
 const OWN_TEXT = "Hi Zainab, this is Amir — happy to answer any question first.";
 
@@ -83,7 +83,7 @@ function seedState(): AppState {
         id: "msg-3",
         threadId: "thread-2",
         role: "agent",
-        text: "Hi Sana! I read your comment about starting.",
+        text: "Hi Sana! I saw you want to start. I can help with that.",
         createdAt: "2026-11-13T02:20:00.000Z",
         delivery: "in-app",
       },
@@ -195,7 +195,7 @@ describe("Inbox chat deletion", () => {
     });
     expect(screen.getByText("Sana Mirza")).toBeInTheDocument();
     // The row preview shows the last message ("You: Hi Sana!…").
-    expect(screen.getByText(/Hi Sana! I read your comment about starting/)).toBeInTheDocument();
+    expect(screen.getByText(/Hi Sana! I saw you want to start/)).toBeInTheDocument();
   });
 
   it("still deletes locally when the agent is down", async () => {

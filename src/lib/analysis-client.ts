@@ -85,8 +85,10 @@ export interface AnalysisMatch {
   foundAt?: string;
   /** The strong model that confirmed this match ('' = analysis model only). */
   verifiedBy?: string;
-  /** "Wrong lead (auto-audit)". */
-  audit?: { reason: string };
+  /** seeker / helper / provider / chatter. */
+  who?: string;
+  /** Rejected cards: who said no. */
+  rejectedBy?: "second-check" | "audit" | "you";
 }
 
 export type RunStatus = "running" | "stop-requested" | "done" | "stopped" | "failed";
@@ -105,6 +107,7 @@ export interface AnalysisSummary {
   progress: AnalysisProgress;
   error: string | null;
   matchCount: number;
+  rejectedCount?: number;
   live: boolean;
   /** only on overlap results */
   similarity?: number;
@@ -112,6 +115,8 @@ export interface AnalysisSummary {
 }
 
 export interface AnalysisRun extends AnalysisSummary {
+  /** Refused by the second check, an audit of this query, or you. */
+  rejected?: AnalysisMatch[];
   matches: AnalysisMatch[];
 }
 

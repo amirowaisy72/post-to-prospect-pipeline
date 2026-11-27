@@ -386,7 +386,7 @@ GOOD = "Hi Sana! I saw your comment about needing a tool for AI videos. I can he
 
 
 def test_prompt_version_was_bumped_and_prompt_forbids_feelings():
-    assert first_message.PROMPT_VERSION == "fm5"
+    assert first_message.PROMPT_VERSION == "fm6"
     prompt = first_message.build_prompt("Sana Mirza", "comment", "I need a tool for AI videos")
     assert "NEED" in prompt and "feelings" in prompt.lower()
 
@@ -399,13 +399,13 @@ def test_opener_that_guesses_feelings_is_rejected_and_a_need_only_opener_passes(
     assert first_message.acceptable(GOOD)
 
 
-def test_model_answer_with_feelings_falls_back_to_the_template(monkeypatch):
+def test_model_answer_with_feelings_is_never_used(monkeypatch):
     monkeypatch.setattr(first_message.local_llm, "generate", lambda *a, **k: (BAD, ""))
     res = first_message.generate("Sana Mirza", "comment", "I need a tool for AI videos")
-    assert res["source"] == "template" and "feeling" not in res["text"].lower()
+    assert res["source"] == "none" and res["text"] == ""
     monkeypatch.setattr(first_message.local_llm, "generate", lambda *a, **k: (GOOD, ""))
     res = first_message.generate("Sana Mirza", "comment", "I need a tool for AI videos")
-    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm5"
+    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm6"
 
 
 # ---------------------------------------------------------------- link / WhatsApp only in Messenger
