@@ -93,9 +93,6 @@ def build_prompt(
         lines.append("Do not put their sentence in quotation marks: say the need briefly in your own words.")
     # the post they answered is someone else's text: it is never shown to the writer
     # (that is how a first message once claimed something the person never wrote)
-    intro = reply_brain.redact(script.get("introduction") or "").strip()
-    if intro:
-        lines.append(f"About me (use only if short): {_trim(intro, 160)}")
     tone = (script.get("tone") or "").strip()
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")

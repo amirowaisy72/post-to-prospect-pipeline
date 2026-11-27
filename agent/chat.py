@@ -227,7 +227,6 @@ def build_draft_prompt(
         "",
         f"The person ({profile_name}) was shortlisted from this "
         f"{source_type}: \u201c{_short(source_text, 240)}\u201d.",
-        f"Introduction used: {_short(script.get('introduction', '') if link_ok else reply_brain.redact(script.get('introduction', '')), 200)}",
         "",
         "Conversation so far:",
         history_text,

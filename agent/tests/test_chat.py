@@ -33,8 +33,6 @@ THREAD_URL = "https://www.facebook.com/messages/t/12345"
 OTHER_URL = "https://www.facebook.com/messages/t/99999"
 ACCOUNT_ID = "acc-1"
 SCRIPT = {
-    "firstMessageTemplate": "Hi {name}! I read your {sourceKind}.",
-    "introduction": "I help people take first steps in investing.",
     "tone": "Warm, short, no pressure.",
     "rules": "Never promise profit. Say 'we', not 'I'.",
     "goal": "Push them to a short call.",
