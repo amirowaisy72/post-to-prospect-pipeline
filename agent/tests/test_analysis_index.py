@@ -154,8 +154,8 @@ def test_worker_judges_best_first_and_stops_at_target(monkeypatch):
     def fake_llm(cfg, prompt, *a):
         if '"terms"' in prompt:
             return json.dumps({"terms": ["guide", "monetize"]}), ""
-        if "THIS PERSON'S WORDS" in prompt:
-            words = prompt.split("THIS PERSON'S WORDS:")[1]
+        if "THIS PERSON'S OWN TEXTS" in prompt:
+            words = prompt.split("THIS PERSON'S OWN TEXTS:")[1].split("CONTEXT (written")[0]
             judged.append(words)
             # only the person's OWN text counts (dossier lines start with a [..] header)
             own = " ".join(l.split("] ", 1)[-1] for l in words.splitlines())
@@ -195,5 +195,6 @@ def test_worker_judges_best_first_and_stops_at_target(monkeypatch):
     v2 = eng.run_view(db, run2)
     assert v2["status"] == "done"
     assert v2["progress"]["reused"] >= 1
-    assert {m["name"] for m in v2["matches"]} == {"Sidra M", "New Guy", "Irshad A"}
+    # Irshad only ANSWERED Sidra ("slow slow grow hota he"): a helper is never a match
+    assert {m["name"] for m in v2["matches"]} == {"Sidra M", "New Guy"}
     assert all(m["foundAt"] for m in v2["matches"])

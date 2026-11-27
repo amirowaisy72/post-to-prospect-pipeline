@@ -186,7 +186,10 @@ CREATE TABLE IF NOT EXISTS chat_reply_queue (
     draft TEXT NOT NULL DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1,      -- bumps when newer messages arrive
     attempts INTEGER NOT NULL DEFAULT 0,
-    retry_after TEXT NOT NULL DEFAULT ''
+    retry_after TEXT NOT NULL DEFAULT '',
+    intent TEXT NOT NULL DEFAULT '',         -- what their last message means (reply_brain)
+    reason TEXT NOT NULL DEFAULT '',         -- why it waits for your review
+    after_send TEXT NOT NULL DEFAULT ''      -- 'close' = the chat is done once this went out
 );
 CREATE TABLE IF NOT EXISTS chat_messages (
     id TEXT PRIMARY KEY,
@@ -307,6 +310,7 @@ def init_db(path=None) -> Path:
             ("unverified", "INTEGER NOT NULL DEFAULT 0"),
             ("verify_tries", "INTEGER NOT NULL DEFAULT 0"),
             ("verify_checked_at", "TEXT"),
+            ("outcome", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
@@ -325,6 +329,10 @@ def init_db(path=None) -> Path:
         ):
             if col not in scols:
                 conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
+        rcols = {r[1] for r in conn.execute("PRAGMA table_info(chat_reply_queue)")}
+        for col in ("intent", "reason", "after_send"):
+            if col not in rcols:
+                conn.execute(f"ALTER TABLE chat_reply_queue ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         # A draft that was being written when the agent stopped starts over.
         conn.execute("UPDATE chat_reply_queue SET state='pending' WHERE state='drafting'")
     return _DB_PATH
@@ -716,6 +724,7 @@ def set_chat_thread(thread_id, **fields):
         "unverified",
         "verify_tries",
         "verify_checked_at",
+        "outcome",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -1044,7 +1053,7 @@ def enqueue_reply(thread_id, batch, last_text, owner_note="", now=None):
         note = " ".join(x for x in (old["owner_note"], owner_note) if x).strip()
         conn.execute(
             "UPDATE chat_reply_queue SET state='pending', batch=?, last_text=?, "
-            "owner_note=?, draft='', version=version+1, retry_after='' "
+            "owner_note=?, draft='', version=version+1, retry_after='', intent='', reason='', after_send='' "
             "WHERE thread_id=?",
             (json.dumps(merged), last_text or "", note, thread_id),
         )
@@ -1071,15 +1080,15 @@ def claim_next_reply(now=None):
         return _reply_row(row)
 
 
-def finish_draft(thread_id, version, draft):
+def finish_draft(thread_id, version, draft, state="ready", intent="", reason="", after_send=""):
     """Store a finished draft - unless newer messages arrived while it
     was being written (version changed): then it is thrown away and
     the entry stays 'pending' to be written again."""
     with _connect() as conn:
         cur = conn.execute(
-            "UPDATE chat_reply_queue SET state='ready', draft=?, attempts=0, retry_after='' "
+            "UPDATE chat_reply_queue SET state=?, draft=?, attempts=0, retry_after='', intent=?, reason=?, after_send=? "
             "WHERE thread_id=? AND version=? AND state='drafting'",
-            (draft, thread_id, version),
+            (state, draft, intent, reason, after_send, thread_id, version),
         )
         return cur.rowcount > 0
 
@@ -1093,6 +1102,67 @@ def fail_draft(thread_id, version, retry_after):
             "retry_after=? WHERE thread_id=? AND version=? AND state='drafting'",
             (retry_after, thread_id, version),
         )
+
+
+def approve_reply(thread_id, text):
+    """The owner approved (and maybe edited) a draft waiting for review: ready to send."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE chat_reply_queue SET state='ready', draft=?, reason='approved', retry_after='' "
+            "WHERE thread_id=? AND state IN ('review', 'ready')",
+            (text, thread_id),
+        )
+        return cur.rowcount > 0
+
+
+def hold_ready_replies() -> None:
+    """Drafts that would go out by themselves (never approved by you) wait for review."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE chat_reply_queue SET state='review', reason='Review replies before sending is ON' "
+            "WHERE state='ready' AND reason != 'approved' AND attempts = 0"
+        )
+
+
+def resolved_event_ids(thread_row, events, messages) -> set:
+    """Problem / retry lines that were solved later (shown dimmed with "resolved")."""
+    sent_times = [
+        (m.get("sent_at") or m.get("created_at") or "")[:19]
+        for m in messages
+        if m.get("role") == "agent" and m.get("delivery") == "sent"
+    ]
+    fixed_times = [
+        (e.get("created_at") or "")[:19]
+        for e in events
+        if e.get("kind") == "sent" or str(e.get("text") or "").startswith(("Sent message confirmed", "Chat link found", "Chat found"))
+    ]
+    healthy = (thread_row.get("status") in ("active", "completed")) and not thread_row.get("problem")
+    out = set()
+    for e in events:
+        if e.get("kind") not in _ONE_LINE_KINDS:
+            continue
+        at = (e.get("created_at") or "")[:19]
+        if healthy or any(t >= at for t in sent_times + fixed_times):
+            out.add(e["id"])
+    return out
+
+
+def clean_cut_event_texts() -> int:
+    """Old lines whose error was cut off mid-word ("... with 'Name' | trie)") made readable."""
+    import re
+
+    n = 0
+    with _connect() as conn:
+        for r in conn.execute("SELECT id, text FROM chat_events").fetchall():
+            old = r["text"] or ""
+            new = re.sub(r"\s*\|\s*tr(i(e(d)?)?)?(?=\)|\s+-|$)", "", old)
+            new = re.sub(r"cannot confirm the open chat is with '([^']*)'", r"could not make sure the open chat is with \1; nothing was typed", new)
+            if new.count("(") > new.count(")"):
+                new = re.sub(r"(\s+-\s+[^-()]*)?$", lambda m: ")" + (m.group(1) or ""), new, count=1)
+            if new != old:
+                conn.execute("UPDATE chat_events SET text=? WHERE id=?", (new, r["id"]))
+                n += 1
+    return n
 
 
 def defer_reply(thread_id, retry_after):

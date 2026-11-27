@@ -61,7 +61,7 @@ export const Route = createFileRoute("/inbox")({
   component: InboxPage,
 });
 
-type View = "all" | "not-started" | "active" | "completed" | "done";
+type View = "all" | "not-started" | "active" | "completed" | "done" | "attention";
 const PAGE_OF_MESSAGES = 50;
 const LIST_LIMIT = 100;
 const READ_KEY = "leadhunter:inbox-read";
@@ -135,6 +135,9 @@ function InboxPage() {
     replyQueue,
     liveInfo,
     limits,
+    approveDraft,
+    discardDraft,
+    dismissAudit,
     approveComment,
     rejectComment,
     startChats,
@@ -275,8 +278,14 @@ function InboxPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [allThreads, byThread],
   );
-  const countOf = (v: "not-started" | "active" | "completed" | "done") => sortedAll.filter((x) => x.status === v).length;
-  const notStartedIds = sortedAll.filter((x) => x.status === "not-started").map((x) => x.id);
+  // flagged chats and replies waiting for you live under "Needs attention"; flagged ones leave the other lists
+  const flagOf = (th: ChatThread) => th.audit?.reason ?? "";
+  const reviewOf = (th: ChatThread) => (th.status === "active" ? (liveInfo[th.id]?.review ?? null) : null);
+  const wantsYou = (th: ChatThread) => !!flagOf(th) || !!reviewOf(th);
+  const inView = (th: ChatThread, v: View) =>
+    v === "all" ? true : v === "attention" ? wantsYou(th) : th.status === v && !flagOf(th);
+  const countOf = (v: View) => sortedAll.filter((x) => inView(x, v)).length;
+  const notStartedIds = sortedAll.filter((x) => inView(x, "not-started")).map((x) => x.id);
   const channelOf = (th: ChatThread): "messenger" | "comment" | null =>
     th.status === "not-started" ? null : (liveInfo[th.id]?.channel ?? th.channel ?? "messenger");
   const bulkWay = async (way: "messenger" | "comment") => {
@@ -296,7 +305,7 @@ function InboxPage() {
   const term = search.trim().toLowerCase();
   const visibleThreads = sortedAll.filter(
     (x) =>
-      (view === "all" || x.status === view) &&
+      inView(x, view) &&
       (!term || `${x.profileName} ${lastOf(x.id)?.text ?? ""}`.toLowerCase().includes(term)),
   );
   const selected = sortedAll.find((x) => x.id === selectedId) ?? null;
@@ -549,6 +558,7 @@ function InboxPage() {
     toast.success(t("Instructions saved — the AI will follow only these in this chat"));
   };
 
+  const doneLabel = (th: ChatThread) => (th.status === "done" && th.outcome === "not-a-fit" ? t("Done - not a fit") : statusLabel(th.status));
   const statusLabel = (s: ChatThread["status"]) =>
     s === "not-started" ? t("Not started") : s === "active" ? t("Active") : s === "completed" ? t("Completed") : t("Done");
   const statusVariant = (s: ChatThread["status"]) =>
@@ -571,7 +581,7 @@ function InboxPage() {
   // Messages and small system lines ("Commented on post 10:15") in one timeline.
   type TimelineRow =
     | { kind: "msg"; at: string; m: ChatMessage }
-    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string } };
+    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean } };
   const timeline: TimelineRow[] = [
     ...shownMessages.map((m): TimelineRow => ({ kind: "msg", at: m.createdAt, m })),
     ...(selLive?.events ?? []).map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
@@ -678,6 +688,7 @@ function InboxPage() {
                   ["active", t("Active"), countOf("active")],
                   ["completed", t("Completed"), countOf("completed")],
                   ["done", t("Done"), countOf("done")],
+                  ["attention", t("Needs attention"), countOf("attention")],
                 ] as const
               ).map(([key, label, n]) => (
                 <Button
@@ -735,7 +746,16 @@ function InboxPage() {
                           <span className="flex items-center justify-between gap-2">
                             <span className="flex min-w-0 items-center gap-1.5">
                               <span className={`truncate text-sm ${unread ? "font-bold" : "font-semibold"} text-foreground`}>{th.profileName}</span>
-                              {liveInfo[th.id]?.problem && th.status === "active" && (
+                              {wantsYou(th) && (
+                                <span
+                                  className="grid size-4 shrink-0 place-items-center rounded-full bg-warning text-[10px] font-bold leading-none text-warning-foreground"
+                                  title={flagOf(th) ? `${t("Wrong lead (auto-audit)")} — ${flagOf(th)}` : tAgent(reviewOf(th)?.reason ?? "")}
+                                  aria-label={flagOf(th) ? t("Wrong lead") : t("Needs your review")}
+                                >
+                                  !
+                                </span>
+                              )}
+                              {liveInfo[th.id]?.problem && th.status === "active" && !wantsYou(th) && (
                                 <span
                                   className="grid size-4 shrink-0 place-items-center rounded-full bg-destructive text-[10px] font-bold leading-none text-destructive-foreground"
                                   title={tAgent(liveInfo[th.id]?.problemText ?? "") || t("This chat has a problem")}
@@ -769,8 +789,10 @@ function InboxPage() {
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
                             {th.status !== "active" && (
-                              <Badge variant={statusVariant(th.status)}>{statusLabel(th.status)}</Badge>
+                              <Badge variant={statusVariant(th.status)}>{doneLabel(th)}</Badge>
                             )}
+                            {flagOf(th) && <Badge variant="danger">{t("Wrong lead")}</Badge>}
+                            {reviewOf(th) && <Badge variant="warning">{t("Needs your review")}</Badge>}
                             {channelBadge(th)}
                           </span>
                         </span>
@@ -834,7 +856,7 @@ function InboxPage() {
                     <span className="truncate">{selected.profileName}</span> <ExternalLink className="size-3 shrink-0" />
                   </a>
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Badge variant={statusVariant(selected.status)}>{statusLabel(selected.status)}</Badge>
+                    <Badge variant={statusVariant(selected.status)}>{doneLabel(selected)}</Badge>
                     {channelBadge(selected)}
                     <span className="truncate">
                       {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
@@ -867,6 +889,41 @@ function InboxPage() {
                 <div className="shrink-0 border-b border-success/40 bg-success/10 px-4 py-2 text-sm">
                   <strong>{t("Completed.")}</strong>{" "}
                   {t("The end goal was reached, so this lead is final. The AI will not write to this person any more.")}
+                </div>
+              )}
+
+              {flagOf(selected) && (
+                <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-destructive/40 bg-destructive/5 px-4 py-2 text-sm" role="alert">
+                  <span className="min-w-0 flex-1">
+                    <strong>{t("Wrong lead (auto-audit)")}</strong> — {flagOf(selected)}. {t("Nothing is sent to this person automatically.")}
+                  </span>
+                  <Button size="sm" variant="outline" onClick={() => void dismissAudit(selected.profileUrl)}>
+                    {t("This is a good lead")}
+                  </Button>
+                </div>
+              )}
+              {reviewOf(selected) && (
+                <div className="shrink-0 space-y-2 border-b border-warning/40 bg-warning/10 px-4 py-2 text-sm">
+                  <p className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+                    <span>
+                      <strong>{t("Needs your review")}</strong> — {tAgent(reviewOf(selected)!.reason)}
+                    </span>
+                  </p>
+                  <Textarea
+                    aria-label={t("Reply waiting for your approval")}
+                    rows={2}
+                    value={draftEdit[`r:${selected.id}`] ?? reviewOf(selected)!.draft}
+                    onChange={(e) => setDraftEdit((d) => ({ ...d, [`r:${selected.id}`]: e.target.value }))}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" onClick={() => void approveDraft(selected.id, draftEdit[`r:${selected.id}`] ?? reviewOf(selected)!.draft)}>
+                      <Check /> {t("Approve and send")}
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => void discardDraft(selected.id)}>
+                      {t("Discard draft")}
+                    </Button>
+                  </div>
                 </div>
               )}
 
@@ -1026,8 +1083,9 @@ function InboxPage() {
                             <span className="h-px flex-1 bg-border" />
                           </div>
                         )}
-                        <p className="py-0.5 text-center text-[11px] text-muted-foreground">
+                        <p className={`py-0.5 text-center text-[11px] text-muted-foreground ${row.e.resolved ? "opacity-50" : ""}`}>
                           · {tAgent(row.e.text)} · {timeOf(row.at)}
+                          {row.e.resolved ? ` · ${t("resolved")}` : ""}
                         </p>
                         {row.e.shot && (
                           <div className="flex justify-center py-1">

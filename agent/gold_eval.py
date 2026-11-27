@@ -43,6 +43,10 @@ def main():
         say(f"\n===== {m} =====")
         c = {}
         for n, (k, p) in enumerate(people.items(), 1):
+            ruled = E.rule_verdict(p)  # the cheap code rules, exactly like a run
+            if ruled is not None:
+                c[k] = {"err": "", "match": False, "score": ruled["score"], "reason": ruled["reason"], "who": ruled["who"], "fit": "no", "qv": False, "sec": 0.0}
+                continue
             if k not in raw:
                 t0 = time.time()
                 text, err = E._llm(cfg, E._judge_prompt(crit, p, None), 160)
@@ -71,6 +75,10 @@ def main():
         for k, r in ok:
             if r["match"] != (labels[k] == "yes"):
                 say(f"   WRONG: {people[k]['name'][:25]} you={labels[k]} ai={'match' if r['match'] else 'no'} score={r['score']} who={r.get('who')} fit={r.get('fit')} quoteOK={r.get('qv')} | {r['reason'][:80]}")
+    import gold_cases
+
+    for m in MODELS:  # the owner's wrong-lead cases must stay right
+        gold_cases.run(m, "none", say)
     Path("gold_eval_result.txt").write_text("\n".join(OUT), encoding="utf-8")
     say("\nDone -> gold_eval_result.txt")
 

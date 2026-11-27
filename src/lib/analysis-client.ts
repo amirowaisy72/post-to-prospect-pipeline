@@ -32,9 +32,20 @@ export interface AnalysisProgress {
   matches?: number;
   failed?: number;
   lastError?: string;
+  /** Two-stage judging: the strong model, a note when it is missing, and its counts. */
+  verifyModel?: string;
+  verifyNote?: string;
+  prefiltered?: number;
+  verified?: number;
+  verifyRejected?: number;
+  unverified?: number;
 }
 
 export interface AnalysisMatchReference {
+  /** Who wrote what: the person, the post, the comment they replied to. */
+  authorName?: string;
+  postAuthor?: string;
+  parentAuthor?: string;
   postText: string;
   itemText: string;
   itemKind: string;
@@ -72,6 +83,10 @@ export interface AnalysisMatch {
   reference?: AnalysisMatchReference;
   /** When this person was first found as a match (ISO). */
   foundAt?: string;
+  /** The strong model that confirmed this match ('' = analysis model only). */
+  verifiedBy?: string;
+  /** "Wrong lead (auto-audit)". */
+  audit?: { reason: string };
 }
 
 export type RunStatus = "running" | "stop-requested" | "done" | "stopped" | "failed";
@@ -170,6 +185,7 @@ export interface AnalysisSettings {
   geminiKey: string;
   ollamaUrl: string;
   excludeUrls: string[];
+  verifyModel?: string;
 }
 
 export interface StartAnalysis extends AnalysisSettings {

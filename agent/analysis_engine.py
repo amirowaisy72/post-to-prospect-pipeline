@@ -38,7 +38,9 @@ from datetime import datetime, timezone
 
 import httpx
 
+import ai_roles
 import local_llm
+import roles
 
 BASE = "https://www.facebook.com"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta"
@@ -46,6 +48,9 @@ GEMINI = "https://generativelanguage.googleapis.com/v1beta"
 SCREEN_MIN = 45  # stage-1 score needed to reach stage 2
 MATCH_MIN = 65  # stage-2 score needed to count as a match
 MAX_FAILS_IN_ROW = 4  # AI errors in a row before the run is stopped
+VERIFY_BATCH = 5  # stage-1 candidates collected before the strong model checks them (fewer model swaps)
+VERIFY_MAX = 40  # strong-model checks per run (best candidates first); Resume checks the next ones
+VERIFY_TIMEOUT = 300  # seconds for one strong-model check
 SMALL_SCOPE = 3000  # up to this many people: every one gets a meaning check
 CAND_MAX = 3000  # bigger data: only the best full-text hits become candidates
 REL_FLOOR = 0.0  # meaning-similarity below this = unrelated, the AI judge skips it
@@ -142,9 +147,9 @@ def _parse(ts):
 
 
 PROMPT_VERSION = (
-    "v5"  # bump when the prompts change: old saved verdicts are then re-checked
+    "v6"  # bump when the prompts change: old saved verdicts are then re-checked
 )
-VERDICT_VERSION = "r2"  # bump when the match RULES change (saved verdicts are re-checked)
+VERDICT_VERSION = "r3"  # bump when the match RULES change (saved verdicts are re-checked)
 
 
 def crit_hash(criteria: str) -> str:
@@ -211,6 +216,15 @@ def get_training(db, account_id, criteria):
             "WHERE account_id=? AND crit_hash=?",
             (account_id or "", crit_hash(criteria)),
         ).fetchone()
+        if r is None:  # saved under an older prompt version: find it by the query text
+            for old in conn.execute(
+                "SELECT criteria, rules, categories, updated_at FROM analysis_training "
+                "WHERE account_id=? ORDER BY updated_at DESC",
+                (account_id or "",),
+            ).fetchall():
+                if _same_query(old["criteria"], criteria):
+                    r = old
+                    break
     if r is None:
         return None
     try:
@@ -227,6 +241,13 @@ def get_training(db, account_id, criteria):
         "categories": categories if isinstance(categories, list) else [],
         "updated_at": r["updated_at"],
     }
+
+
+def _same_query(a: str, b: str) -> bool:
+    def norm(x):
+        return re.sub(r"\s+", " ", (x or "").strip().lower())
+
+    return norm(a) == norm(b)
 
 
 def training_block(training) -> str:
@@ -410,7 +431,7 @@ def build_people(db, source_ids, own_name=""):
                 )
             for r in conn.execute(
                 "SELECT r.author_name, r.author_url, r.text, r.posted_at, r.permalink, c.post_id, "
-                "c.text AS parent_text FROM replies r JOIN comments c ON r.comment_id = c.id "
+                "c.text AS parent_text, c.author_name AS parent_author FROM replies r JOIN comments c ON r.comment_id = c.id "
                 f"WHERE c.post_id IN ({qq})",
                 chunk,
             ).fetchall():
@@ -425,6 +446,7 @@ def build_people(db, source_ids, own_name=""):
                         "time": r["posted_at"] or post.get("collected_at"),
                         "post_id": r["post_id"],
                         "parent": r["parent_text"] or "",
+                        "parent_author": r["parent_author"] or "",
                         "permalink": r["permalink"] or "",
                     },
                 )
@@ -462,24 +484,34 @@ def _is_trivial(p) -> bool:
     return not re.search(r"[^\W\d_]", " ".join(i["text"] for i in p["items"]))
 
 
-def dossier(p, limit: int, per_item: int = 300) -> str:
-    """The person's activity as plain text for the AI (newest first, posts first)."""
+def dossier(p, limit: int, per_item: int = 300, context: bool = True) -> str:
+    """ONLY what this person wrote (newest first, posts first). What they answered
+    follows, clearly labelled as another person's words - never evidence."""
     items = sorted(p["items"], key=lambda i: 0 if i["kind"] == "post" else 1)
-    out, used = [], 0
-    for it in items:
-        post = p["posts_by_id"].get(it["post_id"]) or {}
-        if it["kind"] == "post":
-            head = f'[POST written by this person in "{post.get("source_name") or "a group"}"]'
-        elif it["kind"] == "comment":
-            head = f'[COMMENT on a post: "{_clip(post.get("text"), 120)}"]'
-        else:
-            head = f'[REPLY to a comment: "{_clip(it.get("parent"), 100)}"]'
-        line = f"{head} {_clip(it['text'], per_item)}"
-        if used + len(line) > limit and out:
+    own, ctx, used = [], [], 0
+    for n, it in enumerate(items, 1):
+        line = f"{n}. [their own {it['kind']}] {_clip(it['text'], per_item)}"
+        if used + len(line) > limit and own:
             break
-        out.append(line)
+        own.append(line)
         used += len(line)
-    return "\n".join(out)
+        if not context or it["kind"] == "post":
+            continue
+        post = p["posts_by_id"].get(it["post_id"]) or {}
+        if post.get("text"):
+            ctx.append(
+                f"- for text {n}: the post was written by {post.get('author_name') or 'another person'}: "
+                f"\"{_clip(post.get('text'), 160)}\""
+            )
+        if it["kind"] == "reply" and it.get("parent"):
+            ctx.append(
+                f"- for text {n}: it replies to a comment by {it.get('parent_author') or 'another person'}: "
+                f"\"{_clip(it.get('parent'), 120)}\""
+            )
+    out = "\n".join(own)
+    if ctx:
+        out += "\n\nCONTEXT (written by OTHER people, never evidence about this person):\n" + "\n".join(ctx[:6])
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -697,38 +729,43 @@ def _screen_prompt(criteria: str, batch, training=None) -> str:
     )
 
 
-def _judge_prompt(criteria: str, p, training=None, examples="") -> str:
+def _judge_prompt(criteria: str, p, training=None, examples="", context=True) -> str:
     """Everything that is the same for every person comes FIRST and the person's
     text LAST: Ollama then reuses the already-read beginning (prompt cache), so
     each person costs only their own text. The answer is one short JSON line."""
     tb = training_block(training)
     cats = (training or {}).get("categories") or []
     return (
-        "Decide if ONE Facebook person is a lead for the request below.\n\n"
-        f"REQUEST:\n{criteria}\n\n{_RULES}\n\n"
+        "Decide if ONE Facebook person is a lead. Texts may be English, Roman Urdu/Hindi, Bangla or mixed.\n\n"
+        f"THE OWNER'S REQUEST (what the owner offers / who they look for):\n{criteria}\n\n"
         + (tb + "\n\n" if tb else "")
         + (examples + "\n\n" if examples else "")
-        + "who: seeker = the person themselves asks for / needs / wants something (this includes help, guidance, "
-        "a tool, a service, a channel); promoter = sells or promotes their own page/channel/service; "
-        "advisor = only gives tips to others; bare = only 'Yes', 'Me', thanks, likes; other = anything else.\n"
-        "fit: strong = what they want is what the REQUEST describes; maybe = partly; no = something else.\n"
-        "evidence: explicit = their own words say it; implied = only suggested; none.\n"
-        "score: 90-100 explicit and strong, 70-89 implied and strong, 40-69 maybe, 0-39 otherwise.\n"
+        + "Judge ONLY this person's own texts. CONTEXT lines were written by other people: they never "
+        "show what this person needs.\n"
+        "QUESTION A - who is this person here?\n"
+        "seeker = asks for something FOR THEMSELVES (help, an answer, a tool, a service);\n"
+        "helper = answers, advises or comforts someone else;\n"
+        "provider = sells or promotes their own channel, video, service or tool (DM me, WhatsApp, "
+        "watch my video, support the channel, sub for sub, 'if you need ... I do it');\n"
+        "chatter = anything else (yes, thanks, jokes, opinions).\n"
+        "QUESTION B - only for a seeker: would what the REQUEST describes genuinely solve the exact need THEY state?\n"
+        "yes = it directly solves that need; partly = same topic but a different need; no = unrelated.\n"
+        "If the REQUEST asks for people who need help / guidance / to learn about a topic, then any own "
+        "question or problem about exactly that topic is yes (a different subject is no). "
+        "If the REQUEST names a product or service (a tool, ...), it is yes only when that product itself "
+        "would solve their need: a rules, policy, views, growth, monetization or account question or problem "
+        "is NOT solved by a tool that does something else.\n"
         "Return ONLY compact JSON on one line: "
-        '{"who":"seeker|promoter|advisor|bare|other","fit":"strong|maybe|no",'
-        '"evidence":"explicit|implied|none","score":0-100,"need":"what they want, 3-6 words",'
+        '{"who":"seeker|helper|provider|chatter","need":"what THEY want for themselves, 3-8 words, empty if nothing",'
+        '"solves":"yes|partly|no",'
         + ('"category":"one training category or other",' if cats else "")
-        + '"quote":"exact words copied from THIS PERSON\'S WORDS that show the need (max 120 chars), empty if none"}\n\n'
-        f"THIS PERSON'S WORDS:\n{dossier(p, 1600, 400)}\n"
+        + '"quote":"exact words copied from THEIR OWN text that show the need (max 120 chars), empty if none"}\n\n'
+        f"THIS PERSON'S OWN TEXTS:\n{dossier(p, 1600, 400, context=context)}\n"
     )
 
 
-_WHO_TEXT = {
-    "seeker": "Asks for",
-    "promoter": "Promotes",
-    "advisor": "Gives advice about",
-    "bare": "Short reply about",
-}
+_WHO_ALIASES = {"promoter": "provider", "seller": "provider", "advisor": "helper", "adviser": "helper",
+                "bare": "chatter", "other": "chatter"}
 
 
 def _screen(cfg, criteria, batch, training=None):
@@ -758,6 +795,7 @@ def _screen(cfg, criteria, batch, training=None):
     return out, "" if out else "Could not understand the AI's reply"
 
 
+CONTEXT_QUOTE = "Rejected: the quote was written by another person"
 QUOTE_MIN = 0.6  # share of the quote's words that must be in the person's own text
 
 
@@ -783,14 +821,49 @@ def _find_quote(quote, items):
     return best, best_share
 
 
+def own_substring(text: str, quote: str = "", limit: int = 220) -> str:
+    """A real piece of ``text`` (the person's own words): the quote itself when it is
+    there, else the sentence closest to it, else the first sentence that asks."""
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    q = re.sub(r"\s+", " ", quote or "").strip().strip('"…“”').strip()
+    if q:
+        i = flat.lower().find(q.lower())
+        if i >= 0:
+            return flat[i : i + len(q)][:limit]
+    parts = [s.strip() for s in re.split(r"(?<=[.!?？।])\s+", flat) if s.strip()] or [flat]
+    qw = set(_words(q))
+    if qw:
+        best = max(parts, key=lambda s: len(qw & set(_words(s))))
+        if qw & set(_words(best)):
+            return best[:limit].strip()
+    asking = next((s for s in parts if roles.text_role(s) == "ask"), "")
+    return (asking or flat)[:limit].strip()
+
+
+def _context_texts(p):
+    out = []
+    for it in p["items"]:
+        if it["kind"] == "post":
+            continue
+        post = (p["posts_by_id"].get(it["post_id"]) or {}).get("text") or ""
+        for t in (post, it.get("parent") or ""):
+            if t:
+                out.append({"text": t})
+    return out
+
+
 def _reference(p, where):
-    """The full reference behind a verdict: the evidence item + its post."""
+    """The full reference behind a verdict: the person's own item, and - separately,
+    with their writers' names - the post / comment it answered."""
     post = p["posts_by_id"].get(where["post_id"]) or {}
     return {
+        "authorName": p.get("name") or "",
+        "postAuthor": post.get("author_name") or "",
         "postText": _clip(post.get("text") or "", 1000),
         "itemText": _clip(where["text"] or "", 600),
         "itemKind": where["kind"],
         "parentText": _clip(where.get("parent") or "", 300),
+        "parentAuthor": where.get("parent_author") or "",
         "sourceName": post.get("source_name") or "",
         "postUrl": post.get("post_url") or "",
         "postTitle": post.get("title") or "",
@@ -801,15 +874,92 @@ def _reference(p, where):
 
 def _judge(cfg, criteria, p, training=None, examples=""):
     prompt = _judge_prompt(criteria, p, training, examples)
+    verr, first = "", None
     for attempt in (1, 2):
-        text, err = _llm(cfg, prompt, 160)
+        text, err = _llm(cfg, prompt, 180)
         if err:
             return None, err
         v, verr = _verdict(text, p, training)
         if v is not None:
+            if attempt == 1 and v["reason"].startswith(CONTEXT_QUOTE):
+                # it copied another person's words: ask again showing ONLY their own texts
+                prompt = _judge_prompt(criteria, p, training, examples, context=False)
+                first = v
+                continue
             return v, ""
         # small models sometimes answer with garbage (e.g. repeat the prompt): ask once more
-    return None, verr
+    return (first, "") if first is not None else (None, verr)
+
+
+def _build_verdict(p, where, quote, who, solves, need, category, quote_ok, note=""):
+    seeker = who == "seeker"
+    match = seeker and solves == "yes" and quote_ok
+    candidate = seeker and solves in ("yes", "partly") and quote_ok
+    asks = roles.text_role(where["text"], where["kind"]) == "ask"
+    if match:
+        score = 90 if asks else 80
+    elif candidate:
+        score = 45
+    elif seeker:
+        score = 15
+    else:
+        score = 5
+    if note:
+        reason = note
+    elif match:
+        reason = f"Asks for: {need}" if need else "Asks for what the query offers"
+    elif seeker and solves == "partly":
+        reason = f"Seeker but only partly relevant: wants {need or 'something else'}"
+    elif seeker:
+        reason = f"Seeker but not relevant: wants {need or 'something else'}"
+    else:
+        label = {"helper": "Helper", "provider": "Promoter / seller", "chatter": "No need of their own"}.get(who, "Not a seeker")
+        reason = f"{label}: {need}" if need else label
+    post = p["posts_by_id"].get(where["post_id"]) or {}
+    return {
+        "score": score,
+        "match": match,
+        "candidate": candidate,
+        "verified": None,
+        "pv": PROMPT_VERSION,
+        "evidence": "explicit" if (quote_ok and asks) else ("implied" if quote_ok else "none"),
+        "promo": who == "provider",
+        "role": "poster" if where["kind"] == "post" else "commenter",
+        "reason": _clip(reason, 300),
+        "quote": quote,
+        "where": where["kind"],
+        "postId": where["post_id"],
+        "postUrl": post.get("post_url") or "",
+        "postTitle": post.get("title") or "",
+        "commentUrl": where.get("permalink") or "",
+        "who": who,
+        "solves": solves,
+        "fit": {"yes": "strong", "partly": "maybe"}.get(solves, "no"),
+        "relevant": solves == "yes",
+        "wants_to_buy": seeker,
+        "wants_query_thing": solves in ("yes", "partly"),
+        "wanted_thing": need,
+        "gives_advice": who == "helper",
+        "sells_or_promotes": who == "provider",
+        "bare_reply": who == "chatter",
+        "category": category,
+        "quote_verified": quote_ok,
+        "reference": _reference(p, where),
+    }
+
+
+def rule_verdict(p):
+    """Verdict for a person the cheap rules already rule out (no AI call), or None."""
+    role = roles.person_role(p["items"])
+    if role not in roles.BLOCKED:
+        return None
+    where = max(p["items"], key=lambda i: len(i["text"]))
+    v = _build_verdict(
+        p, where, own_substring(where["text"]), role, "no", "", "other", False,
+        note=f"{'Promoter / seller' if role == 'provider' else 'Helper' if role == 'helper' else 'No need'}: {roles.BLOCK_REASON[role]}",
+    )
+    v["byRule"] = True
+    return v
 
 
 def _verdict(text, p, training=None):
@@ -819,101 +969,78 @@ def _verdict(text, p, training=None):
         d = d[0]
     if not isinstance(d, dict):
         return None, "Could not understand the AI's reply"
-    try:
-        score = int(float(d.get("score")))
-    except Exception:  # small models sometimes skip the number: derive it
-        score = {"strong": 85, "maybe": 50}.get(str(d.get("fit") or "").lower(), 10)
-    quote = _clip(str(d.get("quote") or ""), 220)
-    # small models rarely copy the quote exactly: accept it when most of its
-    # words are in one of the person's own texts; else use the best real text
-    where, share = _find_quote(quote, p["items"])
-    quote_verified = where is not None and share >= QUOTE_MIN
-    quote_in_context = False
-    if not quote_verified:
-        where = None
-        # a short reply ("Yes") to a post that states the need: the quote may come
-        # from the post they answered. Still real text, so accept it - but weaker.
-        for it in p["items"]:
-            post_text = (p["posts_by_id"].get(it["post_id"]) or {}).get("text") or ""
-            if it["kind"] != "post" and post_text:
-                _, sh = _find_quote(quote, [{"text": post_text}])
-                if sh >= QUOTE_MIN:
-                    where, quote_verified, quote_in_context = it, True, True
-                    break
+    who = str(d.get("who") or "").strip().lower()
+    who = _WHO_ALIASES.get(who, who)
+    solves = str(d.get("solves") or "").strip().lower()
+    if not solves:
+        solves = {"strong": "yes", "maybe": "partly"}.get(str(d.get("fit") or "").lower(), "no")
+    need = _clip(str(d.get("need") or d.get("wanted_thing") or ""), 200)
+    model_quote = _clip(str(d.get("quote") or ""), 220)
+
+    # evidence may only come from a text of THIS person that can show their own need
+    usable = [i for i in p["items"] if roles.may_be_need(roles.text_role(i["text"], i["kind"]))]
+    pool = usable or p["items"]
+    where, share = _find_quote(model_quote, pool)
+    quote_ok = bool(usable) and where is not None and share >= QUOTE_MIN
+    note = ""
+    if not quote_ok:
+        other, other_share = _find_quote(model_quote, p["items"])
+        _, ctx_share = _find_quote(model_quote, _context_texts(p))
+        asking = [i for i in p["items"] if roles.text_role(i["text"], i["kind"]) == "ask"]
+        if other is not None and other_share >= QUOTE_MIN:
+            where = other
+            note = "Rejected: the quote is from a text that promotes or advises, not from their own need"
+        elif model_quote and ctx_share >= QUOTE_MIN:
+            note = f"{CONTEXT_QUOTE} (the post / comment they answered)"
+            where = None
+        elif asking:  # the model garbled the quote, but their own text clearly asks
+            where, quote_ok = asking[0], True
+            model_quote = ""
+        else:
+            where = None
     if where is None:
-        where = next((i for i in p["items"] if i["kind"] == "post"), None) or max(
-            p["items"], key=lambda i: len(i["text"])
-        )
-        quote = _clip(where["text"], 220)
-    evidence = str(d.get("evidence") or "").lower()
-    who = str(d.get("who") or "").lower()
-    fit = str(d.get("fit") or "").lower()
-    wanted_thing = _clip(str(d.get("need") or d.get("wanted_thing") or ""), 200)
-    # a reply missing who/fit is treated as "no" on every check, so a
-    # confused model answer can never pass as a match.
-    seeker = who == "seeker"
-    gives_advice = who == "advisor"
-    sells_or_promotes = who == "promoter"
-    bare_reply = who == "bare"
-    promo = sells_or_promotes
-    # Small models give unreliable numbers; "who" and a real quote are what they
-    # get right. So the score is built from those signals, not taken from the model.
-    if quote_verified and evidence == "none" and seeker and fit != "no":
-        evidence = "implied"  # a real quote of the need IS the evidence
-    if seeker and fit != "no" and evidence != "none":
-        score = (
-            60
-            + (15 if fit == "strong" else 0)
-            + (10 if evidence == "explicit" else 0)
-            + (0 if quote_in_context else 5)
-        )
-    else:
-        score = min(score, 30)
-    role = "poster" if where["kind"] == "post" else "commenter"
-    post = p["posts_by_id"].get(where["post_id"]) or {}
+        where = (usable or [max(p["items"], key=lambda i: len(i["text"]))])[0]
+        model_quote = ""
+    quote = own_substring(where["text"], model_quote)
     cats = (training or {}).get("categories") or []
     category = str(d.get("category") or "").strip()
     if cats:
         category = category if category in cats else "other"
     elif not category:
         category = "other"
-    match = (
-        seeker
-        and fit in ("strong", "maybe")
-        and evidence in ("explicit", "implied")
-        and score >= MATCH_MIN
-        and quote_verified
-    )
-    return {
-        "score": max(0, min(100, score)),
-        "match": match,
-        "evidence": evidence,
-        "promo": promo,
-        "role": role,
-        "reason": _clip(
-            str(d.get("reason") or "")
-            or (f"{_WHO_TEXT.get(who, 'About')}: {wanted_thing}" if wanted_thing else ""),
-            300,
-        ),
-        "quote": quote,
-        "where": where["kind"],
-        "postId": where["post_id"],
-        "postUrl": post.get("post_url") or "",
-        "postTitle": post.get("title") or "",
-        "commentUrl": where.get("permalink") or "",
-        "who": who,
-        "fit": fit,
-        "wants_to_buy": seeker,
-        "wants_query_thing": fit in ("strong", "maybe"),
-        "wanted_thing": wanted_thing,
-        "gives_advice": gives_advice,
-        "sells_or_promotes": sells_or_promotes,
-        "bare_reply": bare_reply,
-        "category": category,
-        "quote_verified": quote_verified,
-        "quote_in_context": quote_in_context,
-        "reference": _reference(p, where),
-    }, ""
+    if who != "seeker" or not quote_ok:
+        note = note if (who == "seeker") else ""
+    return _build_verdict(p, where, quote, who, solves, need, category, quote_ok, note), ""
+
+
+def judge_person(cfg, vcfg, criteria, p, training=None):
+    """The whole two-stage decision for ONE person -> (verdict, error). Used by the audit
+    and the gold tools; a run does the same steps in batches. ``vcfg`` None = no strong model."""
+    v = rule_verdict(p)
+    if v is not None:
+        return v, ""
+    v, err = _judge(cfg, criteria, p, training)
+    if v is None or not (vcfg and v["candidate"]):
+        return v, err
+    second, err = _judge(vcfg, criteria, p, training)
+    if second is None:
+        return None, err
+    final = apply_verification(v, second)
+    final["verifiedBy"] = vcfg["model"]
+    return final, ""
+
+
+def apply_verification(first, second):
+    """Final verdict after the strong model re-judged a candidate: both must agree."""
+    out = dict(second)
+    out["verified"] = bool(second.get("match"))
+    out["stage1Reason"] = first.get("reason") or ""
+    if not out["verified"]:
+        out["match"] = False
+        out["reason"] = _clip("Verification said no. " + (second.get("reason") or ""), 300)
+        out["score"] = min(out["score"], 45)
+    out["candidate"] = bool(first.get("candidate"))
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -940,6 +1067,8 @@ def _match_row(p, v):
         "reference": v.get("reference") or {},
         "lastActiveAt": p["last"],
         "activityCount": len(p["items"]),
+        "verifiedBy": v.get("verifiedBy") or "",
+        "promptVersion": v.get("pv") or PROMPT_VERSION,
     }
 
 
@@ -1166,7 +1295,12 @@ def _worker(db, run_id, params):
     }
     prog["stopAt"] = st["quantity"] if st["early"] else 0
     prev = _get_row(db, run_id) or {}
-    matches: dict = {m["personKey"]: m for m in json.loads(prev.get("matches") or "[]")}
+    # matches found with older rules are not trusted any more: they are judged again
+    matches: dict = {
+        m["personKey"]: m
+        for m in json.loads(prev.get("matches") or "[]")
+        if m.get("promptVersion") == PROMPT_VERSION
+    }
     status, error = "done", None
     ctl = {"fails": 0, "failed": None}
     try:
@@ -1176,6 +1310,15 @@ def _worker(db, run_id, params):
             "geminiKey": params.get("geminiKey") or "",
             "ollamaUrl": params.get("ollamaUrl") or "",
         }
+        verifier = ""
+        if cfg["provider"] == "ollama":
+            verifier, vnote = ai_roles.verify_model(
+                params.get("verifyModel") or "", cfg["model"], cfg["ollamaUrl"]
+            )
+            prog["verifyModel"] = verifier
+            prog["verifyNote"] = vnote
+        prog.update(prefiltered=0, verified=0, verifyRejected=0, unverified=0)
+        vcfg = {**cfg, "model": verifier, "timeout": VERIFY_TIMEOUT}
         criteria = params["criteria"].strip()
         ch = crit_hash(criteria)
         account = params.get("accountId") or ""
@@ -1257,6 +1400,8 @@ def _worker(db, run_id, params):
             matches[p["key"]] = row
 
         todo = {}
+        pending: list = []  # (person, stage-1 verdict) waiting for the strong model
+        ruled: list = []
         for key, p in people.items():
             if _is_trivial(p):
                 prog["trivial"] += 1
@@ -1269,10 +1414,20 @@ def _worker(db, run_id, params):
             if k and k["fingerprint"] == p["fp"] and k["stage2"]:
                 v = json.loads(k["stage2"])
                 prog["reused"] += 1
-                if v.get("match"):
+                if verifier and v.get("candidate") and v.get("verified") is None:
+                    matches.pop(key, None)
+                    pending.append((p, v))
+                elif v.get("match"):
                     add_match(p, v)
                 else:
                     matches.pop(key, None)
+                continue
+            rv = rule_verdict(p)
+            if rv is not None:  # obvious promoter / helper / short reply: no AI needed
+                prog["prefiltered"] += 1
+                matches.pop(key, None)
+                rv["at"] = _iso()
+                ruled.append((p, rv))
                 continue
             todo[key] = p
 
@@ -1315,6 +1470,35 @@ def _worker(db, run_id, params):
                     (ch, p["key"], p["fp"], None, json.dumps(s2) if s2 else None, _iso()),
                 )
 
+        for p, rv in ruled:
+            upsert(p, s2=rv)
+
+        def verify_pending() -> None:
+            """Stage 2: the strong model re-judges the waiting candidates, best first."""
+            while pending and not st["stop"] and not st["finish"] and not ctl["failed"]:
+                if prog["verified"] + prog["verifyRejected"] >= VERIFY_MAX:
+                    break
+                p, first = pending.pop(0)
+                push(f"Checking {p['name'][:30]} again with {verifier} ({len(pending)} waiting)…")
+                t2 = time.time()
+                second, err = _judge(vcfg, criteria, p, training, examples)
+                print(f"analysis: verified {p['name'][:30]} in {time.time() - t2:.0f}s err={err[:80]}", flush=True)
+                if second is None:  # kept unverified: not a match now, checked again on Resume
+                    prog["unverified"] += 1
+                    prog["lastError"] = err
+                    continue
+                final = apply_verification(first, second)
+                final.update(verifiedBy=verifier, at=_iso(), relevance=first.get("relevance"))
+                upsert(p, s2=final)
+                if final["match"]:
+                    prog["verified"] += 1
+                    add_match(p, final)
+                else:
+                    prog["verifyRejected"] += 1
+                    matches.pop(p["key"], None)
+                should_end()
+                push()
+
         def should_end() -> bool:
             prog["stopAt"] = st["quantity"] if st["early"] else 0
             if st["early"] and len(matches) >= st["quantity"]:
@@ -1345,12 +1529,23 @@ def _worker(db, run_id, params):
             v["at"] = _iso()
             upsert(p, s2=v)
             prog["judged"] += 1
-            if v["match"]:
+            if verifier and v["candidate"]:
+                matches.pop(key, None)
+                pending.append((p, v))
+            elif v["match"]:
                 add_match(p, v)
             else:
                 matches.pop(key, None)
             push(f"AI check: {prog['checked']} / {prog['toCheck']} · matches {len(matches)}")
+            if verifier and (
+                len(pending) >= VERIFY_BATCH
+                or (st["early"] and len(matches) + len(pending) >= st["quantity"])
+            ):
+                verify_pending()
 
+        if verifier:
+            verify_pending()
+            prog["unverified"] += len(pending)
         should_end()
         if ctl["failed"]:
             status, error = "failed", ctl["failed"]
@@ -1544,11 +1739,14 @@ def _view(d, with_matches=True):
 
 
 def run_view(db, run_id):
+    import audit
+
     row = _get_row(db, run_id)
     if not row:
         return None
     out = _view(row)
     matches = out.get("matches") or []
+    flags = {a["personKey"]: a for a in audit.listing(db) if a["state"] == "flagged"}
     changed = 0
     for m in matches:
         try:
@@ -1557,6 +1755,10 @@ def run_view(db, run_id):
             pass
     if changed and row["status"] not in ("running", "stop-requested") and run_id not in _ACTIVE:
         _save_run(db, run_id, matches=matches)  # kept with the match from now on
+    for m in matches:  # shown in the app, never stored with the match
+        flag = flags.get(m.get("personKey"))
+        if flag:
+            m["audit"] = {"reason": flag["reason"]}
     return out
 
 

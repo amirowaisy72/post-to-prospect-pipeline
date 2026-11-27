@@ -112,3 +112,103 @@
 - The old Stop press (old code) was not saved: after the restart chatting is active until Stop is pressed again.
 - The reader fails closed: if real Messenger differs from the model, thread history is not read (the newest reply still arrives through the inbox row preview). Needs one real check.
 - Data repairs run at the first start of the new agent (nothing was changed in the real database in this round).
+
+---
+
+# ROUND 5 (checklist) - finding the RIGHT people, and chatting properly
+- [x] A1 A person's judged text is ONLY what they wrote. Post / parent comment are separate "CONTEXT (written by <name>, never evidence)". The quote must be a real piece of their own text; a quote that exists only in context is rejected (one retry showing only their own texts). Cards label who wrote the matched text, the parent comment and the post.
+- [x] A2 Roles (seeker / helper / provider / chatter). Cheap code rules (`roles.py`) drop obvious promoters, helpers and bare replies before any AI call; the judge is asked the role too.
+- [x] A3 Two questions: asking for themselves? would the query's offer solve THAT need? Match = both yes.
+- [x] A4 Two stages: Analysis model, then Verification model (llama3.1:8b) re-judges candidates in batches of 5, max 40 per run, 300 s timeout, same one-at-a-time low-priority AI slot. Both must agree. Missing model -> stage 1 only, said in the UI. Configurations: Analysis / Verification / Writing model.
+- [x] A5 Regression cases `gold_cases.json` (4 wrong + 2 genuine, made-up names), `gold_cases.py`, also run by `gold_eval.py`, asserted in `tests/test_round5.py`. PROMPT_VERSION v6 (training survives the bump).
+- [x] A6 Audit of existing data (`audit.py`, run on the real database; backup `agent/leadhunter.db.bak-before-round5`). Flagged people: no automatic message / reply / comment, "Needs attention" filters (Leads, Inbox, analysis), "Not a lead" learned, stale first messages kept aside and never used, nothing deleted, "This is a good lead" undoes a flag. Leads that live only in the browser are sent to the agent and audited when the app is open.
+- [x] B7 Intent step (`reply_brain.py`) before every reply; the last message is answered first. Not interested / misunderstanding / "we are the provider": one fixed polite goodbye (no pitch, no link), then "Done - not a fit". Link / WhatsApp only after they show interest or ask; the pitch is never repeated.
+- [x] B8 Confidence gate + "Needs your review" drafts with "!" and reason; setting "Review replies before sending" (default ON).
+- [x] B9 First message fm5: only their own stated need, no post text in the prompt, never a link; no stated need -> no message, lead needs attention.
+- [x] B10 Tests for apology/provider, interested, unclear.
+- [x] C11 Solved Problem lines dimmed "resolved"; error texts are never cut; stored cut text cleaned.
+- [x] C12 / 13 Tests: pytest 391, vitest 216, tsc, build, smoke `round5_client.py` (17), `round3_client.py` (28), `round4_client.py` (13). Nothing was sent; chatting stayed stopped.
+
+## Round 5 measurements (real local models)
+- Regression cases: 6/6 with qwen2.5:3b + llama3.1:8b, 6/6 with qwen2.5:3b alone.
+- Gold set (45 labeled, query "need help/guidance with YouTube", stage 1 qwen2.5:3b only): recall 1/5 = 20% (judge v4: 33%), precision 1/1 = 100% (v4: 67%), 0 bad leads accepted. 3 of the 4 missed are old "good" labels the new rules reject on purpose (Irshad = helper, "watch my video" = promoter, bare "Yes"); the 4th (Luka) is "partly", which the strong model would still get to decide.
+
+## Round 5 audit result: 61 flagged, 4 kept (of 65 people with a chat or saved match)
+Kept:
+- Nekky Chinelo: Asks for: watch hours
+- Olivia Martin: Asks for: Stock Market analysis help
+- Rashid Owaisy: Asks for: learn the basics of Stock Market
+- Touseef Hussain Hobbies: Asks for: Guideline & Instruction for YouTube Automation
+
+| Flagged person | Reason |
+|---|---|
+| 4CA Creations | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| AArushi Bhattarai | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Abdul Rahim Ghouri | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Abdul Sattar YT | No need: only a short reply, states no need of their own (the quoted text was written by someone else) |
+| Aditya Maurya | Promoter / seller: sells or promotes their own channel / service |
+| Aditya Pal | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Aijaz Ali | Helper: only advises or answers someone else (the quoted text was written by someone else) |
+| Anna V. Harper | Promoter / seller: sells or promotes their own channel / service |
+| Anum Makhdoom | Helper: only advises or answers someone else |
+| Arslan Ali | No need: only a short reply, states no need of their own |
+| Ashik Mahbub (chat) | Rejected: the quote is from a text that promotes or advises, not from their own need (the quoted text was written by someone else) |
+| Awais Mirza | Seeker but not relevant: wants something else |
+| Ben Jack Wicker | Verification said no. Helper (the quoted text was written by someone else) |
+| Creepyhistory | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Devendra Pandey | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Digital Products Seller | Helper: only advises or answers someone else (the quoted text was written by someone else) |
+| Dipyaman Biswas | Helper: only advises or answers someone else (the quoted text was written by someone else) |
+| Eegraar Elee Elee | Helper: only advises or answers someone else |
+| Farid Molla | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Fozia Fozi | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Fozia Parveen | Promoter / seller |
+| Frank Frank | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Hameer Bhurgri | No need: only a short reply, states no need of their own |
+| Hamid Ali | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Hamza | Promoter / seller (the quoted text was written by someone else) |
+| Irshad Ali | Helper: only advises or answers someone else |
+| Jamarrio Poole | Promoter / seller |
+| Kashan Shahid | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Kitty Ahmad | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Laiba Imran | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Luka Khvedelidze (chat) | Seeker but not relevant: wants something else |
+| Maalik Saad (chat) | Promoter / seller: sells or promotes their own channel / service |
+| Mahdi Hasan | Verification said no. Seeker but not relevant: wants Budget |
+| Marcie Bables | No need of their own |
+| Michaela Chandler | Promoter / seller |
+| Naresh Kumar Yadav | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Nathan De Sousa | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Navjas Kaur | No need: only a short reply, states no need of their own (the quoted text was written by someone else) |
+| Oman News Urdu/Hindi | Seeker but not relevant: wants something else |
+| Omit Hassan | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Paweł Chrząszcz | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Rubina Parwaiz | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Sadam BaLoch | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Sadhin Hossain | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Sahil Khan | No need: only a short reply, states no need of their own |
+| Same To You | No need: only a short reply, states no need of their own |
+| Sana Mirza (chat) | No text written by this person is saved - nothing shows a need |
+| Saukat Roy | Promoter / seller: sells or promotes their own channel / service |
+| Sc Flow (chat) | Promoter / seller: sells or promotes their own channel / service |
+| Sheikh Iqra | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Sheraz Raza | Seeker but not relevant: wants something else |
+| Simo Amir | Promoter / seller: sells or promotes their own channel / service |
+| Syed Ghufran | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+| Tamema Saeed | Promoter / seller: sells or promotes their own channel / service |
+| Tanveer Ahmad | Promoter / seller: sells or promotes their own channel / service |
+| Tyler Bowler | Helper: only advises or answers someone else (the quoted text was written by someone else) |
+| Usman Hasan (chat) | Seeker but not relevant: wants something else |
+| VICKY | No need: only a short reply, states no need of their own |
+| Zeerak Square | Promoter / seller: sells or promotes their own channel / service |
+| خاموش زندگی اور محبت | Seeker but not relevant: wants something else |
+| 𝐌𝐮𝐬𝐢𝐜𝐜 𝐌𝐮𝐬𝐞𝐞𝐞 | Promoter / seller: sells or promotes their own channel / service (the quoted text was written by someone else) |
+
+## Round 5 decisions / known limits
+- Quality over quantity: some flags are probably too strict. The small model called "Same mine I need to get monitized" and "Need Monetized YouTube channel" promoters under the general help query; check "Needs attention" and press "This is a good lead" where the audit is wrong.
+- Usman Hasan (slow growth) is flagged because the query is "a tool for making videos faster". Maalik Saad is flagged because their own comment offers help ("I can help how to remove it").
+- A person in several analyses is judged against the newest query that picked them. Chats without an analysis (stock market) are judged only on "asks for something for themselves".
+- "stop messaging me / leave me alone / report" closes at once with no message; "not interested" gets the one goodbye.
+- With review ON the goodbye also waits for your approval; discarding it still closes the chat.
+- A message you type yourself in a running chat is still sent, also for a flagged person; first messages to flagged people are refused.
+- Not tested on real Facebook (fake world only). Round 4 item A4 (real thread inspection) is still open.

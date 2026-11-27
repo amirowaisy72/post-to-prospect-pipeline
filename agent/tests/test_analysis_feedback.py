@@ -74,8 +74,7 @@ def test_rejected_person_is_dropped_from_saved_results_and_never_returns(monkeyp
     def fake_llm(cfg, prompt, *a):
         if '"terms"' in prompt:
             return json.dumps({"terms": ["guide"]}), ""
-        if "THIS PERSON'S WORDS" in prompt:
-            words = prompt.split("THIS PERSON'S WORDS:")[1]
+        if "THIS PERSON'S OWN TEXTS" in prompt:
             return json.dumps(
                 {"who": "seeker", "fit": "strong", "evidence": "explicit", "score": 90,
                  "need": "guidance", "quote": "please guide kar de"}), ""

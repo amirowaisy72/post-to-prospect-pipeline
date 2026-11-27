@@ -59,7 +59,9 @@ from datetime import datetime, timedelta, timezone
 import first_message
 import followups
 import local_llm
+import audit
 import chat_noise
+import reply_brain
 import selfheal
 import shots
 import questions
@@ -170,6 +172,8 @@ def build_draft_prompt(
     end_goal: str = "",
     max_history: int = 8,
     fixed_rules: str = "",
+    intent: str = "",
+    link_ok: bool = True,
 ) -> str:
     """The prompt the local model receives for the next reply.
     Kept small (recent history only, each message trimmed) so a CPU
@@ -199,6 +203,10 @@ def build_draft_prompt(
     ]
     if fixed_rules:
         lines.append(fixed_rules)
+    if not link_ok:  # they did not ask yet: the model never even sees the link / number
+        topic = reply_brain.redact(topic)
+        end_goal = reply_brain.redact(end_goal)
+        lines = [reply_brain.redact(x) if x.startswith(("Rules:", "Goal:")) else x for x in lines]
     if (topic or "").strip() or (end_goal or "").strip():
         lines += [
             "",
@@ -218,7 +226,7 @@ def build_draft_prompt(
         "",
         f"The person ({profile_name}) was shortlisted from this "
         f"{source_type}: \u201c{_short(source_text, 240)}\u201d.",
-        f"Introduction used: {_short(script.get('introduction', ''), 200)}",
+        f"Introduction used: {_short(script.get('introduction', '') if link_ok else reply_brain.redact(script.get('introduction', '')), 200)}",
         "",
         "Conversation so far:",
         history_text,
@@ -226,6 +234,19 @@ def build_draft_prompt(
         "Write the next short message to send. Keep it under 3 short "
         "sentences. Reply with the message text only.",
     ]
+    if last_person:
+        lines.insert(
+            len(lines) - 2,
+            f"FIRST answer their LAST message: \u201c{_short(reply_brain.clean_message(last_person), 300)}\u201d"
+            + (f" (meaning: {reply_brain.LABELS.get(intent, intent)})" if intent else "")
+            + ". Never ignore it and never repeat something you already said.",
+        )
+    lines.insert(
+        len(lines) - 2,
+        "They asked or showed interest, so you MAY share the link / contact from the script once."
+        if link_ok
+        else "Do NOT include any link, phone number or WhatsApp: they have not asked for it yet.",
+    )
     return "\n".join(lines)
 
 
@@ -264,6 +285,8 @@ def draft_reply(
     topic="",
     end_goal="",
     post=None,
+    intent="",
+    link_ok=True,
 ):
     """Ask the LOCAL model for the next reply. Returns the message
     text, or None when the call fails (the reply stays queued and is
@@ -277,6 +300,8 @@ def draft_reply(
         topic=topic,
         end_goal=end_goal,
         fixed_rules=_COMPACT_RULES + _SCHEDULE_RULE,
+        intent=intent,
+        link_ok=link_ok,
     )
     prompt += "\nCurrent local time: " + time.strftime("%Y-%m-%d %H:%M, %A")
     model = local_llm.resolve_model("ollama", model)
@@ -401,6 +426,9 @@ def split_messages(text: str, max_parts: int = 2, max_chars: int = 500) -> list[
 # Watcher state (in memory only — a restart forgets it; the app
 # re-sends the watch list when it sees watching=false)
 # ----------------------------------------------------------------------
+# "Review replies before sending" is ON unless the owner switches it off.
+REVIEW_DEFAULT = True
+
 _WATCH_LOCK = threading.Lock()
 _WATCH: dict = {
     "active": False,
@@ -431,9 +459,12 @@ def set_watch(config: dict) -> None:
                 ),
                 "ollama_url": config.get("ollamaUrl") or "",
                 "daily_cap": int(config.get("dailyCap") or 0),
+                "review": bool(config.get("reviewReplies", REVIEW_DEFAULT)),
             }
         )
     _STOP.clear()
+    if _WATCH.get("review"):
+        db.hold_ready_replies()  # review just switched on: unapproved drafts wait for you too
     _WAKE.set()
 
 
@@ -574,6 +605,7 @@ def _watch_snapshot() -> dict:
             "model": _WATCH.get("model") or DEFAULT_MODEL,
             "ollama_url": _WATCH.get("ollama_url") or "",
             "daily_cap": int(_WATCH.get("daily_cap") or 0),
+            "review": bool(_WATCH.get("review", REVIEW_DEFAULT)),
         }
 
 
@@ -910,8 +942,10 @@ _SYSTEM_PREFIXES = (
     "you're now connected",
     "waved at",
 )
+# A clear "leave me alone" is closed at once, with no message at all. Softer refusals
+# ("not interested", an apology, "we are the provider") get one short polite goodbye.
 _STOP_RE = re.compile(
-    r"(stop (messag|text|contact)|not interested|leave me alone|"
+    r"(stop (messag|text|contact)|leave me alone|"
     r"don'?t (message|text|contact)|do not (message|text|contact)|"
     r"unsubscribe|report you|block you)",
     re.I,
@@ -1074,6 +1108,12 @@ def _read_thread_inner(
                 sent_at=_now_iso(),
                 created_at=_now_iso(),
             )
+    flagged = audit.flag_for(db, row.get("profile_url") or "")
+    if flagged:  # wrong lead: their message is kept for you, nothing is answered
+        db.set_chat_thread(thread_id, last_seen_text=last_text)
+        db.delete_reply(thread_id)
+        note(f"chat: {name} is flagged as a wrong lead - no automatic reply")
+        return
     if batch and _STOP_RE.search(" ".join(batch)):
         note(f"chat: {name} declined - closing chat")
         db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
@@ -1110,6 +1150,9 @@ def _draft_one(note=None) -> str:
         return "handled"
     name = thread.get("profile_name") or ""
     last_text = row.get("last_text") or ""
+    if audit.flag_for(db, thread.get("profile_url") or ""):
+        db.delete_reply(thread_id)
+        return "handled"
     set_activity("busy", "Writing reply: " + name)
     try:
         existing = db.list_chat_messages(thread_id)
@@ -1118,6 +1161,20 @@ def _draft_one(note=None) -> str:
         ][-30:]
         topic = (thread.get("topic") or "").strip()
         end_goal = (thread.get("end_goal") or "").strip()
+        owner_note = row.get("owner_note") or ""
+        batch = [b for b in (row.get("batch") or []) if (b or "").strip()]
+        # STEP 1 - what do they mean? (rules first, the model only when unclear)
+        said = {"intent": "", "sure": True}
+        if batch:
+            said = reply_brain.classify(batch, history, cfg["model"], cfg["ollama_url"])
+        intent = said["intent"]
+        if batch and not owner_note:
+            if intent in reply_brain.CLOSE_INTENTS:
+                return _close_draft(thread_id, version, name, batch, intent, history, cfg, last_text, note)
+            if intent == "spam":
+                note(f"chat: {name} only promotes something - done, not a fit")
+                _done_not_a_fit(thread_id, last_text, "They only promote something - nothing was answered")
+                return "handled"
         # Did the person just do what the end goal asks? Then the chat
         # is Completed and nothing more is ever written to it.
         if end_goal and row.get("batch"):
@@ -1131,6 +1188,7 @@ def _draft_one(note=None) -> str:
                 db.delete_reply(thread_id)
                 followups.clear(thread_id)
                 return "handled"
+        link_ok = reply_brain.link_allowed(history, intent) or bool(owner_note and reply_brain.has_contact(owner_note))
         if row.get("owner_note"):
             history.append(
                 {
@@ -1148,6 +1206,8 @@ def _draft_one(note=None) -> str:
             ollama_url=cfg["ollama_url"],
             topic=topic,
             end_goal=end_goal,
+            intent=intent,
+            link_ok=link_ok,
         )
         if not draft:
             retry = (
@@ -1174,8 +1234,7 @@ def _draft_one(note=None) -> str:
             return "handled"
         elif up.startswith("END_CHAT"):
             note(f"chat: {name} wants to end the chat")
-            db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
-            db.delete_reply(thread_id)
+            _done_not_a_fit(thread_id, last_text, "They want to end the chat")
             return "handled"
         elif up.startswith("ASK_USER"):
             q = draft.split(":", 1)[1].strip() if ":" in draft else ""
@@ -1189,11 +1248,87 @@ def _draft_one(note=None) -> str:
             db.set_chat_thread(thread_id, last_seen_text=last_text)
             db.delete_reply(thread_id)
             return "handled"
-        if not db.finish_draft(thread_id, version, draft):
+        # STEP 2 - the confidence gate: may this go out by itself?
+        issues = reply_brain.problems(draft, history, link_ok)
+        if reply_brain.has_contact(draft) and not link_ok:
+            draft = reply_brain.strip_contact_sentences(draft) or draft
+        reasons = []
+        if cfg["review"]:
+            reasons.append("Review replies before sending is ON")
+        if batch and not owner_note:
+            if intent not in reply_brain.AUTO_INTENTS or not said["sure"]:
+                reasons.append(reply_brain.LABELS.get(intent, "The intent is not clear"))
+            elif not cfg["review"] and not reply_brain.on_topic(batch[-1], draft, cfg["model"], cfg["ollama_url"]):
+                reasons.append("The reply may not answer their last message")
+        reasons += issues
+        if not db.finish_draft(
+            thread_id, version, draft, state="review" if reasons else "ready",
+            intent=intent, reason=" · ".join(reasons),
+        ):
             return "handled"  # newer messages arrived: it will be written again
+        if reasons:
+            note(f"chat: the reply to {name} waits for your review ({reasons[-1]})")
         return "drafted"
     finally:
         set_activity("idle")
+
+
+def _done_not_a_fit(thread_id: str, last_text: str, why: str) -> None:
+    """Done - not a fit: nothing is ever written to this chat by itself again."""
+    db.set_chat_thread(thread_id, status="done", outcome="not-a-fit", last_seen_text=last_text)
+    db.delete_reply(thread_id)
+    followups.clear(thread_id)
+    db.add_chat_event(thread_id, "info", f"Done - not a fit: {why}")
+
+
+def _close_draft(thread_id, version, name, batch, intent, history, cfg, last_text, note) -> str:
+    """One short polite goodbye - fixed text, so it can hold no pitch and no link."""
+    goodbye = reply_brain.close_text(batch[-1])
+    if any(m.get("role") == "agent" and (m.get("text") or "").strip() == goodbye for m in history):
+        _done_not_a_fit(thread_id, last_text, reply_brain.LABELS[intent])
+        return "handled"
+    review = bool(cfg["review"])
+    reason = f"{reply_brain.LABELS[intent]} - a short goodbye without pitch or link; the chat is then Done"
+    if not db.finish_draft(
+        thread_id, version, goodbye, state="review" if review else "ready",
+        intent=intent, reason=reason if review else "", after_send="close",
+    ):
+        return "handled"
+    note(f"chat: {name}: {reply_brain.LABELS[intent]} - polite goodbye, no pitch")
+    return "drafted"
+
+
+def approve_draft(thread_id: str, text: str = "") -> tuple[bool, str]:
+    """One click: send the draft waiting for review (optionally edited by the owner)."""
+    item = db.get_reply(thread_id)
+    row = db.get_chat_thread(thread_id) or {}
+    if not item or item.get("state") not in ("review", "ready"):
+        return False, "There is no reply waiting for this chat"
+    flagged = audit.flag_for(db, row.get("profile_url") or "")
+    if flagged:
+        return False, f"{audit.LABEL}: {flagged}"
+    final = (text or item.get("draft") or "").strip()
+    if not final:
+        return False, "The reply is empty"
+    if safety.violates_safety(final):
+        return False, "The reply breaks a safety rule (money, passwords, guarantees or claiming to be human)"
+    db.approve_reply(thread_id, final)
+    _WAKE.set()
+    return True, ""
+
+
+def discard_draft(thread_id: str) -> bool:
+    """The owner does not want this reply. A goodbye that is dropped still closes the chat."""
+    item = db.get_reply(thread_id)
+    if not item:
+        return False
+    if item.get("after_send") == "close":
+        _done_not_a_fit(thread_id, item.get("last_text") or "", "closed by you without a message")
+    else:
+        db.set_chat_thread(thread_id, last_seen_text=item.get("last_text") or "")
+        db.delete_reply(thread_id)
+        db.add_chat_event(thread_id, "info", "Draft reply discarded by you")
+    return True
 
 
 def draft_pending(limit: int | None = None, note=None) -> dict:
@@ -1249,6 +1384,9 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
         ):
             db.delete_reply(thread_id)
             continue
+        if audit.flag_for(db, row.get("profile_url") or ""):
+            db.delete_reply(thread_id)
+            continue  # wrong lead: nothing is sent
         if thread_id not in approved:
             continue  # approval gate: only watched (approved) chats
         if (item.get("retry_after") or "") > now_key:
@@ -1297,6 +1435,8 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
                 summary["replied"] += 1
                 db.set_chat_thread(thread_id, last_seen_text=last_part)
                 db.delete_reply(thread_id)
+                if item.get("after_send") == "close":
+                    _done_not_a_fit(thread_id, last_part, "polite goodbye sent, no pitch")
             elif fail_detail:
                 _send_failed(thread_id, item, fail_detail, note)
         finally:
@@ -1663,6 +1803,21 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
                 created_at=_now_iso(),
             )
 
+    # A FIRST message never goes to a wrong lead or on someone else's words. (In a chat that
+    # already runs, a message you type yourself is still yours to send.)
+    started = any(m.get("role") == "agent" and m.get("delivery") == "sent" for m in db.list_chat_messages(thread_id))
+    refused = "" if started else audit.flag_for(db, profile_url)
+    refused = f"{audit.LABEL}: {refused}" if refused else ""
+    if not refused and not started and audit.foreign_claim(db, profile_url, payload.get("sourceText") or ""):
+        refused = "The quoted text was written by someone else, not by this person"
+    if refused:
+        result["detail"] = f"{refused} - not sent"
+        set_send_stage(message_id, "failed", result["detail"])
+        _record_failed_first_message()
+        queue_done(thread_id)
+        db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        db.add_chat_event(thread_id, "audit", result["detail"])
+        return result
     if count_sent_today(account_id) >= cap:
         result["detail"] = (
             f"daily limit reached ({cap} messages today) — " "no outbound"

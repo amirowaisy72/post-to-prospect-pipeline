@@ -31,6 +31,10 @@ def build_router(db) -> APIRouter:
     @r.post("/analysis/start")
     async def start(request: Request):
         b = await _body(request)
+        if (b.get("provider") or "ollama") == "ollama":
+            import ai_roles
+
+            ai_roles.save(db, analysisModel=b.get("model"), verifyModel=b.get("verifyModel"), ollamaUrl=b.get("ollamaUrl"))
         run_id, err = eng.start_run(db, b)
         if err:
             return _err(err, 409 if "already running" in err else 400)

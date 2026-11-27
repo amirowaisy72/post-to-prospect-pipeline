@@ -97,7 +97,14 @@ export interface Lead {
   /** pending = the local AI is still writing it; ready = written by
    * the AI or edited by you; fallback = the AI was unavailable and a
    * plain template was used (you can regenerate). */
-  firstMessageState?: "pending" | "ready" | "fallback";
+  /** "none" = no message is written: their own words state no need, or the audit flagged them. */
+  firstMessageState?: "pending" | "ready" | "fallback" | "none";
+  /** Why there is no first message. */
+  noMessageReason?: string;
+  /** A stored opening message that must not be used any more (kept, never sent). */
+  oldFirstMessage?: string;
+  /** "Wrong lead (auto-audit)": not a seeker, or their need is not what you offer. */
+  audit?: { reason: string };
   /** Prompt version the AI used for firstMessage. A different (older)
    * version means the message is regenerated just before the chat starts. */
   firstMessageVersion?: string;
@@ -158,6 +165,12 @@ export interface Settings {
   model: string;
   ollamaUrl: string;
   geminiApiKey: string;
+  /** Stage 2: the stronger local model that re-checks the best candidates ("" = automatic). */
+  verifyModel?: string;
+  /** The local model that writes first messages and replies ("" = automatic). */
+  writeModel?: string;
+  /** Every AI reply waits for your one-click approval (default ON). */
+  reviewReplies?: boolean;
   /** Local chat agent (run-agent.bat) the Inbox talks to. */
   agentUrl: string;
   /** Outreach limits (optional; see outreachSettings() for defaults). */
@@ -224,6 +237,10 @@ export interface ChatThread {
   channel?: "messenger" | "comment";
   /** Exact link to the comment the person was found from ('' = old record, re-sync). */
   commentUrl?: string;
+  /** "Wrong lead (auto-audit)": nothing automatic is sent to this chat. */
+  audit?: { reason: string };
+  /** "not-a-fit" = closed after they said no / were not a fit. */
+  outcome?: string;
 }
 
 export type ChatMessageRole = "agent" | "candidate" | "system";

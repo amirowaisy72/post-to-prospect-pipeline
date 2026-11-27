@@ -185,6 +185,12 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         if not (it.get("commentUrl") or it.get("postUrl")):
             rejected.append({"threadId": tid, "reason": "no comment or post link - re-sync the source"})
             continue
+        import audit
+
+        flagged = audit.flag_for(db, it.get("profileUrl") or "")
+        if flagged:
+            rejected.append({"threadId": tid, "reason": f"{audit.LABEL}: {flagged}"})
+            continue
         existing = db.get_comment_action(tid)
         if existing and existing["state"] not in ("failed",):
             rejected.append({"threadId": tid, "reason": "already in the comment flow"})
@@ -310,7 +316,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
                 state="approved" if step["action"] == "retry" and attempts < MAX_ATTEMPTS else "failed",
             )
             db.add_chat_event(a["thread_id"], "retry" if attempts < MAX_ATTEMPTS else "error",
-                              f"Comment not posted ({detail[:80]})" + (" - will retry" if attempts < MAX_ATTEMPTS else ""))
+                              f"Comment not posted ({selfheal.plain_error(detail)})" + (" - will retry" if attempts < MAX_ATTEMPTS else ""))
     return posted
 
 

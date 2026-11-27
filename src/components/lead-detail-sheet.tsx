@@ -47,6 +47,12 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
               {lead.category && <Badge variant="info">{lead.category}</Badge>}
             </div>
 
+            {lead.audit && (
+              <p className="mt-4 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm" role="status">
+                <strong>{t("Wrong lead (auto-audit)")}</strong> — {lead.audit.reason}
+              </p>
+            )}
+
             <section className="mt-6">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("Why this is a lead")}</h3>
               <p className="mt-1.5 text-sm text-foreground">{lead.reason}</p>
@@ -64,6 +70,15 @@ export function LeadDetailSheet({ leadId, onClose }: { leadId: string | null; on
               <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t("First message")}</h3>
               {lead.firstMessageState === "pending" ? (
                 <p className="mt-1.5 text-sm text-muted-foreground">{t("The local AI is writing the opening message… (the agent must be running; it continues by itself.)")}</p>
+              ) : lead.firstMessageState === "none" ? (
+                <>
+                  <p className="mt-1.5 text-sm text-muted-foreground">{lead.noMessageReason || t("No first message")}</p>
+                  {!lead.audit && (
+                    <Button size="sm" variant="outline" className="mt-2" onClick={() => regenerateLeadFirstMessage(lead.id)}>
+                      <Sparkles /> {t("Write with AI")}
+                    </Button>
+                  )}
+                </>
               ) : (
                 <>
                   <Textarea

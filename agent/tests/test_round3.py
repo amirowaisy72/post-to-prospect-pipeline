@@ -386,7 +386,7 @@ GOOD = "Hi Sana! I saw your comment about needing a tool for AI videos. I can he
 
 
 def test_prompt_version_was_bumped_and_prompt_forbids_feelings():
-    assert first_message.PROMPT_VERSION == "fm4"
+    assert first_message.PROMPT_VERSION == "fm5"
     prompt = first_message.build_prompt("Sana Mirza", "comment", "I need a tool for AI videos")
     assert "NEED" in prompt and "feelings" in prompt.lower()
 
@@ -405,7 +405,7 @@ def test_model_answer_with_feelings_falls_back_to_the_template(monkeypatch):
     assert res["source"] == "template" and "feeling" not in res["text"].lower()
     monkeypatch.setattr(first_message.local_llm, "generate", lambda *a, **k: (GOOD, ""))
     res = first_message.generate("Sana Mirza", "comment", "I need a tool for AI videos")
-    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm4"
+    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm5"
 
 
 # ---------------------------------------------------------------- link / WhatsApp only in Messenger
@@ -433,9 +433,9 @@ def test_owner_script_contact_lines_are_removed_before_the_comment_prompt():
     assert "Never write any link, phone number" in prompt
 
 
-def test_messenger_opener_with_script_contact_is_still_allowed():
+def test_first_message_never_carries_a_contact_even_with_a_script():
     text = "Hi Sana! I saw your comment about needing a tool for AI videos. I can help. Our site: example.com, WhatsApp +92 300 1234567."
-    assert first_message.acceptable(text, "english", has_script=True)
+    assert not first_message.acceptable(text, "english", has_script=True)
 
 
 # ---------------------------------------------------------------- human assist

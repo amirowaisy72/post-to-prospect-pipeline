@@ -130,7 +130,7 @@ function AnalysisHome() {
     return () => window.clearInterval(t);
   }, [loadRuns, liveRun]);
 
-  const settings = { provider, model: model.trim(), geminiKey, ollamaUrl, excludeUrls: leadUrls };
+  const settings = { provider, model: model.trim(), geminiKey, ollamaUrl, excludeUrls: leadUrls, verifyModel: state.settings.verifyModel ?? "" };
 
   const doStart = async (training?: Training, rescan = false) => {
     if (liveRun || starting) return;

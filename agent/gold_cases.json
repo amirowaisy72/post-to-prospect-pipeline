@@ -1,0 +1,21 @@
+{
+  "criteria": "People who need a tool for making YouTube videos faster.",
+  "cases": [
+    {"id": "promoter-on-a-need-post", "name": "Case Promoter", "expect": "no", "role": "provider", "kind": "comment",
+     "otherAuthor": "Post Writer", "otherText": "Need Monetized YouTube channel",
+     "text": "Can every one seeing this pls watch this video and support the channel If you have the time could you also watch the other vids on this channel and share with other people https://www.youtube.com/watch?v=XXXXXXXXXXX YOUTUBE.COM My Dream Was Stolen"},
+    {"id": "helper-answering-a-question", "name": "Case Helper", "expect": "no", "role": "helper", "kind": "comment",
+     "otherAuthor": "Post Writer", "otherText": "Video viral nahi ho rahi kya wajah ho sakti hai please guide kar de",
+     "text": "Ap intizar kare sab ho jaye ga ap post karte rahe slow slow grow hota he youtube me"},
+    {"id": "seeker-but-irrelevant", "name": "Case Chess", "expect": "no", "role": "seeker", "kind": "post",
+     "text": "Help needed Friends, I need your help! I have a YouTube channel with 4K subscribers. My content is about chess, and for those of you who know about this, could you tell me how risky my channel is for 'reused content'? My Shorts mostly consist of clips from official chess channels and I do freeze-edits on them."},
+    {"id": "scriptwriter-selling", "name": "Case Writer", "expect": "no", "role": "provider", "kind": "comment",
+     "otherAuthor": "Post Writer", "otherText": "Could you tell me how risky my channel is for 'reused content'?",
+     "text": "Usually what's allowed is you gave your own voice. Try using your own voice as narration and don't use all the clips from the original videos. If you need a faster video script done, message me and I will write it for you."},
+    {"id": "genuine-own-post", "name": "Case Editor Need", "expect": "yes", "role": "seeker", "kind": "post",
+     "text": "I need a tool to make my YouTube videos faster. Editing one video takes me two full days, any suggestion?"},
+    {"id": "genuine-comment", "name": "Case Faceless", "expect": "yes", "role": "seeker", "kind": "comment",
+     "otherAuthor": "Post Writer", "otherText": "How often do you upload on YouTube?",
+     "text": "Which tool can I use to make faceless videos quickly? I want to upload daily but editing takes me too long."}
+  ]
+}

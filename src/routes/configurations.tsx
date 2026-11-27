@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { createDefaultSettings, DEFAULT_AGENT_URL, DEFAULT_CRITERIA, DEFAULT_OLLAMA_URL } from "@/lib/seed";
 import { outreachSettings } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
+import { aiRoles, type AiRoles } from "@/lib/chat-client";
 import type { AiProvider, DatabaseKind, Settings } from "@/lib/types";
 import { translate as tr } from "@/lib/i18n";
 
@@ -118,6 +119,16 @@ function ConfigurationsPage() {
   const patch = <K extends "criteria" | "leadRules" | "sourcing" | "database" | "outreach">(k: K, v: Partial<NonNullable<Settings[K]>>) =>
     setForm((f) => ({ ...f, [k]: { ...(f[k] ?? {}), ...v } }));
   const outreach = outreachSettings(form);
+  // which model really does which job (and a plain note when one is missing)
+  const [roles, setRoles] = useState<AiRoles | null>(null);
+  useEffect(() => {
+    void aiRoles(form.agentUrl, {
+      analysisModel: form.provider === "ollama" ? form.model : "",
+      verifyModel: form.verifyModel ?? "",
+      writeModel: form.writeModel ?? "",
+      ollamaUrl: form.ollamaUrl,
+    }).then((r) => setRoles(r.ok && typeof r.value?.writeModel === "string" ? r.value : null));
+  }, [form.agentUrl, form.provider, form.model, form.verifyModel, form.writeModel, form.ollamaUrl]);
 
   const { preferredMinAge, gentleMinAge } = form.leadRules;
   const agesValid = Number.isInteger(preferredMinAge) && Number.isInteger(gentleMinAge) && gentleMinAge <= preferredMinAge;
@@ -153,7 +164,7 @@ function ConfigurationsPage() {
             </Select>
           </div>
           <div className="space-y-1.5">
-            <ModelPicker provider={form.provider} model={form.model} geminiKey={form.geminiApiKey} ollamaUrl={form.ollamaUrl} agentUrl={form.agentUrl} onChange={(m) => set("model", m)} />
+            <ModelPicker label={tr("Analysis model")} provider={form.provider} model={form.model} geminiKey={form.geminiApiKey} ollamaUrl={form.ollamaUrl} agentUrl={form.agentUrl} onChange={(m) => set("model", m)} />
             <Label htmlFor="cfg-model">{tr("Or type the model name yourself")}</Label>
             <Input
               id="cfg-model"
@@ -165,6 +176,16 @@ function ConfigurationsPage() {
             <p className="text-xs text-muted-foreground">
               {tr("For example")} <span className="font-mono">{tr("gemini-3.8-flash")}</span> {tr("for Gemini, or")} <span className="font-mono">{tr("llama3.1:8b")}</span> {tr("for Ollama.")}
             </p>
+          </div>
+          <div className="space-y-1.5">
+            <ModelPicker label={tr("Verification model")} autoLabel={tr("Automatic (llama3.1:8b if installed)")} provider="ollama" model={form.verifyModel ?? ""} geminiKey="" ollamaUrl={form.ollamaUrl} agentUrl={form.agentUrl} onChange={(m) => set("verifyModel", m)} />
+            <p className="text-xs text-muted-foreground">{tr("Re-checks only the best candidates of the Analysis model. Slower, stricter.")}</p>
+            {roles?.verifyNote && <p className="text-xs text-warning">{roles.verifyNote}</p>}
+          </div>
+          <div className="space-y-1.5">
+            <ModelPicker label={tr("Writing model")} autoLabel={tr("Automatic (llama3.1:8b if installed)")} provider="ollama" model={form.writeModel ?? ""} geminiKey="" ollamaUrl={form.ollamaUrl} agentUrl={form.agentUrl} onChange={(m) => set("writeModel", m)} />
+            <p className="text-xs text-muted-foreground">{tr("Writes first messages and replies.")}</p>
+            {roles?.writeNote && <p className="text-xs text-warning">{roles.writeNote}</p>}
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="cfg-key">{tr("Gemini API key")}</Label>
@@ -184,6 +205,20 @@ function ConfigurationsPage() {
         </Section>
 
         <Section icon={<Bot className="size-4" />} title={tr("Chat agent")} description={tr("Local agent that delivers Inbox chats to Messenger (run-agent.bat).")}>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1 size-4"
+              checked={form.reviewReplies ?? true}
+              onChange={(e) => set("reviewReplies", e.target.checked)}
+            />
+            <span>
+              <span className="font-medium">{tr("Review replies before sending")}</span>
+              <span className="block text-xs text-muted-foreground">
+                {tr("ON: every AI reply is a draft you approve with one click. OFF: only clear, on-topic replies go out by themselves; the rest still waits for you.")}
+              </span>
+            </span>
+          </label>
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <Label htmlFor="cfg-agent">{tr("Agent URL")}</Label>

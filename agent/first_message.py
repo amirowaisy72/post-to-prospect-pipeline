@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import re
 
+import comment_flow
 import local_llm
+import reply_brain
+import roles
 import safety
 
 # Bump when the prompt / validation changes: the app regenerates older,
 # not hand-edited opening messages just before a chat starts.
-PROMPT_VERSION = "fm4"
+PROMPT_VERSION = "fm5"
 
 _SCRIPT_LIMIT = 1500
 
@@ -61,7 +64,7 @@ def template_message(
         return f"{greet}我看到了你的{'帖子' if kind == 'post' else '评论'}：“{snippet}”。如果你还需要帮助，我很乐意帮忙。"
     greet = f"Hi {first}! " if first else "Hi! "
     base = f"{greet}I read your {kind} where you said “{snippet}”."
-    intro = ((script or {}).get("introduction") or "").strip()
+    intro = reply_brain.redact((script or {}).get("introduction") or "").strip()
     return f"{base} {intro}".strip() if intro else f"{base} Would love to help if that is still on your mind."
 
 
@@ -92,17 +95,20 @@ def build_prompt(
         "Output the message text only.",
         safety.language_rule(lang),
         f"Person's first name: {_first_name(name) or 'unknown'}",
-        f"Their {kind} (they are asking for help or a tool): “{_trim(quote, 280)}”",
+        f"THEIR OWN words ({kind}): “{_trim(quote, 280)}”",
+        "These words are the ONLY thing you know about them. Mention only the need stated there; "
+        "never add a topic, a detail or a need that is not in those words.",
     ]
-    if post_text and where in ("comment", "reply"):
-        lines.append(f"It was under this post: “{_trim(post_text, 160)}”")
-    intro = (script.get("introduction") or "").strip()
+    # the post they answered is someone else's text: it is never shown to the writer
+    # (that is how a first message once claimed something the person never wrote)
+    intro = reply_brain.redact(script.get("introduction") or "").strip()
     if intro:
         lines.append(f"About me (use only if short): {_trim(intro, 160)}")
     tone = (script.get("tone") or "").strip()
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")
-    topic, end_goal = (topic or "").strip(), (end_goal or "").strip()
+    topic = reply_brain.redact(topic or "").strip()
+    end_goal = reply_brain.redact(end_goal or "").strip()
     if topic:
         lines += [
             "",
@@ -203,6 +209,10 @@ def acceptable(text: str, language: str = "english", has_script: bool = False) -
         or seeks_advice(text)
         or mentions_feelings(text)
         or safety.violates_safety(text)
+        # the first message never carries a link, a phone number or WhatsApp
+        or comment_flow._LINK_RE.search(text)
+        or comment_flow._PHONE_RE.search(text)
+        or re.search(r"(?i)\b(whats\s?app|wa\.me|telegram)\b", text)
     ):
         return False
     if language == "chinese":
@@ -229,6 +239,15 @@ def generate(
     """{'text', 'language', 'source': 'ai' | 'template', 'error',
     'promptVersion'}. Never raises. Local model only."""
     lang = detect_language(quote)
+    if not roles.states_need(quote, "post" if (where or "").lower() == "post" else "comment"):
+        return {
+            "text": "",
+            "language": lang,
+            "source": "none",
+            "noNeed": True,
+            "error": "Their own words do not state a need - no first message is written",
+            "promptVersion": PROMPT_VERSION,
+        }
     has_script = bool((topic or "").strip())
     prompt = build_prompt(name, where, quote, script, post_text, lang, topic, end_goal)
     text, err = "", ""

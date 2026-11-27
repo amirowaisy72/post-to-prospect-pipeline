@@ -161,10 +161,12 @@ class FakeFB:
 
     def read_thread_messages(self, page, url, ctx):
         name = THREADS.get(url) or ""
-        return [{"text": t, "side": "me"} for n, t in STATE["sent"] if n == name]
+        mine = [{"text": t, "side": "me"} for n, t in STATE["sent"] if n == name]
+        theirs = STATE.get("theirs", {}).get(name)
+        return mine + ([{"text": theirs, "side": "them"}] if theirs else [])
 
     def read_messenger_threads(self, page, ctx, source="inbox"):
-        return []
+        return STATE.get("inbox", []) if source == "inbox" else []
 
     def send_thread_message(self, page, url, text, ctx):
         name = (ctx or {}).get("profile_name") or ""
@@ -188,6 +190,37 @@ class FakeFB:
 
 
 main.FacebookWorker = FakeFB
+
+# ---- fake local AI (Round 5): a careless judge and a simple writer; nothing talks to Ollama
+import ai_roles  # noqa: E402
+import analysis_index  # noqa: E402
+import local_llm  # noqa: E402
+
+ai_roles.installed = lambda url="": {"qwen2.5:3b", "llama3.1:8b"}
+analysis_index._embed = lambda cfg, texts: [[1.0] + [0.0] * 767 for _ in texts]
+
+
+def fake_judge(cfg, prompt, *a):
+    if "THIS PERSON'S OWN TEXTS" not in prompt:
+        return '{"ok": true, "terms": ["video"]}', ""
+    own = prompt.split("THIS PERSON'S OWN TEXTS:")[1].split("CONTEXT (written")[0]
+    text = own.split("] ", 1)[1].strip()
+    solves = "no" if "reused content" in own else "yes"  # everybody else: "a seeker", as small models do
+    return json.dumps({"who": "seeker", "need": "videos", "solves": solves, "quote": text[:80]}), ""
+
+
+def fake_generate(prompt, model="", url="", **k):
+    if "Classify the LAST message" in prompt:
+        return '{"intent": "unclear", "sure": "no"}', ""
+    if "one word: YES or NO" in prompt:
+        return "YES", ""
+    if "MAY share the link" in prompt:
+        return "Here it is: https://youtu.be/abc123XYZ", ""
+    return "Could you tell me a bit more?", ""
+
+
+analysis_engine._llm = fake_judge
+local_llm.generate = fake_generate
 
 
 from fastapi import APIRouter, Request  # noqa: E402
@@ -230,6 +263,27 @@ async def _seed(request: Request):
         conn.execute("INSERT OR REPLACE INTO analysis_runs (id, account_id, created_at, status, matches) VALUES ('r9', 'acc-1', 'now', 'done', ?)",
                      (json.dumps([match]),))
     return {"post": post, "profile": who}
+
+
+@t.post("/_t/seedcases")
+async def _cases(request: Request):
+    """The regression cases as synced posts / comments."""
+    import gold_cases
+
+    criteria, _ = gold_cases.load()
+    data = json.loads(gold_cases.CASES_FILE.read_text(encoding="utf-8"))["cases"]
+    db.upsert_source("s5", "Cases", "group", "https://www.facebook.com/groups/5/", None, "joined", "acc-1")
+    out = {}
+    for n, c in enumerate(data, 1):
+        who = f"https://www.facebook.com/groups/5/user/30000000{n:04d}/"
+        own_post = c["kind"] == "post"
+        db.save_post({"source_id": "s5", "account_id": "acc-1", "post_url": f"https://www.facebook.com/groups/5/posts/{n}/",
+                      "author_name": c["name"] if own_post else f"Other {n}",
+                      "author_url": who if own_post else f"https://www.facebook.com/groups/5/user/40000000{n:04d}/",
+                      "text": c["text"] if own_post else c["otherText"], "collected_at": "2026-01-01T00:00:00+00:00",
+                      "comments": [] if own_post else [{"author_name": c["name"], "author_url": who, "text": c["text"], "replies": []}]})
+        out[c["id"]] = {"name": c["name"], "url": who, "text": c["text"], "other": c.get("otherText", ""), "expect": c["expect"]}
+    return {"criteria": criteria, "cases": out}
 
 
 @t.post("/_t/navigate")

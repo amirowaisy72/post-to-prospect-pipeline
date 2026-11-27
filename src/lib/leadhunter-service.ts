@@ -864,18 +864,25 @@ export function leadHasChat(state: AppState, lead: Lead): boolean {
 
 /** Current opening-message prompt version (must equal
  * first_message.PROMPT_VERSION in the agent; a test checks it). */
-export const FIRST_MESSAGE_VERSION = "fm4";
+export const FIRST_MESSAGE_VERSION = "fm5";
 
 /** A lead that is still to be worked: no chat yet and not set aside
  * by an older Reject. Leads with a chat live in "In Inbox". */
 export function isOpenLead(state: AppState, lead: Lead): boolean {
-  return lead.status !== "rejected" && lead.status !== "completed" && !leadHasChat(state, lead);
+  return !needsAttention(lead) && lead.status !== "rejected" && lead.status !== "completed" && !leadHasChat(state, lead);
+}
+
+/** Flagged by the audit, or no honest first message can be written. */
+export const needsAttention = (lead: Lead): boolean => !!lead.audit || lead.firstMessageState === "none";
+
+export function attentionLeads(state: AppState, accountId: string): Lead[] {
+  return state.leads.filter((l) => l.accountId === accountId && needsAttention(l));
 }
 
 /** Leads (of this account) whose chat already started: kept with all
  * their data but hidden from the main Leads list. */
 export function inboxLeads(state: AppState, accountId: string): Lead[] {
-  return state.leads.filter((l) => l.accountId === accountId && leadHasChat(state, l));
+  return state.leads.filter((l) => l.accountId === accountId && !needsAttention(l) && leadHasChat(state, l));
 }
 
 // Old (v1) opening messages that asked the PERSON for advice.
@@ -938,7 +945,7 @@ export function planLeadChats(state: AppState, accountId: string): LeadChatPlan 
   const plan: LeadChatPlan = { eligible: [], waitingForMessage: 0, alreadyChatted: 0, badLink: 0 };
   for (const lead of state.leads) {
     if (lead.accountId !== accountId) continue;
-    if (lead.status === "rejected" || lead.status === "completed") continue;
+    if (lead.audit || lead.status === "rejected" || lead.status === "completed") continue;
     if (leadHasChat(state, lead)) {
       plan.alreadyChatted += 1;
       continue;
@@ -979,7 +986,7 @@ export function planMoveToInbox(state: AppState, accountId: string, onlyIds?: st
   for (const lead of state.leads) {
     if (lead.accountId !== accountId) continue;
     if (onlyIds && !onlyIds.includes(lead.id)) continue;
-    if (lead.status === "rejected" || lead.status === "completed") continue;
+    if (needsAttention(lead) || lead.status === "rejected" || lead.status === "completed") continue;
     if (leadHasChat(state, lead)) {
       plan.alreadyInInbox += 1;
       continue;
@@ -1048,6 +1055,8 @@ export function startNotStartedChats(
     const thread = next.threads.find((t) => t.id === id);
     if (!thread || thread.status !== "not-started") continue;
     const lead = leadForThread(next, thread);
+    // a wrong lead is never started; without a stated need there is no first message
+    if (thread.audit || lead?.audit || (way === "messenger" && lead?.firstMessageState === "none")) continue;
     const messageId = newId("msg");
     const updated: ChatThread = { ...thread, status: "active", channel: way };
     next = { ...next, threads: next.threads.map((t) => (t.id === id ? updated : t)) };
@@ -1194,6 +1203,18 @@ export function setLeadFirstMessage(
 }
 
 /** Ask for a fresh AI-written opening message for this lead. */
+/** Their own words state no need: the lead gets no first message and needs attention. */
+export function setNoFirstMessage(state: AppState, leadId: string, reason: string): AppState {
+  return {
+    ...state,
+    leads: state.leads.map((l) => {
+      if (l.id !== leadId || l.firstMessageState !== "pending") return l;
+      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = l;
+      return { ...rest, firstMessageState: "none" as const, noMessageReason: reason, ...(old ? { oldFirstMessage: old } : {}) };
+    }),
+  };
+}
+
 export function requestLeadFirstMessage(state: AppState, leadId: string): AppState {
   if (!state.leads.some((l) => l.id === leadId)) return state;
   return {
@@ -1826,7 +1847,7 @@ export interface LiveChatThread {
   /** Sent, but its Messenger link is not visible yet (recovered in the background). */
   linkPending?: boolean;
   /** Timeline lines: "Commented on post 10:15", "Reply received" ... (shot = screenshot file of a problem). */
-  events?: { id: string; kind: string; text: string; createdAt: string; shot?: string }[];
+  events?: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean }[];
   /** Round 3: what is wrong with this chat ('' = nothing), a plain sentence, and browser-help state. */
   problem?: string;
   problemText?: string;
@@ -1835,6 +1856,10 @@ export interface LiveChatThread {
   unverified?: boolean;
   /** Bogus messages the agent deleted: the app removes them too. */
   removedMessageIds?: string[];
+  /** Round 5: a reply waiting for your approval, why the chat ended, and the audit flag. */
+  review?: { draft: string; reason: string; intent: string; close: boolean } | null;
+  outcome?: string;
+  audit?: { reason: string } | null;
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;
@@ -2000,6 +2025,27 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
       result = setThreadStatus(result, t.id, "completed");
     }
   }
+  // "Done - not a fit" (applied once: reopening the chat by hand stays your choice) and audit flags.
+  for (const thread of live) {
+    let t = result.threads.find((x) => x.id === thread.threadId);
+    if (!t) continue;
+    if (thread.outcome === "not-a-fit" && t.outcome !== "not-a-fit" && t.status !== "not-started") {
+      result = setThreadStatus(result, t.id, "done");
+      result = { ...result, threads: result.threads.map((x) => (x.id === thread.threadId ? { ...x, outcome: "not-a-fit" } : x)) };
+      t = result.threads.find((x) => x.id === thread.threadId)!;
+    }
+    if (thread.audit !== undefined && (t.audit?.reason ?? null) !== (thread.audit?.reason ?? null)) {
+      const flag = thread.audit;
+      result = {
+        ...result,
+        threads: result.threads.map((x) => {
+          if (x.id !== thread.threadId) return x;
+          const { audit: _a, ...rest } = x;
+          return flag ? { ...rest, audit: { reason: flag.reason } } : rest;
+        }),
+      };
+    }
+  }
   return result;
 }
 
@@ -2060,4 +2106,105 @@ export function applyCommentLinks(state: AppState, links: { key: string; comment
     return hasCommentId(url) ? { ...t, commentUrl: url as string } : t;
   });
   return { ...next, threads };
+}
+
+// ---------------------------------------------------------------------
+// Round 5: the audit of existing leads and chats
+// ---------------------------------------------------------------------
+const NOT_A_PERSON = new Set(
+  "groups pages watch profile.php photo photos posts permalink.php story.php hashtag share reel reels events marketplace people friends stories gaming login help policies".split(" "),
+);
+
+/** Same key as the agent's person_ident (analysis_engine.py). */
+export function personKey(url: string): string {
+  const u = (url ?? "").trim();
+  const m = u.match(/\/user\/(\d{5,})/) ?? (u.includes("profile.php") ? u.match(/[?&]id=(\d{5,})/) : null);
+  if (m) return `id:${m[1]}`;
+  const seg = u.match(/^https?:\/\/[^/]+\/([^/?#]+)/)?.[1];
+  return seg && !NOT_A_PERSON.has(seg.toLowerCase()) ? `u:${seg.toLowerCase()}` : "";
+}
+
+export interface AuditPerson {
+  personKey: string;
+  name: string;
+  state: "queued" | "ok" | "flagged" | "dismissed" | "error";
+  reason: string;
+  /** A real piece of the person's own words. */
+  quote: string;
+  /** False = the quoted text we stored was written by someone else. */
+  claimOk: boolean;
+  claimedText: string;
+}
+
+/** Apply the agent's audit to leads and chats. Nothing is deleted: a message that must not be
+ * used moves to oldFirstMessage, a wrong quote is replaced by the person's own words. */
+export function applyAudit(state: AppState, people: AuditPerson[]): AppState {
+  const by = new Map(people.map((p) => [p.personKey, p]));
+  let changed = false;
+  const leads = state.leads.map((l) => {
+    const p = by.get(personKey(l.profileUrl));
+    if (!p || p.state === "queued" || p.state === "error") return l;
+    if (p.state === "flagged") {
+      if (l.audit?.reason === p.reason && !l.firstMessage) return l;
+      changed = true;
+      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = l;
+      return {
+        ...rest,
+        audit: { reason: p.reason },
+        firstMessageState: "none" as const,
+        noMessageReason: p.reason,
+        ...(old ? { oldFirstMessage: old } : {}),
+      };
+    }
+    let next = l;
+    if (l.audit) {
+      const { audit: _a, noMessageReason: _n, ...rest } = l;
+      next = { ...rest, firstMessageState: "pending" };
+      changed = true;
+    }
+    // the stored quote was someone else's: use their own words and rewrite the message
+    if (!p.claimOk && p.quote && next.quotedComment === p.claimedText && next.quotedComment !== p.quote) {
+      const { firstMessage: old, firstMessageVersion: _v, firstMessageEdited: _e, ...rest } = next;
+      next = { ...rest, quotedComment: p.quote, firstMessageState: "pending", ...(old ? { oldFirstMessage: old } : {}) };
+      changed = true;
+    }
+    return next;
+  });
+  const threads = state.threads.map((t) => {
+    const p = by.get(personKey(t.profileUrl));
+    if (!p || p.state === "queued" || p.state === "error") return t;
+    if (p.state === "flagged") {
+      if (t.audit?.reason === p.reason) return t;
+      changed = true;
+      return { ...t, audit: { reason: p.reason } };
+    }
+    let next = t;
+    if (t.audit) {
+      const { audit: _a, ...rest } = t;
+      next = rest;
+      changed = true;
+    }
+    if (!p.claimOk && p.quote && next.sourceText === p.claimedText && next.sourceText !== p.quote) {
+      next = { ...next, sourceText: p.quote };
+      changed = true;
+    }
+    return next;
+  });
+  return changed ? { ...state, leads, threads } : state;
+}
+
+/** Leads the agent has not audited yet. */
+export function auditItems(state: AppState, known: Set<string>) {
+  return state.leads
+    .filter((l) => {
+      const k = personKey(l.profileUrl);
+      return !!k && !known.has(k);
+    })
+    .map((l) => ({
+      profileUrl: l.profileUrl,
+      name: l.name,
+      accountId: l.accountId,
+      claimedText: l.quotedComment ?? "",
+      where: l.quoteWhere ?? "comment",
+    }));
 }

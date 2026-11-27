@@ -476,7 +476,7 @@ def open_chat(worker, page, profile_url, ctx, strict=False, known_url="", truste
         return None, (
             f"cannot confirm the open chat is with '{name}' "
             f"(tried: {', '.join(tried)})"
-            + (f" - saw: {seen_all[:90]}" if seen_all else "")
+            + (f" - saw: {seen_all}" if seen_all else "")
         )
     except Exception as exc:  # noqa: BLE001
         _note(ctx, f"open chat failed ({profile_url}): {exc}")

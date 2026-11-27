@@ -68,6 +68,7 @@ function AnalysisQueryPage() {
   const [pendingLimit, setPendingLimit] = useState<{ runId: string; n: number } | null>(null);
   const [labels, setLabels] = useState<Record<string, "yes" | "no">>({});
   const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [attention, setAttention] = useState(false);
 
   useEffect(() => {
     void listAgentSources(agentUrl, accountId).then((r) => r.ok && setSources(r.value.sources));
@@ -117,7 +118,7 @@ function AnalysisQueryPage() {
   }, [agentUrl, accountId, criteriaText]);
 
   const sourceName = (id: string) => sources.find((s) => s.id === id)?.name ?? "(deleted source)";
-  const settings = { provider, model: model.trim(), geminiKey, ollamaUrl: state.settings.ollamaUrl, excludeUrls: state.leads.map((l) => l.profileUrl) };
+  const settings = { provider, model: model.trim(), geminiKey, ollamaUrl: state.settings.ollamaUrl, excludeUrls: state.leads.map((l) => l.profileUrl), verifyModel: state.settings.verifyModel ?? "" };
   const focusRun = focus ? full[focus.id] : undefined;
 
   // one row per person, best result across all runs of this query
@@ -153,12 +154,13 @@ function AnalysisQueryPage() {
     } else if (label === "yes") toast.success(tr("Saved. The next runs will look for people like this."));
   };
   const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
-  const notInLeads = ranked.filter((m) => !inLeads(m) && labels[m.personKey] !== "no");
+  const notInLeads = ranked.filter((m) => !m.audit && !inLeads(m) && labels[m.personKey] !== "no");
+  const flagged = ranked.filter((m) => !!m.audit);
   // "today's candidates": people first found in the last 24 hours
   const isNew = (m: AnalysisMatch) => !!m.foundAt && Date.now() - Date.parse(m.foundAt) < 86_400_000;
   const newCount = ranked.filter(isNew).length;
-  const visible = ranked.filter((m) => !hidden.has(m.personKey) && labels[m.personKey] !== "no");
-  const shown = onlyNew ? visible.filter(isNew) : visible;
+  const visible = ranked.filter((m) => !m.audit && !hidden.has(m.personKey) && labels[m.personKey] !== "no");
+  const shown = attention ? flagged : onlyNew ? visible.filter(isNew) : visible;
   const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const safePage = Math.min(page, pages - 1);
   const pageItems = shown.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
@@ -298,6 +300,14 @@ function AnalysisQueryPage() {
             )}
             <span>{p.judged ?? 0} {tr("checked by AI")}</span>
           </div>
+          {p.verifyNote && <p className="text-xs text-warning">{p.verifyNote}</p>}
+          {p.verifyModel && (
+            <p className="text-xs text-muted-foreground tabular">
+              {tr("Second check with")} <span className="font-mono">{p.verifyModel}</span>: {p.verified ?? 0} {tr("confirmed")}, {p.verifyRejected ?? 0} {tr("rejected")}
+              {p.unverified ? `, ${p.unverified} ${tr("still waiting (Resume checks them)")}` : ""}
+            </p>
+          )}
+          {(p.prefiltered ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.prefiltered} {tr("skipped by rules (promoters, helpers, short replies)")}</p>}
           {(p.failed ?? 0) > 0 && <p className="text-xs text-muted-foreground">{p.failed} {tr("AI errors")}{p.lastError ? ` · last: ${p.lastError}` : ""}</p>}
           {focus.status === "failed" && focus.error && <p className="text-sm text-destructive">{focus.error}</p>}
           {!live && canResume(focus) && (
@@ -333,6 +343,11 @@ function AnalysisQueryPage() {
             <Button size="sm" variant={onlyNew ? "default" : "outline"} onClick={() => { setOnlyNew(!onlyNew); setPage(0); }}>
               {tr("New today (")}{newCount})
             </Button>
+            {flagged.length > 0 && (
+              <Button size="sm" variant={attention ? "default" : "outline"} onClick={() => { setAttention(!attention); setPage(0); }}>
+                {tr("Needs attention")} ({flagged.length})
+              </Button>
+            )}
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Select value={sort} onValueChange={(v) => { setSort(v as typeof sort); setPage(0); }}>
                 <SelectTrigger className="w-[160px]" aria-label={tr("Sort results")}><SelectValue /></SelectTrigger>
@@ -363,27 +378,45 @@ function AnalysisQueryPage() {
                         <Badge variant="accent" className="tabular">{m.score}%</Badge>
                       </div>
                     </div>
+                    {m.audit && (
+                      <p className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-foreground" role="status">
+                        <strong>{tr("Wrong lead (auto-audit)")}</strong> — {m.audit.reason}
+                      </p>
+                    )}
                     <p className="text-sm text-foreground">{m.reason}</p>
-                    <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{m.quote}”</blockquote>
+                    <div>
+                      <p className="text-xs text-muted-foreground">{tr("{name} wrote:", { name: m.name })}</p>
+                      <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{m.quote}”</blockquote>
+                    </div>
                     <FbLink url={m.commentUrl || m.reference?.commentUrl} fallbackUrl={m.reference?.postUrl || m.postUrl} label={m.where === "post" ? tr("Open the post") : tr("Open the comment")} />
                     {m.reference && (
                       <details className="rounded-lg border bg-muted/40 p-3 text-sm">
                         <summary className="cursor-pointer font-semibold text-foreground">{tr("Why this person?")}</summary>
                         <div className="mt-2 space-y-2 text-muted-foreground">
                           {m.reference.sourceName && <p>{tr("From")} {m.reference.sourceName}</p>}
-                          {m.reference.postText && (
-                            <div>
-                              <p className="text-xs font-semibold uppercase tracking-wider">{tr("Post")}</p>
-                              <p className="whitespace-pre-wrap text-foreground">{m.reference.postText}</p>
-                            </div>
-                          )}
                           {m.reference.itemText && (
                             <div>
                               <p className="text-xs font-semibold uppercase tracking-wider">
-                                {m.reference.itemKind ? `Matched ${m.reference.itemKind}` : "Matched text"}
+                                {tr("Matched: written by {name}", { name: m.reference.authorName || m.name })}
+                                {m.reference.itemKind ? ` (${m.reference.itemKind})` : ""}
                               </p>
                               <p className="whitespace-pre-wrap text-foreground">{m.reference.itemText}</p>
-                              {m.reference.parentText && <p className="mt-1 whitespace-pre-wrap">{tr("In reply to:")} {m.reference.parentText}</p>}
+                            </div>
+                          )}
+                          {m.reference.parentText && (
+                            <div>
+                              <p className="text-xs font-semibold uppercase tracking-wider">
+                                {tr("In reply to a comment by {name} (context only)", { name: m.reference.parentAuthor || tr("another person") })}
+                              </p>
+                              <p className="whitespace-pre-wrap">{m.reference.parentText}</p>
+                            </div>
+                          )}
+                          {m.reference.postText && m.reference.itemKind !== "post" && (
+                            <div>
+                              <p className="text-xs font-semibold uppercase tracking-wider">
+                                {tr("Post written by {name} (context only)", { name: m.reference.postAuthor || tr("another person") })}
+                              </p>
+                              <p className="whitespace-pre-wrap">{m.reference.postText}</p>
                             </div>
                           )}
                           <FbLink url={m.commentUrl || m.reference.commentUrl} fallbackUrl={m.reference.postUrl || m.postUrl} label={tr("Open the matched comment")} />
@@ -415,7 +448,7 @@ function AnalysisQueryPage() {
                         {added ? (
                           <Badge variant="success"><CheckCircle2 className="size-3" /> {tr("In Leads")}</Badge>
                         ) : (
-                          <Button size="sm" onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> {tr("Add to Leads")}</Button>
+                          <Button size="sm" disabled={!!m.audit} onClick={() => { addOne(m); void decide(m, "yes"); }}><Plus /> {tr("Add to Leads")}</Button>
                         )}
                       </div>
                     </div>

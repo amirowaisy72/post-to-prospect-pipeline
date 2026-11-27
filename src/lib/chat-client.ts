@@ -62,6 +62,8 @@ export interface ChatWatchInput {
   ollamaUrl?: string;
   model: string;
   dailyCap: number;
+  writeModel?: string;
+  reviewReplies?: boolean;
 }
 
 const AGENT_DOWN = "Chat agent is not running — start it with run-agent.bat.";
@@ -151,6 +153,8 @@ export interface FirstMessageInput {
   model?: string;
   provider?: string;
   ollamaUrl?: string;
+  profileUrl?: string;
+  writeModel?: string;
 }
 
 /** Ask the local model (Ollama, via the agent) for one lead's opening
@@ -158,7 +162,7 @@ export interface FirstMessageInput {
 export async function chatFirstMessage(
   agentUrl: string,
   input: FirstMessageInput,
-): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template"; error: string; promptVersion?: string }>> {
+): Promise<ChatResult<{ text: string; language: string; source: "ai" | "template" | "none"; error: string; promptVersion?: string; noNeed?: boolean }>> {
   return call(agentUrl, "/chat/first-message", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -577,3 +581,46 @@ export const commentLinks = (agentUrl: string, items: import("./leadhunter-servi
 
 /** Lift "Stop all chatting". */
 export const chatResume = (agentUrl: string) => call<{ stopped: boolean }>(agentUrl, "/chat/resume", jsonPost({}), 15000);
+
+// ---------------------------------------------------------------------
+// Round 5: replies waiting for review, the lead audit, model roles
+// ---------------------------------------------------------------------
+export const draftApprove = (agentUrl: string, threadId: string, text: string) =>
+  call<{ ok: boolean }>(agentUrl, "/chat/draft/approve", jsonPost({ threadId, text }), 15000);
+
+export const draftDiscard = (agentUrl: string, threadId: string) =>
+  call<{ ok: boolean }>(agentUrl, "/chat/draft/discard", jsonPost({ threadId }), 15000);
+
+export interface AuditProgress {
+  running: boolean;
+  done: number;
+  total: number;
+  current: string;
+  error: string;
+}
+
+export const auditView = (agentUrl: string) =>
+  call<{ people: import("./leadhunter-service").AuditPerson[]; progress: AuditProgress }>(agentUrl, "/audit", undefined, 10000);
+
+export const auditLeads = (
+  agentUrl: string,
+  b: {
+    items: { profileUrl: string; name: string; accountId: string; claimedText: string; where: string }[];
+    models: { analysisModel: string; verifyModel: string; writeModel: string; ollamaUrl: string };
+  },
+) => call<{ queued: number }>(agentUrl, "/audit/leads", jsonPost(b), 20000);
+
+export const auditDismiss = (agentUrl: string, profileUrl: string) =>
+  call<{ ok: boolean }>(agentUrl, "/audit/dismiss", jsonPost({ profileUrl }), 15000);
+
+export interface AiRoles {
+  analysisModel: string;
+  verifyModel: string;
+  verifyNote: string;
+  writeModel: string;
+  writeNote: string;
+}
+
+export const aiRoles = (agentUrl: string, b: { analysisModel: string; verifyModel: string; writeModel: string; ollamaUrl: string }) =>
+  call<AiRoles>(agentUrl, `/ai/roles?${new URLSearchParams(b).toString()}`, undefined, 15000);
+

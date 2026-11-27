@@ -243,4 +243,4 @@ def plain_error(detail: str) -> str:
         return "The message may already be sent. Check Messenger first. It was not sent again."
     if "message box not found" in low:
         return "The chat opened but Facebook showed no message box."
-    return d[:240] if len(d) > 240 else d
+    return d  # always complete: a cut-off error text cannot be read

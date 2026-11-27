@@ -227,19 +227,20 @@ def _load(conn, keys, source_ids, own_name):
             post_ids.add(r["id"])
     for chunk in _chunks(by_kind["comment"]):
         for r in conn.execute(
-            "SELECT c.id, c.author_name, c.text, c.posted_at, c.post_id, p.collected_at "
+            "SELECT c.id, c.author_name, c.text, c.posted_at, c.post_id, c.permalink, p.collected_at "
             f"FROM comments c LEFT JOIN posts p ON p.id = c.post_id WHERE c.id IN ({','.join('?' * len(chunk))})",
             chunk,
         ):
             rows[("comment", r["id"])] = {
                 "name": r["author_name"],
                 "item": {"kind": "comment", "text": r["text"] or "",
-                         "time": r["posted_at"] or r["collected_at"], "post_id": r["post_id"], "parent": ""},
+                         "time": r["posted_at"] or r["collected_at"], "post_id": r["post_id"], "parent": "",
+                         "permalink": r["permalink"] or ""},
             }
             post_ids.add(r["post_id"])
     for chunk in _chunks(by_kind["reply"]):
         for r in conn.execute(
-            "SELECT r.id, r.author_name, r.text, r.posted_at, c.post_id, c.text AS parent_text, p.collected_at "
+            "SELECT r.id, r.author_name, r.text, r.posted_at, r.permalink, c.post_id, c.text AS parent_text, c.author_name AS parent_author, p.collected_at "
             "FROM replies r JOIN comments c ON c.id = r.comment_id LEFT JOIN posts p ON p.id = c.post_id "
             f"WHERE r.id IN ({','.join('?' * len(chunk))})",
             chunk,
@@ -248,7 +249,8 @@ def _load(conn, keys, source_ids, own_name):
                 "name": r["author_name"],
                 "item": {"kind": "reply", "text": r["text"] or "",
                          "time": r["posted_at"] or r["collected_at"], "post_id": r["post_id"],
-                         "parent": r["parent_text"] or ""},
+                         "parent": r["parent_text"] or "", "parent_author": r["parent_author"] or "",
+                         "permalink": r["permalink"] or ""},
             }
             post_ids.add(r["post_id"])
     posts = {}

@@ -19,7 +19,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useT } from "@/lib/i18n";
-import { inboxLeads, isOpenLead, planMoveToInbox } from "@/lib/leadhunter-service";
+import { attentionLeads, inboxLeads, isOpenLead, planMoveToInbox } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { LeadPriority } from "@/lib/types";
 
@@ -38,7 +38,7 @@ export const Route = createFileRoute("/leads")({
 });
 
 function LeadsPage() {
-  const { state, moveLeadsToInbox, removeLead, updateChatDefaults } = useStore();
+  const { state, moveLeadsToInbox, removeLead, updateChatDefaults, dismissAudit, regenerateLeadFirstMessage, auditProgress } = useStore();
   const t = useT();
   const [defTopic, setDefTopic] = useState(state.chatDefaults?.topic ?? "");
   const [defGoal, setDefGoal] = useState(state.chatDefaults?.endGoal ?? "");
@@ -52,7 +52,7 @@ function LeadsPage() {
   const [reach, setReach] = useState<string[] | null>(null);
   const plan = useMemo(() => planMoveToInbox(state, accountId), [state, accountId]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
-  const [tab, setTab] = useState<"open" | "inbox">("open");
+  const [tab, setTab] = useState<"open" | "inbox" | "attention">("open");
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
 
@@ -60,7 +60,8 @@ function LeadsPage() {
   // their data is kept) and live under "In Inbox".
   const openLeads = useMemo(() => leads.filter((l) => isOpenLead(state, l)), [leads, state]);
   const inInbox = useMemo(() => inboxLeads(state, accountId), [state, accountId]);
-  const pool = tab === "open" ? openLeads : inInbox;
+  const attention = useMemo(() => attentionLeads(state, accountId), [state, accountId]);
+  const pool = tab === "open" ? openLeads : tab === "inbox" ? inInbox : attention;
   const rows = useMemo(() => {
     const term = q.trim().toLowerCase();
     return pool.filter(
@@ -95,6 +96,11 @@ function LeadsPage() {
   return (
     <>
       <ChatStoppedBanner />
+      {auditProgress && (
+        <p className="mb-3 rounded-md border bg-muted/40 px-3 py-2 text-sm" role="status">
+          {t("Checking your leads again with the local AI: {done} / {total}", { done: auditProgress.done, total: auditProgress.total })}
+        </p>
+      )}
       <PageHeader
         title={t("Leads")}
         description={t(
@@ -160,13 +166,16 @@ function LeadsPage() {
       <Card className="shadow-card">
         <CardContent className="p-0">
           <div className="flex flex-col gap-2 border-b p-4 md:flex-row md:items-center">
-            <Tabs value={tab} onValueChange={(v) => setTab(v as "open" | "inbox")}>
+            <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
               <TabsList>
                 <TabsTrigger value="open">
                   {t("Leads")} ({openLeads.length})
                 </TabsTrigger>
                 <TabsTrigger value="inbox">
                   {t("In Inbox")} ({inInbox.length})
+                </TabsTrigger>
+                <TabsTrigger value="attention">
+                  {t("Needs attention")} ({attention.length})
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -247,6 +256,11 @@ function LeadsPage() {
                       </TableCell>
                       <TableCell className="max-w-xs">
                         <p className="line-clamp-2 text-sm text-muted-foreground">{l.reason}</p>
+                        {tab === "attention" && (
+                          <p className="mt-1 text-xs text-destructive">
+                            {l.audit ? `${t("Wrong lead (auto-audit)")} — ${l.audit.reason}` : (l.noMessageReason ?? "")}
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell className="max-w-[200px] text-sm">
                         {post.url ? (
@@ -265,7 +279,11 @@ function LeadsPage() {
                         <FbLink url={l.commentUrl} fallbackUrl={post.url} label={t("Open the comment")} />
                       </TableCell>
                       <TableCell>
-                        {inbox ? (
+                        {l.audit ? (
+                          <Badge variant="danger">{t("Wrong lead")}</Badge>
+                        ) : l.firstMessageState === "none" ? (
+                          <Badge variant="warning">{t("No first message")}</Badge>
+                        ) : inbox ? (
                           <Badge variant="info">{t("In Inbox")}</Badge>
                         ) : l.firstMessageState === "pending" ? (
                           <span className="text-xs text-muted-foreground">{t("Writing message…")}</span>
@@ -275,6 +293,18 @@ function LeadsPage() {
                       </TableCell>
                       <TableCell className="pr-6" onClick={(e) => e.stopPropagation()}>
                         <div className="flex justify-end gap-1.5">
+                          {tab === "attention" && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                if (l.audit) void dismissAudit(l.profileUrl);
+                                else regenerateLeadFirstMessage(l.id);
+                              }}
+                            >
+                              {l.audit ? t("This is a good lead") : t("Try again")}
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="ghost"

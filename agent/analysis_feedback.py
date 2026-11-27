@@ -46,7 +46,7 @@ def _snapshot(db, person_key) -> str:
     try:
         X.refresh(db)
         p = X.load_people(db, [person_key], None, "").get(person_key)
-        return E.dossier(p, 360, 180) if p else ""
+        return E.dossier(p, 360, 180, context=False) if p else ""
     except Exception:
         return ""
 

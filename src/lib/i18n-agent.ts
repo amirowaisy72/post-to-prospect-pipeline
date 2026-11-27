@@ -27,6 +27,18 @@ export const AGENT_ZH: [RegExp, string][] = [
   [/^Commented on (.*)$/i, "已评论 $1"],
   [/^Sent \(not verified yet\) - it is checked again later and never sent twice$/i, "已发送（尚未核实）——稍后会再次检查，绝不会发送两次"],
   [/^Sent message confirmed in Messenger$/i, "已在 Messenger 中确认消息已发送"],
+  // Round 5: audit, intent and review texts
+  [/^Wrong lead \(auto-audit\): (.*)$/i, "错误线索（自动审核）：$1"],
+  [/^Done - not a fit: (.*)$/i, "已结束——不合适：$1"],
+  [/^Draft reply discarded by you$/i, "你已丢弃回复草稿"],
+  [/^You marked this person as a good lead - the audit flag is removed$/i, "你已将此人标记为优质线索——审核标记已移除"],
+  [/^Review replies before sending is ON(.*)$/i, "“发送前审核回复”已开启$1"],
+  [/^(.*) - a short goodbye without pitch or link; the chat is then Done$/i, "$1——简短告别，不含推销和链接；之后聊天结束"],
+  [/^The intent is not clear(.*)$/i, "意图不明确$1"],
+  [/^They have a doubt or objection(.*)$/i, "对方有疑虑或异议$1"],
+  [/^The reply may not answer their last message(.*)$/i, "回复可能没有回应对方的最后一条消息$1"],
+  [/^It holds a link \/ contact although they have not asked for it(.*)$/i, "对方尚未索要，回复却包含链接/联系方式$1"],
+  [/^It repeats (.*)$/i, "回复内容重复：$1"],
   // problems
   [/^The message may already be sent\. Check Messenger first\. It was not sent again\.$/i, "消息可能已经发送。请先查看 Messenger。不会再次发送。"],
   [/^This person cannot be messaged \(privacy settings, or not available on Messenger\)\.?$/i, "无法向此人发送消息（隐私设置，或对方在 Messenger 上不可用）。"],

@@ -44,6 +44,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+import ai_roles
+import local_llm
+import audit
 import chat
 import first_message
 import db
@@ -82,6 +85,13 @@ def _startup_maintenance() -> None:
     except Exception as exc:  # noqa: BLE001
         agent_log(f"cleaning the chats failed: {exc}")
     try:
+        n = db.clean_cut_event_texts()
+        if n:
+            agent_log(f"made {n} cut-off timeline line(s) readable")
+        audit.init(db)
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"preparing the audit failed: {exc}")
+    try:
         import comment_links
 
         done = comment_links.backfill_agent(db)
@@ -109,6 +119,7 @@ async def _lifespan(_app: FastAPI):
             agent_log("chatting is stopped (you pressed Stop all chatting) - press Resume chatting in the Inbox")
         if chat.restore_queue():  # queued first messages survive a restart / power cut
             _ensure_start_queue_thread()
+        audit.start(db)  # people still waiting for their audit (local AI only)
     except Exception as exc:  # noqa: BLE001
         agent_log(f"restoring the send queue failed: {exc}")
     yield
@@ -457,7 +468,7 @@ def _requeue_for_retry(payload, detail, step):
     db.set_chat_thread(thread_id, status="starting", last_error="")
     if message_id:
         db.save_chat_message(message_id, thread_id, "agent", payload.get("firstMessage") or "", "pending-messenger")
-    chat.set_send_stage(message_id, "queued", f"retry {attempt} in {int(wait)}s ({detail[:80]})")
+    chat.set_send_stage(message_id, "queued", f"retry {attempt} in {int(wait)}s ({selfheal.plain_error(detail)})")
     db.add_chat_event(thread_id, "retry", f"Problem ({selfheal.plain_error(detail)}) - trying again automatically")
     chat.schedule_retry(nxt, wait)
 
@@ -1256,6 +1267,13 @@ async def chat_start_batch_endpoint(request: Request):
         if existing and existing.get("status") == "active":
             rejected.append({"threadId": thread_id, "reason": "this chat already started"})
             continue
+        flagged = audit.flag_for(db, profile_url)
+        if flagged:
+            rejected.append({"threadId": thread_id, "reason": f"{audit.LABEL}: {flagged}"})
+            continue
+        if audit.foreign_claim(db, profile_url, str(it.get("sourceText") or "")):
+            rejected.append({"threadId": thread_id, "reason": "the quoted text was written by someone else, not by this person"})
+            continue
         try:
             daily_cap = int(it.get("dailyCap") or 0)
         except (TypeError, ValueError):
@@ -1303,15 +1321,26 @@ def chat_first_message_endpoint(body: dict = Body(default_factory=dict)):
             status_code=400, content={"detail": "name and quote are required"}
         )
     script = body.get("script") if isinstance(body.get("script"), dict) else {}
+    profile_url = (body.get("profileUrl") or "").strip()
+    flagged = audit.flag_for(db, profile_url)
+    refused = f"{audit.LABEL}: {flagged}" if flagged else ""
+    if not refused and audit.foreign_claim(db, profile_url, quote):
+        refused = "The quoted text was written by someone else, not by this person"
+    if refused:
+        return {"text": "", "language": "english", "source": "none", "noNeed": True, "error": refused,
+                "promptVersion": first_message.PROMPT_VERSION}
+    url = (body.get("ollamaUrl") or "").strip()
+    analysis_model = (body.get("model") or "").strip() if (body.get("provider") or "ollama") == "ollama" else ""
+    model, _note = ai_roles.write_model(body.get("writeModel") or "", analysis_model, url)
     return first_message.generate(
         name,
         (body.get("where") or "comment").strip(),
         quote,
         script,
         (body.get("postText") or "").strip(),
-        model=(body.get("model") or "").strip(),
-        provider=(body.get("provider") or "ollama").strip(),
-        ollama_url=(body.get("ollamaUrl") or "").strip(),
+        model=model,
+        provider="ollama",
+        ollama_url=url,
         topic=(body.get("topic") or "").strip(),
         end_goal=(body.get("endGoal") or "").strip(),
     )
@@ -1386,19 +1415,26 @@ async def chat_watch_endpoint(request: Request):
     for row in db.list_chat_threads(account_id):
         if row["id"] not in watched_ids and row.get("status") in ("active", "starting"):
             db.set_chat_thread(row["id"], status="done")
+    url = (body.get("ollamaUrl") or "").strip()
+    analysis_model = (body.get("model") or "").strip() if (body.get("provider") or "ollama") == "ollama" else ""
+    write, _note = ai_roles.write_model(body.get("writeModel") or "", analysis_model, url)
+    review = bool(body.get("reviewReplies", chat.REVIEW_DEFAULT))
     chat.set_watch(
         {
+            "reviewReplies": review,
             "accountId": account_id,
             "threads": clean_threads,
             "script": script,
-            "model": (body.get("model") or "").strip(),
-            "provider": (body.get("provider") or "ollama").strip(),
+            "model": write,
+            "provider": "ollama",
             "ollamaUrl": (body.get("ollamaUrl") or "").strip(),
             "dailyCap": daily_cap,
         }
     )
     _ensure_watch_thread()
     _ensure_drafter_thread()
+    if not review:
+        pass  # drafts already waiting for review stay: only new replies use the gate alone
     return {"watching": True, "threads": len(clean_threads)}
 
 
@@ -1656,9 +1692,15 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
     quiet poll then stays small however many chats and messages exist."""
     out = []
     replies = {r["thread_id"]: r for r in db.list_replies()}
+    audits = {a["personKey"]: a for a in audit.listing(db)}
     actions = {a["thread_id"]: a for a in db.list_comment_actions()}
     for row in db.list_chat_threads():
         messages = db.list_chat_messages(row["id"])
+        events = db.list_chat_events(row["id"])
+        resolved = db.resolved_event_ids(row, events, messages)
+        flag = audits.get(audit.person_key(row.get("profile_url") or ""))
+        flag = flag if flag and flag["state"] == "flagged" else None
+        waiting = replies.get(row["id"]) or {}
         if recent > 0:
             keep = max(1, openLimit) if row["id"] == open else recent
             messages = messages[-keep:]
@@ -1687,9 +1729,18 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "comment": _comment_view(actions.get(row["id"])),
                 "events": [
                     {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
+                     "resolved": e["id"] in resolved,
                      "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 else "")}
-                    for e in db.list_chat_events(row["id"])
+                    for e in events
                 ][-60:],
+                # Round 5: a reply waiting for you, why the chat ended, and the audit flag
+                "review": (
+                    {"draft": waiting.get("draft") or "", "reason": waiting.get("reason") or "",
+                     "intent": waiting.get("intent") or "", "close": waiting.get("after_send") == "close"}
+                    if waiting.get("state") == "review" else None
+                ),
+                "outcome": row.get("outcome") or "",
+                "audit": {"reason": flag["reason"]} if flag else None,
                 "messages": [_message_view(m) for m in messages],
             }
         )
@@ -1716,6 +1767,81 @@ async def chat_resume_endpoint():
     if chat.restore_queue():
         _ensure_start_queue_thread()
     return {"stopped": False}
+
+
+@app.post("/chat/draft/approve")
+async def chat_draft_approve(request: Request):
+    """Send one reply that waits for your review. Body {threadId, text?}."""
+    if chat.stopped_by_owner():
+        return _stopped_answer()
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    ok, reason = chat.approve_draft(str(body.get("threadId") or ""), str(body.get("text") or ""))
+    if not ok:
+        return JSONResponse(status_code=400, content={"detail": reason})
+    return {"ok": True}
+
+
+@app.post("/chat/draft/discard")
+async def chat_draft_discard(request: Request):
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    if not chat.discard_draft(str(body.get("threadId") or "")):
+        return JSONResponse(status_code=404, content={"detail": "There is no reply waiting for this chat"})
+    return {"ok": True}
+
+
+# ---- Round 5: audit of the people already picked + model roles -----------
+@app.get("/audit")
+def audit_view():
+    return {"people": audit.listing(db), "progress": audit.progress()}
+
+
+@app.post("/audit/leads")
+async def audit_leads(request: Request):
+    """The app's leads: {items: [{profileUrl, name, accountId, claimedText, where}], models: {...}}.
+    New or changed ones are judged in the background (local AI, never Facebook)."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    m = body.get("models") if isinstance(body.get("models"), dict) else {}
+    if m:
+        ai_roles.save(db, **{k: m.get(k) for k in ("analysisModel", "verifyModel", "writeModel", "ollamaUrl")})
+    items = [it for it in body.get("items") or [] if isinstance(it, dict)]
+    known = {i["personKey"]: i for i in audit.collect(db)}
+    for it in items:  # the query that picked them, when the agent knows it
+        k = known.get(audit.person_key(str(it.get("profileUrl") or "")))
+        if k:
+            it["criteria"] = it.get("criteria") or k["criteria"]
+    queued = audit.enqueue(db, items)
+    audit.start(db)
+    return {"queued": queued, "progress": audit.progress()}
+
+
+@app.post("/audit/run")
+async def audit_run():
+    """Check every chat and saved match that was not checked with the current rules."""
+    queued = audit.enqueue(db, audit.collect(db))
+    audit.start(db)
+    return {"queued": queued, "progress": audit.progress()}
+
+
+@app.post("/audit/dismiss")
+async def audit_dismiss(request: Request):
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    key = str(body.get("personKey") or "") or audit.person_key(str(body.get("profileUrl") or ""))
+    if not audit.dismiss(db, key):
+        return JSONResponse(status_code=404, content={"detail": "This person was not flagged"})
+    return {"ok": True}
+
+
+@app.get("/ai/roles")
+def ai_roles_endpoint(analysisModel: str = "", verifyModel: str = "", writeModel: str = "", ollamaUrl: str = ""):
+    """Which model does which job right now, with a plain note when one is missing."""
+    first = analysisModel or local_llm.DEFAULT_CHAT_MODEL
+    v, vnote = ai_roles.verify_model(verifyModel, first, ollamaUrl)
+    w, wnote = ai_roles.write_model(writeModel, first, ollamaUrl)
+    return {"analysisModel": first, "verifyModel": v, "verifyNote": vnote, "writeModel": w, "writeNote": wnote}
 
 
 @app.post("/chat/forget")
@@ -2197,6 +2323,9 @@ async def chat_retry_endpoint(request: Request):
     if not payload:
         return JSONResponse(status_code=404, content={"detail": "no saved first message for this chat"})
     row = db.get_chat_thread(thread_id) or {}
+    flagged = audit.flag_for(db, row.get("profile_url") or "")
+    if flagged:
+        return JSONResponse(status_code=409, content={"detail": f"{audit.LABEL}: {flagged}"})
     if row.get("status") == "active":
         return JSONResponse(status_code=409, content={"detail": "this chat already started"})
     if row.get("problem") == "maybe-sent" and not body.get("confirmedResend"):
@@ -2238,6 +2367,9 @@ async def chat_assist_start(request: Request):
     row = db.get_chat_thread(thread_id)
     if not row:
         return JSONResponse(status_code=404, content={"detail": "unknown chat"})
+    flagged = audit.flag_for(db, row.get("profile_url") or "")
+    if flagged:
+        return JSONResponse(status_code=409, content={"detail": f"{audit.LABEL}: {flagged}"})
     account = _browser_account(row.get("account_id") or body.get("accountId") or "")
     chat.drop_queued(thread_id)
     db.set_chat_thread(thread_id, status="failed")

@@ -324,7 +324,7 @@ def test_prompt_text():
         _post("666", "Some post"),
     )
     jp = eng._judge_prompt(QUERY, p)
-    for key in ("who", "fit", "evidence", "seeker"):
+    for key in ("who", "solves", "quote", "seeker"):
         assert key in jp
     assert "TRAINING FROM THE USER" not in jp
     jp_trained = eng._judge_prompt(QUERY, p, TRAINING)

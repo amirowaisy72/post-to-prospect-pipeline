@@ -13,6 +13,9 @@ interface Props {
     ollamaUrl: string;
     agentUrl: string;
     onChange: (m: string) => void;
+    label?: string;
+    /** When given, "" is a choice with this text ("Automatic …"). */
+    autoLabel?: string;
 }
 
 export function ModelPicker(p: Props) {
@@ -52,13 +55,14 @@ export function ModelPicker(p: Props) {
 
     return (
         <div className="space-y-2">
-            <div className="text-sm font-medium">{tr("Model (choose from the list)")}</div>
+            <div className="text-sm font-medium">{p.label ?? tr("Model (choose from the list)")}</div>
             <div className="flex gap-2">
-                <Select value={p.model} onValueChange={p.onChange}>
-                    <SelectTrigger aria-label={tr("Model")} className="font-mono text-sm">
+                <Select value={p.autoLabel ? p.model || "auto" : p.model} onValueChange={(v) => p.onChange(v === "auto" && p.autoLabel ? "" : v)}>
+                    <SelectTrigger aria-label={p.label ?? tr("Model")} className="font-mono text-sm">
                         <SelectValue placeholder={tr("Choose a model…")} />
                     </SelectTrigger>
                     <SelectContent>
+                        {p.autoLabel && <SelectItem value="auto" className="text-sm">{p.autoLabel}</SelectItem>}
                         {options.map((m) => (
                             <SelectItem key={m} value={m} className="font-mono text-sm">{m}</SelectItem>
                         ))}

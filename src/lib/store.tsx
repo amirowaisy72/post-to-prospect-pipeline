@@ -27,6 +27,12 @@ import {
   chatFirstMessage,
   chatForget,
   chatInstructions,
+  auditDismiss,
+  auditLeads,
+  auditView,
+  draftApprove,
+  draftDiscard,
+  type AuditProgress,
   chatStartBatch,
   chatLimits,
   commentApprove,
@@ -178,6 +184,13 @@ interface StoreValue {
   sendChatWatch: () => Promise<boolean>;
   /** Stop ALL chatting immediately (agent watcher + in-flight sends). */
   stopAllChatting: () => Promise<boolean>;
+  /** Send / drop the AI reply that waits for your review. */
+  approveDraft: (threadId: string, text: string) => Promise<boolean>;
+  discardDraft: (threadId: string) => Promise<boolean>;
+  /** "This is a good lead": lift the audit flag. */
+  dismissAudit: (profileUrl: string) => Promise<boolean>;
+  /** The audit running on the agent (null = nothing running). */
+  auditProgress: AuditProgress | null;
   /** "Stop all chatting" is on (kept by the agent across restarts). */
   chatStopped: boolean;
   resumeChatting: () => Promise<boolean>;
@@ -208,8 +221,10 @@ export interface LiveInfo {
   problemText: string;
   assist: boolean;
   unverified: boolean;
-  events: { id: string; kind: string; text: string; createdAt: string; shot?: string }[];
+  events: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean }[];
   comment: LiveChatThread["comment"] | null;
+  /** A reply waiting for your approval (null = none). */
+  review?: LiveChatThread["review"];
 }
 
 const StoreContext = createContext<StoreValue | null>(null);
@@ -228,6 +243,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [chatStopped, setChatStopped] = useState(false);
   const chatStoppedRef = useRef(false);
   chatStoppedRef.current = chatStopped;
+  const [auditProgress, setAuditProgress] = useState<AuditProgress | null>(null);
+
+  // The agent audits every lead / chat with its local models. Leads live in this browser, so
+  // the ones it has not seen are sent to it, and its results are applied here.
+  const auditAsked = useRef(new Set<string>());
+  const syncAudit = useCallback(async (): Promise<void> => {
+    const s = stateRef.current;
+    if (s.leads.length === 0 && s.threads.length === 0) return;
+    const r = await auditView(s.settings.agentUrl);
+    if (!r.ok || !Array.isArray(r.value?.people)) return; // agent not running: tried again later
+    setState((prev) => svc.applyAudit(prev, r.value.people));
+    const progress = r.value.progress?.running ? r.value.progress : null;
+    setAuditProgress((prev) => (JSON.stringify(prev) === JSON.stringify(progress) ? prev : progress));
+    const known = new Set([...r.value.people.map((p) => p.personKey), ...auditAsked.current]);
+    const items = svc.auditItems(stateRef.current, known);
+    if (items.length === 0) return;
+    const sent = await auditLeads(s.settings.agentUrl, {
+      items,
+      models: {
+        analysisModel: s.settings.provider === "ollama" ? s.settings.model : "",
+        verifyModel: s.settings.verifyModel ?? "",
+        writeModel: s.settings.writeModel ?? "",
+        ollamaUrl: s.settings.ollamaUrl,
+      },
+    });
+    if (sent.ok) for (const it of items) auditAsked.current.add(svc.personKey(it.profileUrl));
+  }, []);
+  useEffect(() => {
+    if (!hydrated) return;
+    const first = window.setTimeout(() => void syncAudit(), 1500);
+    const every = window.setInterval(() => void syncAudit(), 30000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+    };
+  }, [hydrated, state.leads.length, syncAudit]);
 
   // Leads / chats saved before their source was synced get the exact comment link from the agent.
   const askedLinks = useRef(new Set<string>());
@@ -271,7 +322,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           name: lead.name,
           where: lead.quoteWhere ?? "comment",
           quote: lead.quotedComment,
-          postText: lead.contextText ?? "",
+          profileUrl: lead.profileUrl,
+          writeModel: s.settings.writeModel ?? "",
           ...(() => {
             const i = svc.effectiveInstructions(s, lead);
             return { ...(i.topic ? { topic: i.topic } : {}), ...(i.endGoal ? { endGoal: i.endGoal } : {}) };
@@ -284,6 +336,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!r.ok) {
           agentDown = true; // leave it pending, try again later
           break;
+        }
+        if (r.value.noNeed || r.value.source === "none") {
+          setState((prev) => svc.setNoFirstMessage(prev, lead.id, r.value.error));
+          continue;
         }
         setState((prev) =>
           svc.setLeadFirstMessage(
@@ -768,6 +824,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return false;
         }
         setState((s) => ({ ...s, settings: r.value }));
+        stateRef.current = { ...stateRef.current, settings: r.value };
+        window.setTimeout(() => void value.sendChatWatch(), 0); // review mode / writing model apply at once
         toast.success(tr("Configurations saved on this device"));
         return true;
       },
@@ -924,6 +982,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               unverified: !!t.unverified,
               events: t.events ?? [],
               comment: t.comment ?? null,
+              review: t.review ?? null,
             };
           }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
@@ -960,6 +1019,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // Replies are written by the local model (Ollama) only.
           model: s.settings.provider === "ollama" ? s.settings.model : "",
           ollamaUrl: s.settings.ollamaUrl,
+          writeModel: s.settings.writeModel ?? "",
+          reviewReplies: s.settings.reviewReplies ?? true,
           dailyCap: svc.dailyChatLimit(account, nowIso()),
         });
         if (!r.ok) {
@@ -985,6 +1046,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         toast.success(tr("All chatting stopped"));
         return true;
       },
+      approveDraft: async (threadId, text) => {
+        const r = await draftApprove(stateRef.current.settings.agentUrl, threadId, text);
+        if (!r.ok) {
+          toast.error(tr("Could not approve: {error}", { error: r.error }));
+          return false;
+        }
+        toast.success(tr("Reply approved — it will be sent soon"));
+        setLiveInfo((prev) => (prev[threadId] ? { ...prev, [threadId]: { ...prev[threadId]!, review: null } } : prev));
+        return true;
+      },
+      discardDraft: async (threadId) => {
+        const r = await draftDiscard(stateRef.current.settings.agentUrl, threadId);
+        if (!r.ok) {
+          toast.error(tr("Could not discard: {error}", { error: r.error }));
+          return false;
+        }
+        setLiveInfo((prev) => (prev[threadId] ? { ...prev, [threadId]: { ...prev[threadId]!, review: null } } : prev));
+        return true;
+      },
+      dismissAudit: async (profileUrl) => {
+        const r = await auditDismiss(stateRef.current.settings.agentUrl, profileUrl);
+        if (!r.ok) {
+          toast.error(tr("The agent could not be told: {error}", { error: r.error }));
+          return false;
+        }
+        await syncAudit();
+        toast.success(tr("Marked as a good lead"));
+        return true;
+      },
+      auditProgress,
       chatStopped,
       resumeChatting: async () => {
         const r = await chatResume(stateRef.current.settings.agentUrl);
@@ -1027,7 +1118,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       unwatchAgent: () => agentUnwatch(stateRef.current.settings.agentUrl),
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
-  }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped]);
+  }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped, auditProgress, syncAudit]);
 
   // After a reload: finish any opening messages still pending.
   useEffect(() => {

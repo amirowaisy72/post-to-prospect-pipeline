@@ -14,6 +14,26 @@ def _stop_leftover_drafter():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_ollama_model_list(monkeypatch):
+    """Tests never ask the real Ollama which models exist (a test sets its own list)."""
+    import ai_roles
+
+    monkeypatch.setattr(ai_roles, "installed", lambda ollama_url="": set())
+
+
+@pytest.fixture(autouse=True)
+def _chat_gate_open(monkeypatch):
+    """Older chat tests are about sending: review mode off and a clear, on-topic intent.
+    tests/test_round5.py sets the real values again."""
+    import chat
+    import reply_brain
+
+    monkeypatch.setattr(chat, "REVIEW_DEFAULT", False)
+    monkeypatch.setattr(reply_brain, "ai_intent", lambda *a, **k: ("question", True))
+    monkeypatch.setattr(reply_brain, "on_topic", lambda *a, **k: True)
+
+
+@pytest.fixture(autouse=True)
 def _clean_global_agent_state():
     """Help requests and the message-request pause are process-wide: never let one test leak into the next."""
     import assist

@@ -52,7 +52,7 @@ def test_prompt_uses_their_words_and_language():
     p = fm.build_prompt("Sana Mirza", "comment", "where do I start investing?", SCRIPT, "Best stocks?")
     assert "Sana" in p and "Mirza" not in p  # first name only
     assert "where do I start investing?" in p
-    assert "Best stocks?" in p
+    assert "Best stocks?" not in p  # the post they answered is someone else's text
     assert "English" in p
     pu = fm.build_prompt("Ali", "post", "mera channel grow nahi ho raha", SCRIPT)
     assert "Chinese" not in pu and "in English" in pu  # Roman Urdu -> English
