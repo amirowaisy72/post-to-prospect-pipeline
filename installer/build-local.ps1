@@ -59,10 +59,10 @@ Copy-Item (Get-ChildItem $ariaTmp -Recurse -Filter aria2c.exe | Select-Object -F
 # App payload (no .git, node_modules, venv, sessions, junk).
 foreach ($d in "src", "public", "extension", "agent") { Copy-Item (Join-Path $ws $d) $payload -Recurse -Force }
 foreach ($f in "package.json", "bun.lock", "bunfig.toml", "start.bat", "vite.config.ts", "tsconfig.json", "components.json") { Copy-Item (Join-Path $ws $f) $payload -Force }
-foreach ($j in "agent\__pycache__", "agent\.pytest_cache", "agent\.venv", "agent\profiles", "agent\leadhunter.db", "agent\tests\__pycache__", "agent\smoke") {
+foreach ($j in "agent\__pycache__", "agent\.pytest_cache", "agent\.venv", "agent\profiles", "agent\leadhunter.db", "agent\tests\__pycache__", "agent\smoke", "agent\data") {
     $p = Join-Path $payload $j; if (Test-Path $p) { Remove-Item $p -Recurse -Force }
 }
-Get-ChildItem (Join-Path $payload "agent") -Include "*.png", "*.bak*", "bench_result.txt" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem (Join-Path $payload "agent") -File | Where-Object { $_.Extension -eq ".png" -or $_.Name -like "*.bak*" -or $_.Name -eq "bench_result.txt" } | Remove-Item -Force
 Get-ChildItem (Join-Path $payload "agent") -Filter "leadhunter.db*" -File | Remove-Item -Force
 Get-ChildItem $payload -Recurse -Filter "*.pyc" | Remove-Item -Force
 
