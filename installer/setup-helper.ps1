@@ -17,7 +17,7 @@
 #      one that is already satisfied: Bun, Python 3.14, the agent venv
 #      (pip packages), Playwright Chromium, node_modules.
 #   5. OLLAMA IS MANDATORY. The installer installs Ollama and pulls
-#      BOTH models (qwen2.5:1.5b and llama3.1:8b). If the Ollama install
+#      all 4 models (qwen2.5:1.5b, qwen2.5:3b, llama3.1:8b, nomic-embed-text). If the Ollama install
 #      or either model pull fails, the whole install STOPS with a clear
 #      message - it never proceeds without Ollama.
 #
@@ -42,7 +42,7 @@ $LogFile = Join-Path $InstallerDir "setup.log"
 $Aria2Exe = Join-Path $InstallerDir "aria2c.exe"
 $DownloadsJson = Join-Path $InstallerDir "downloads.json"
 
-$RequiredModels = @("qwen2.5:1.5b", "llama3.1:8b")
+$RequiredModels = @("qwen2.5:1.5b", "qwen2.5:3b", "llama3.1:8b", "nomic-embed-text")
 
 function Write-Log {
     param([string]$Message)

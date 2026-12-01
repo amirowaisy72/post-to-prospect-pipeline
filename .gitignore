@@ -42,3 +42,7 @@ agent/gold_labels.json
 agent/gold_eval_cache.json
 agent/gold_eval_result.txt
 agent/tests/__pycache__/
+
+build/
+build-downloads/
+installer/installer-output/
