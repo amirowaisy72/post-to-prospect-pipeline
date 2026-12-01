@@ -36,6 +36,7 @@ EXCLUDE_DIRS = {
     ".pytest_cache",
     "node_modules",
     "profiles",
+    ".chrome-profile",
     ".payload-new",
 }
 

@@ -66,6 +66,10 @@ Get-ChildItem (Join-Path $payload "agent") -Include "*.png", "*.bak*", "bench_re
 Get-ChildItem (Join-Path $payload "agent") -Filter "leadhunter.db*" -File | Remove-Item -Force
 Get-ChildItem $payload -Recurse -Filter "*.pyc" | Remove-Item -Force
 
+# Safety net: no browser profile / cookies / session may ever ship.
+Get-ChildItem $payload -Recurse -Force -Directory | Where-Object { $_.Name -match '^(\.chrome-profile|profiles|User Data)$' } | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
+if (Get-ChildItem $payload -Recurse -Force -File | Where-Object { $_.Name -in 'Cookies', 'Login Data', 'Local State' }) { throw "Payload contains browser session files." }
+
 # Seed: a consistent snapshot of the CURRENT database (trainings, feedback, analysis, leads...).
 $seedDb = Join-Path $payload "agent\leadhunter.db"
 python -I -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" (Join-Path $ws "agent\leadhunter.db") $seedDb

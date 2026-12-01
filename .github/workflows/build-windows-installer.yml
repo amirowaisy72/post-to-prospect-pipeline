@@ -203,6 +203,7 @@ jobs:
             (Join-Path $payload "agent\.pytest_cache"),
             (Join-Path $payload "agent\.venv"),
             (Join-Path $payload "agent\profiles"),
+            (Join-Path $payload "agent\.chrome-profile"),
             (Join-Path $payload "agent\leadhunter.db"),
             (Join-Path $payload "node_modules")
           )) {
