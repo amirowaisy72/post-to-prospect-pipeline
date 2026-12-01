@@ -14,12 +14,16 @@ function Get-File($url, $name) {
     if (-not (Test-Path $out)) { Write-Host "Downloading $name ..."; & curl.exe -L --fail --retry 5 -C - -o $out $url; if ($LASTEXITCODE -ne 0) { throw "download failed: $url" } }
     return $out
 }
-function Latest-Tag($repo) {
-    $loc = (& curl.exe -sI "https://github.com/$repo/releases/latest" | Select-String -Pattern "^location:" -CaseSensitive:$false | Select-Object -First 1).ToString()
-    return ($loc -replace '.*/tag/', '').Trim()
+function Latest-Tag($repo, $fallback) {
+    try {
+        $loc = (& curl.exe -sI "https://github.com/$repo/releases/latest" | Select-String -Pattern "^location:" -CaseSensitive:$false | Select-Object -First 1)
+        if ($loc) { return ($loc.ToString() -replace '.*/tag/', '').Trim() }
+    } catch { }
+    Write-Host "Latest lookup failed for $repo - using cached $fallback"
+    return $fallback
 }
 
-$bunTag = Latest-Tag "oven-sh/bun"; $ollamaTag = Latest-Tag "ollama/ollama"
+$bunTag = Latest-Tag "oven-sh/bun" "bun-v1.4.5"; $ollamaTag = Latest-Tag "ollama/ollama" "v0.40.19"
 $bunUrl = "https://github.com/oven-sh/bun/releases/download/$bunTag/bun-windows-x64.zip"
 $ollamaUrl = "https://github.com/ollama/ollama/releases/download/$ollamaTag/OllamaSetup.exe"
 $pyUrl = "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-amd64.exe"

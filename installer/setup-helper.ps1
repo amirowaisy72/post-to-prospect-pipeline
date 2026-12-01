@@ -444,8 +444,14 @@ try {
         $ollamaSetup = Join-Path $tempDir "OllamaSetup.exe"
         Download-Verified -Url $downloads.ollama.url -Sha256 $downloads.ollama.sha256 -OutFile $ollamaSetup -Label ("Ollama " + $downloads.ollama.version)
         Write-Log "Installing Ollama (about 1.6 GB download, per-user)..."
-        $proc = Start-Process -FilePath $ollamaSetup -ArgumentList "/S" -Wait -PassThru
+        # No -Wait: the Ollama installer launches the Ollama app when it
+        # finishes, and -Wait then blocks until that app exits (hung 25 min).
+        # Wait for the installer process itself, then close the launched app.
+        $proc = Start-Process -FilePath $ollamaSetup -ArgumentList "/S" -PassThru
+        if (-not $proc.WaitForExit(600000)) { Fail "Ollama installer did not finish within 10 minutes." }
         if ($proc.ExitCode -ne 0) { Fail "Ollama installer exited with code $($proc.ExitCode). LeadHunter cannot install without Ollama." }
+        Start-Sleep -Seconds 5
+        Get-Process -Name "ollama app" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Refresh-PathFromRegistry
         Start-Sleep -Seconds 10
         $ollama = Find-Ollama
