@@ -1,7 +1,9 @@
 # Build LeadHunter-Setup-<version>.exe on THIS PC (same steps as the GitHub workflow).
 #   powershell -ExecutionPolicy Bypass -File installer\build-local.ps1 -Version 1.1.0
 # Needs: Python, Inno Setup 6 (winget install JRSoftware.InnoSetup). Output: installer\installer-output\
-param([string]$Version = "1.1.0", [string]$PyVersion = "3.14.8")
+param([string]$Version = "1.1.0", [string]$PyVersion = "3.14.8", [switch]$WithSeed)
+# Default = CLEAN build: no database, no browser data, no API key, no real people.
+# -WithSeed bundles the owner's current DB + seed.json (private; never for others).
 $ErrorActionPreference = "Stop"
 $ws = Split-Path $PSScriptRoot -Parent
 $dl = Join-Path $ws "build-downloads"      # cached between builds (git-ignored)
@@ -70,11 +72,17 @@ Get-ChildItem $payload -Recurse -Filter "*.pyc" | Remove-Item -Force
 Get-ChildItem $payload -Recurse -Force -Directory | Where-Object { $_.Name -match '^(\.chrome-profile|profiles|User Data)$' } | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
 if (Get-ChildItem $payload -Recurse -Force -File | Where-Object { $_.Name -in 'Cookies', 'Login Data', 'Local State' }) { throw "Payload contains browser session files." }
 
-# Seed: a consistent snapshot of the CURRENT database (trainings, feedback, analysis, leads...).
-$seedDb = Join-Path $payload "agent\leadhunter.db"
-python -I -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" (Join-Path $ws "agent\leadhunter.db") $seedDb
-$seedJson = Join-Path $ws "installer\seed\leadhunter-v2.json"
-if (Test-Path $seedJson) { Copy-Item $seedJson (Join-Path $payload "public\seed.json") -Force }
+if ($WithSeed) {
+    $seedDb = Join-Path $payload "agent\leadhunter.db"
+    python -I -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" (Join-Path $ws "agent\leadhunter.db") $seedDb
+    $seedJson = Join-Path $ws "installer\seed\leadhunter-v2.json"
+    if (Test-Path $seedJson) { Copy-Item $seedJson (Join-Path $payload "public\seed.json") -Force }
+} else {
+    # Clean build: also drop files that hold real people's data (dev gold-set exports).
+    foreach ($g in "gold_label.html", "gold_labels.json", "gold_eval_cache.json", "gold_eval_result.txt") {
+        $gp = Join-Path $payload "agent\$g"; if (Test-Path $gp) { Remove-Item $gp -Force }
+    }
+}
 
 Copy-Item (Join-Path $ws "installer\setup-helper.ps1") $inst -Force
 Copy-Item (Join-Path $ws "installer\Run-LeadHunter.bat") $inst -Force
