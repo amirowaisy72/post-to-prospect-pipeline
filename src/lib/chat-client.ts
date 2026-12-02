@@ -630,3 +630,22 @@ export const aiRoles = (agentUrl: string, b: { analysisModel: string; verifyMode
 /** Cancel one queued, not yet sent message. */
 export const chatCancel = (agentUrl: string, threadId: string) =>
   call<{ ok: boolean; detail: string }>(agentUrl, "/chat/cancel", jsonPost({ threadId }), 15000);
+
+// ---- Telegram report for completed leads (Configurations -> Telegram) ----
+export interface TelegramConfig {
+  hasToken: boolean;
+  tokenMasked: string;
+  chatId: string;
+  enabled: boolean;
+}
+
+export const telegramConfig = (agentUrl: string) => call<TelegramConfig>(agentUrl, "/telegram/config", undefined, 10000);
+
+export const telegramSave = (agentUrl: string, b: { token: string; chatId: string; enabled: boolean }) =>
+  call<TelegramConfig>(agentUrl, "/telegram/config", jsonPost(b), 10000);
+
+export const telegramTest = (agentUrl: string, b: { token: string; chatId: string }) =>
+  call<{ ok: boolean }>(agentUrl, "/telegram/test", jsonPost(b), 30000);
+
+export const telegramSend = (agentUrl: string, threadId: string) =>
+  call<{ ok: boolean }>(agentUrl, "/telegram/send", jsonPost({ threadId }), 600000);

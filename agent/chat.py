@@ -1268,6 +1268,12 @@ def _draft_one(note=None) -> str:
                 )
                 db.delete_reply(thread_id)
                 followups.clear(thread_id)
+                try:
+                    import telegram_report
+
+                    telegram_report.report_async(thread_id)  # background, once per chat
+                except Exception:  # noqa: BLE001 - a report problem must never stop the chat
+                    pass
                 return "handled"
         link_ok = reply_brain.link_allowed(history, intent) or bool(owner_note and reply_brain.has_contact(owner_note))
         if row.get("owner_note"):

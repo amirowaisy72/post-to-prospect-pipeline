@@ -1502,7 +1502,62 @@ async def chat_complete_endpoint(request: Request):
     if done:
         db.delete_reply(thread_id)
         followups.clear(thread_id)
+        import telegram_report
+
+        telegram_report.report_async(thread_id)  # background; never blocks or breaks completing
     return {"ok": True, "status": "completed" if done else "active"}
+
+
+# ---- Telegram report for completed leads (Configurations -> Telegram) ----
+@app.get("/telegram/config")
+async def telegram_config_get():
+    import telegram_report
+
+    return telegram_report.public_config()
+
+
+@app.post("/telegram/config")
+async def telegram_config_set(request: Request):
+    import telegram_report
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    telegram_report.save_config(body.get("token"), str(body.get("chatId") or ""), bool(body.get("enabled")))
+    return telegram_report.public_config()
+
+
+@app.post("/telegram/test")
+async def telegram_test(request: Request):
+    import telegram_report
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    cfg = telegram_report.get_config()
+    token = (body.get("token") or "").strip() or cfg["token"]
+    chat_id = (body.get("chatId") or "").strip() or cfg["chatId"]
+    if not token or not chat_id:
+        return JSONResponse(status_code=400, content={"detail": "Enter the bot token and the group chat id first."})
+    try:
+        await asyncio.to_thread(telegram_report.send_test, token, chat_id)
+    except telegram_report.TelegramError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return {"ok": True}
+
+
+@app.post("/telegram/send")
+async def telegram_send(request: Request):
+    """Send (or re-send) the report of one chat by hand."""
+    import telegram_report
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    thread_id = str(body.get("threadId") or "").strip()
+    if not thread_id or not db.get_chat_thread(thread_id):
+        return JSONResponse(status_code=404, content={"detail": "unknown chat"})
+    ok, msg = await asyncio.to_thread(telegram_report.send_report, thread_id)
+    if not ok:
+        return JSONResponse(status_code=400, content={"detail": msg})
+    return {"ok": True}
 
 
 def _message_stage_fields(message_id: str) -> dict:

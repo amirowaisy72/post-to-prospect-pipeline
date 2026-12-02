@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Bot, BrainCircuit, Database, Eye, EyeOff, Filter, RotateCcw, Save, ShieldCheck } from "lucide-react";
+import { Bot, BrainCircuit, Database, Eye, EyeOff, Filter, RotateCcw, Save, Send, ShieldCheck } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { ModelPicker } from "@/components/model-picker";
@@ -9,11 +10,12 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { createDefaultSettings, DEFAULT_AGENT_URL, DEFAULT_CRITERIA, DEFAULT_OLLAMA_URL } from "@/lib/seed";
 import { outreachSettings } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
-import { aiRoles, type AiRoles } from "@/lib/chat-client";
+import { aiRoles, telegramConfig, telegramSave, telegramTest, type AiRoles } from "@/lib/chat-client";
 import type { AiProvider, DatabaseKind, Settings } from "@/lib/types";
 import { translate as tr } from "@/lib/i18n";
 
@@ -106,6 +108,86 @@ function Section({ icon, title, description, action, children }: { icon: ReactNo
       </CardHeader>
       <CardContent className="space-y-4">{children}</CardContent>
     </Card>
+  );
+}
+
+
+/** Telegram report: when a lead is Completed, its details + the whole chat go to a Telegram group.
+ * The token is kept by the agent (never shown in full again); this form talks to the agent directly. */
+function TelegramSection({ agentUrl }: { agentUrl: string }) {
+  const [loaded, setLoaded] = useState(false);
+  const [hasToken, setHasToken] = useState(false);
+  const [tokenMasked, setTokenMasked] = useState("");
+  const [token, setToken] = useState("");
+  const [chatId, setChatId] = useState("");
+  const [enabled, setEnabled] = useState(false);
+  const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    void telegramConfig(agentUrl).then((r) => {
+      if (r.ok) {
+        setHasToken(r.value.hasToken);
+        setTokenMasked(r.value.tokenMasked);
+        setChatId(r.value.chatId);
+        setEnabled(r.value.enabled);
+      }
+      setLoaded(true);
+    });
+  }, [agentUrl]);
+
+  const save = async () => {
+    setBusy("save");
+    const r = await telegramSave(agentUrl, { token, chatId, enabled });
+    setBusy("");
+    if (!r.ok) return void toast.error(r.error);
+    setHasToken(r.value.hasToken);
+    setTokenMasked(r.value.tokenMasked);
+    setToken("");
+    toast.success(tr("Telegram settings saved"));
+  };
+  const test = async () => {
+    setBusy("test");
+    const r = await telegramTest(agentUrl, { token, chatId });
+    setBusy("");
+    if (!r.ok) return void toast.error(r.error);
+    toast.success(tr("Test message sent - check your Telegram group"));
+  };
+
+  return (
+    <Section
+      icon={<Send className="size-4" />}
+      title={tr("Telegram reports")}
+      description={tr("When a lead is Completed, the agent sends its details and the whole chat to your Telegram group.")}
+    >
+      <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+        <Label htmlFor="cfg-tg-on">{tr("Send a report for every completed lead")}</Label>
+        <Switch id="cfg-tg-on" checked={enabled} onCheckedChange={setEnabled} disabled={!loaded} />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="cfg-tg-token">{tr("Bot token (from BotFather)")}</Label>
+        <SecretInput id="cfg-tg-token" value={token} onChange={setToken} placeholder={hasToken ? `${tokenMasked} — ${tr("saved; type a new one to replace it")}` : "123456789:AAxxxxxxxxxxxxxxxxxxxxxxxx"} />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="cfg-tg-chat">{tr("Group chat id")}</Label>
+        <Input id="cfg-tg-chat" value={chatId} onChange={(e) => setChatId(e.target.value)} placeholder="-1001234567890" className="font-mono text-sm" />
+      </div>
+      <ol className="list-decimal space-y-1 pl-5 text-xs text-muted-foreground">
+        <li>{tr("In Telegram open @BotFather, send /newbot and copy the token it gives you.")}</li>
+        <li>{tr("Add your bot to the group (as a member; make it an admin if the group has restrictions).")}</li>
+        <li>{tr("Send any message in the group, then open https://api.telegram.org/bot<TOKEN>/getUpdates in a browser and copy the number after \"chat\":{\"id\": (a group id starts with -100).")}</li>
+      </ol>
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={() => void save()} disabled={busy !== ""}>
+          <Save /> {busy === "save" ? tr("Saving…") : tr("Save Telegram settings")}
+        </Button>
+        <Button variant="outline" onClick={() => void test()} disabled={busy !== "" || (!token && !hasToken) || !chatId}>
+          <Send /> {busy === "test" ? tr("Sending…") : tr("Send test message")}
+        </Button>
+      </div>
+      <p className="rounded-md bg-warning-soft px-3 py-2 text-xs text-foreground">
+        {tr("The report contains the person's name, details they wrote and the full chat. Only add the bot to a private group of your own team. The token is kept on this PC by the agent.")}
+      </p>
+    </Section>
   );
 }
 
@@ -350,6 +432,8 @@ function ConfigurationsPage() {
             </span>
           </label>
         </Section>
+
+        <TelegramSection agentUrl={form.agentUrl} />
 
         <Section icon={<Database className="size-4" />} title={tr("Database")} description={tr("Central database for the backend phase. Not connected yet.")}>
           <div className="space-y-1.5">
