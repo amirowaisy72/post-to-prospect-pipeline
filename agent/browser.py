@@ -37,8 +37,10 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import json
 import re
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable
@@ -92,6 +94,69 @@ def profile_dir(account_name: str) -> Path:
     Facebook session and no other app can hold the profile.
     """
     return _AGENT_DIR / "profiles" / _safe_account_name(account_name)
+
+
+# ---------------------------------------------------------------------
+# Persistent Facebook login.
+# Chromium throws away cookies that have no expiry date ("session
+# cookies") whenever the browser closes - and Facebook sometimes hands
+# out its login cookies that way. Result: after a browser restart (or
+# the user closing the sign-in window) the account was logged out. We
+# keep a copy of the LOGGED-IN cookie jar in the profile folder and put
+# it back (with a long expiry) every time the browser starts.
+# ---------------------------------------------------------------------
+COOKIE_FILE_NAME = "leadhunter-cookies.json"
+COOKIE_KEEP_DAYS = 90
+_COOKIE_SAVE_EVERY = 10.0  # seconds between saves per account
+
+
+def _cookie_path(account_name: str) -> Path:
+    return profile_dir(account_name) / COOKIE_FILE_NAME
+
+
+def _is_logged_in_jar(cookies: list) -> bool:
+    names = {c.get("name") for c in cookies
+             if "facebook.com" in str(c.get("domain", ""))}
+    return "c_user" in names and "xs" in names
+
+
+def _save_cookies(account_name: str, context: Any) -> None:
+    """Save the cookie jar, but ONLY while it is logged in - a logged-out
+    jar must never overwrite a good one. Never raises."""
+    try:
+        cookies = context.cookies()
+        if not _is_logged_in_jar(cookies):
+            return
+        path = _cookie_path(account_name)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cookies), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
+def _restore_cookies(account_name: str, context: Any) -> None:
+    """Put the saved logged-in cookies back (session cookies get a long
+    expiry so they survive the next restart). Skips when the browser is
+    already logged in. Never raises."""
+    try:
+        path = _cookie_path(account_name)
+        if not path.exists():
+            return
+        if _is_logged_in_jar(context.cookies()):
+            return
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not _is_logged_in_jar(saved):
+            return
+        keep_until = time.time() + COOKIE_KEEP_DAYS * 86400
+        for c in saved:
+            exp = c.get("expires")
+            if exp is None or exp <= 0:
+                c["expires"] = keep_until
+        context.add_cookies(saved)
+        _log(f"Restored the saved Facebook login for {account_name}")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"Could not restore the saved login: {exc}")
 
 
 def _log(message: str) -> None:
@@ -314,11 +379,23 @@ class BrowserManager:
             if _is_profile_in_use_error(exc):
                 raise ProfileInUseError(PROFILE_IN_USE_MESSAGE) from exc
             raise
+        _restore_cookies(account_name, context)
         page = context.pages[0] if context.pages else context.new_page()
         session = {"context": context, "page": page, "headed": headed,
-                   "alive": True}
+                   "alive": True, "cookies_saved_at": 0.0}
         self._sessions[account_name] = session
         return session
+
+    def _save_cookies_throttled(self, account_name: str) -> None:
+        """Browser thread: keep the saved login fresh (every ~10 s at most)."""
+        session = self._sessions.get(account_name)
+        if not session or session.get("context") is None:
+            return
+        now = time.time()
+        if now - session.get("cookies_saved_at", 0.0) < _COOKIE_SAVE_EVERY:
+            return
+        session["cookies_saved_at"] = now
+        _save_cookies(account_name, session["context"])
 
     def _get_page(self, account_name: str, headed: bool) -> Any:
         """Return a live Page for the account, creating one if needed."""
@@ -380,6 +457,8 @@ class BrowserManager:
         session = self._sessions.pop(account_name, None)
         if session is None:
             return
+        if session.get("context") is not None:
+            _save_cookies(account_name, session["context"])
         for key in ("page", "context"):
             try:
                 obj = session.get(key)
@@ -432,7 +511,10 @@ class BrowserManager:
                 page = self._fresh_tab(account_name)
             else:
                 page = self._get_page(account_name, headed)
-            return fn(page)
+            try:
+                return fn(page)
+            finally:
+                self._save_cookies_throttled(account_name)
 
         if self._executor.on_worker_thread():
             # Called from a task already on the browser thread: run it now
