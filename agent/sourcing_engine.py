@@ -1252,6 +1252,9 @@ def run_collect(worker, page, db, job, should_stop, note=None):
         min_members = int(job.get("min_members") or 0)
         join = job.get("join") is not False
         account_id = job.get("account_id") or ""
+        # Quiet groups are kept too when asked: their MEMBERS can be read later (members_engine).
+        accept_quiet = bool(job.get("accept_quiet"))
+        members_query = (job.get("members_query") or "").strip()
         try:
             # Second tab judges candidates, so the search tab keeps
             # its scroll position and never has to be reloaded.
@@ -1333,7 +1336,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                                 "few_members",
                             )
                             continue
-                        if re.search(
+                        if not accept_quiet and re.search(
                             r"posts?\s+(a|per)\s+(month|year)|no posts",
                             cand.get("info", ""),
                             re.I,
@@ -1363,9 +1366,13 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                                 "few_members",
                             )
                             continue
+                        quiet = False
                         if not act["ok"]:
-                            reject(cand, act["why"], "inactive")
-                            continue
+                            if not accept_quiet or act.get("private"):
+                                reject(cand, act["why"], "inactive")
+                                continue
+                            quiet = True
+                            note(f"quiet group kept (members can be read): {cand['name']} - {act['why']}")
                         status = "not-joined"
                         if join:
                             if kind == "group":
@@ -1394,6 +1401,8 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                             status,
                             account_id or None,
                         )
+                        if members_query:
+                            db.set_source_members_query(sid, members_query)
                         saved.append(
                             {
                                 "id": sid,
@@ -1402,6 +1411,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                                 "url": url,
                                 "memberCount": members,
                                 "status": status,
+                                "quiet": quiet,
                             }
                         )
                         note(f"saved {kind}: {cand['name']} ({status})")

@@ -54,13 +54,7 @@ def test_public_config_masks_token(tmp_path):
     assert tr.get_config()["token"] == "123456789:AAAABBBBCCCCDDDD"
 
 
-def test_pages_render_and_cover_the_whole_chat():
-    msgs = [{"role": "agent" if i % 2 == 0 else "candidate", "text": f"message {i} " + "word " * 30, "created_at": "2026-12-03T10:00:00"} for i in range(40)]
-    pages = tr.render_pages("Ali Raza", msgs)
-    assert 1 < len(pages) <= tr.MAX_PAGES and all(p[:4] == b"\x89PNG" for p in pages)
-
-
-def test_send_report_sends_summary_pictures_and_text(tmp_path):
+def test_send_report_sends_summary_and_chat_text(tmp_path):
     _db(tmp_path)
     tr.save_config("111:TOKEN", "-100", True)
     with db._connect() as c:
@@ -71,7 +65,7 @@ def test_send_report_sends_summary_pictures_and_text(tmp_path):
     ok, msg = tr.send_report("t1", post=rec, generate=lambda *a, **k: ('{"age": 30, "city": "Karachi"}', ""))
     assert ok, msg
     methods = [c[0] for c in rec.calls]
-    assert methods[0] == "sendMessage" and "sendPhoto" in methods and methods[-1] == "sendDocument"
+    assert methods == ["sendMessage", "sendDocument"]
     assert "Karachi" in rec.calls[0][1]["text"] and "0300-1234567" in rec.calls[0][1]["text"] and tr.status_of("t1") == "sent"
 
 

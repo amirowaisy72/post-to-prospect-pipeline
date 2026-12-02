@@ -129,6 +129,22 @@ CREATE TABLE IF NOT EXISTS replies (
     fb_comment_id TEXT NOT NULL DEFAULT '',
     permalink TEXT NOT NULL DEFAULT ''
 );
+-- People found by opening a group's member list and reading each profile
+-- (Data Sourcing "People"). One row per person per source; scanned once.
+CREATE TABLE IF NOT EXISTS source_members (
+    id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    profile_url TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    query TEXT NOT NULL DEFAULT '',
+    scanned_at TEXT NOT NULL,
+    UNIQUE (source_id, profile_url)
+);
+CREATE INDEX IF NOT EXISTS idx_source_members_source ON source_members (source_id);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -327,6 +343,7 @@ def init_db(path=None) -> Path:
             ("join_answers", "TEXT NOT NULL DEFAULT ''"),
             ("join_requested_at", "TEXT"),
             ("join_checked_at", "TEXT"),
+            ("members_query", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in scols:
                 conn.execute(f"ALTER TABLE sources ADD COLUMN {col} {ddl}")
@@ -450,8 +467,85 @@ def delete_source(source_id):
                 )
             conn.execute("DELETE FROM comments WHERE post_id = ?", (post_id,))
         conn.execute("DELETE FROM posts WHERE source_id = ?", (source_id,))
+        conn.execute("DELETE FROM source_members WHERE source_id = ?", (source_id,))
         cur = conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
         return cur.rowcount > 0
+
+
+# ----------------------------------------------------------------------
+# Source members ("People" of a group/page)
+# ----------------------------------------------------------------------
+def set_source_members_query(source_id, query):
+    with _connect() as conn:
+        conn.execute("UPDATE sources SET members_query=? WHERE id=?", (query or "", source_id))
+
+
+def get_source_members_query(source_id) -> str:
+    with _connect() as conn:
+        row = conn.execute("SELECT members_query FROM sources WHERE id=?", (source_id,)).fetchone()
+    return (row["members_query"] if row else "") or ""
+
+
+def member_known(source_id, profile_url) -> bool:
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM source_members WHERE source_id=? AND profile_url=?", (source_id, profile_url)
+        ).fetchone() is not None
+
+
+def save_member(source_id, account_id, profile_url, name, text, verdict, reason, query):
+    """Insert one scanned person (a person is scanned once per source). Returns the row id or ''."""
+    from datetime import datetime, timezone
+    import uuid
+
+    mid = uuid.uuid4().hex
+    with _connect() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO source_members "
+            "(id, source_id, account_id, profile_url, name, text, verdict, reason, query, scanned_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (mid, source_id, account_id or "", profile_url, name or "", text or "", verdict or "",
+             reason or "", query or "", datetime.now(timezone.utc).isoformat()),
+        )
+        return mid if cur.rowcount else ""
+
+
+def members_scanned_today(account_id) -> int:
+    from datetime import datetime, timezone
+
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM source_members WHERE account_id=? AND substr(scanned_at,1,10)=?",
+            (account_id or "", day),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def member_counts(source_id) -> dict:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT verdict, COUNT(*) AS n FROM source_members WHERE source_id=? GROUP BY verdict", (source_id,)
+        ).fetchall()
+    out = {"total": 0, "match": 0, "maybe": 0}
+    for r in rows:
+        out["total"] += int(r["n"])
+        if r["verdict"] in ("match", "maybe"):
+            out[r["verdict"]] = int(r["n"])
+    return out
+
+
+def list_members(source_id, verdict="", limit=100, offset=0):
+    sql = "SELECT * FROM source_members WHERE source_id=?"
+    args = [source_id]
+    if verdict:
+        sql += " AND verdict=?"
+        args.append(verdict)
+    sql += (" ORDER BY CASE verdict WHEN 'match' THEN 0 WHEN 'maybe' THEN 1 ELSE 2 END, scanned_at DESC "
+            "LIMIT ? OFFSET ?")
+    args += [int(limit), int(offset)]
+    with _connect() as conn:
+        return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
 
 # ----------------------------------------------------------------------

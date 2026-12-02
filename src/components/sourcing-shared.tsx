@@ -71,12 +71,14 @@ const KIND_LABEL: Record<string, string> = {
   scrape: "Scraping posts",
   sync: "Syncing posts",
   join: "Checking / joining a group",
+  members: "Reading group members",
 };
 
 /** Real progress text: "5 / 23 posts · 312 comments". */
 export function jobProgress(job: AgentJob): string {
   if (job.kind === "collect") return `${job.postsProcessed} checked, ${job.newPosts} found`;
   if (job.kind === "join") return "";
+  if (job.kind === "members") return job.status === "queued" ? "" : `${job.postsProcessed} / ${job.postsTotal ?? 0} people · ${job.newPosts} match`;
   const total = job.postsTotal ?? 0;
   const posts = total > 0 ? `${job.postsProcessed} / ${total} posts` : `${job.postsProcessed} posts`;
   const comments = (job.commentsDone ?? 0) > 0 ? ` · ${job.commentsDone} comments` : "";

@@ -306,6 +306,10 @@ def _run_job_thread(job_id, kind, payload):
                 import join_flow
 
                 join_flow.run_join(worker, page, db, job_row, should_stop, note=note)
+            elif kind == "members":
+                import members_engine
+
+                members_engine.run_members(worker, page, db, job_row, should_stop, note=note)
             else:
                 sourcing_engine.run_sync(
                     worker, page, db, job_row, should_stop, note=note
@@ -787,6 +791,9 @@ async def collect_sources(request: Request):
             "join": bool(body.get("join", True)),
             "country": (body.get("country") or "").strip(),
             "recheck": bool(body.get("recheck", False)),
+            # Quiet groups are kept too (their MEMBERS can be read later), with the query to judge them by.
+            "accept_quiet": bool(body.get("acceptQuiet", False)),
+            "members_query": (body.get("membersQuery") or "").strip(),
         },
         {
             "account_id": body.get("accountId"),
@@ -1560,6 +1567,54 @@ async def telegram_send(request: Request):
     return {"ok": True}
 
 
+# ---- Data Sourcing "People": read the members of a group (opt-in, capped, paced) ----
+@app.post("/members/scan")
+async def members_scan(request: Request):
+    import members_engine
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    source_id = str(body.get("sourceId") or "").strip()
+    src = db.get_source_by_id(source_id) if source_id else None
+    if not src or not _valid_facebook_url(src.get("url")):
+        return JSONResponse(status_code=404, content={"detail": "source not found"})
+    query = (body.get("query") or "").strip()
+    if query:
+        db.set_source_members_query(source_id, query)
+    if not (query or db.get_source_members_query(source_id)):
+        return JSONResponse(status_code=400, content={"detail": "Write who you are looking for first."})
+    account_id = str(body.get("accountId") or src.get("joined_by_account_id") or "")
+    try:
+        limit = int(body.get("limit") or members_engine.daily_cap(db))
+    except (TypeError, ValueError):
+        limit = members_engine.daily_cap(db)
+    job_id, busy = _start_job("members", {"limit": limit, "query": query}, {"source_id": source_id, "account_id": account_id})
+    if busy:
+        return JSONResponse(status_code=409, content={"detail": "another job is already running"})
+    return JSONResponse(status_code=202, content={"jobId": job_id})
+
+
+@app.get("/members/settings")
+async def members_settings_get(accountId: str = ""):
+    import members_engine
+
+    return {"dailyCap": members_engine.daily_cap(db), "scannedToday": db.members_scanned_today(accountId)}
+
+
+@app.post("/members/settings")
+async def members_settings_set(request: Request):
+    import members_engine
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    try:
+        cap = max(1, min(int(body.get("dailyCap")), 200))
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"detail": "dailyCap must be a number"})
+    db.set_setting(members_engine.SETTING_CAP, str(cap))
+    return {"dailyCap": cap}
+
+
 def _message_stage_fields(message_id: str) -> dict:
     """Send-stage fields for one message id (GET /chat/threads)."""
     stage = chat.get_send_stage(message_id)
@@ -2323,6 +2378,7 @@ def agent_activity_endpoint():
             "collect": "finding groups/pages",
             "scrape": "scraping posts",
             "sync": "syncing posts",
+            "members": "reading group members",
         }.get(job.get("kind"), "working")
         return {"state": "busy", "detail": what, "watching": _c.is_watching()}
     return {"state": a["state"], "detail": a["detail"], "watching": _c.is_watching()}

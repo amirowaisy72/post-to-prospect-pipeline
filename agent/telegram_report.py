@@ -3,13 +3,13 @@
 When a chat is marked Completed (by the AI reaching the end goal, or by the
 owner), one report goes to a Telegram group through the owner's own bot
 (BotFather token): name, age, city, whether they hold stock, business, phone
-numbers, and the whole chat from start to end as pictures + a text file.
+numbers, and the whole chat from start to end as a text file.
 
 - Phone numbers are found by rules in the person's own messages.
   Age / city / stock / business are read by the LOCAL model (Ollama) from the
   person's own messages only; anything not said is "Not mentioned".
-- The chat pictures are drawn from the stored conversation (not Facebook
-  screenshots), so nothing here touches Facebook or the browser.
+- The chat is sent from the stored conversation (a text file), so nothing here
+  touches Facebook or the browser. (Chat pictures are left out for now.)
 - Runs in a background thread: it never slows the agent or the browser.
 - The bot token is stored in the local database and never returned to the
   app in full; it is also removed from every error text.
@@ -18,11 +18,9 @@ numbers, and the whole chat from start to end as pictures + a text file.
 from __future__ import annotations
 
 import html
-import io
 import json
 import re
 import threading
-import time
 from pathlib import Path
 
 import httpx
@@ -34,7 +32,6 @@ CONFIG_KEY = "telegram"
 _API = "https://api.telegram.org"
 _LOCK = threading.Lock()
 _BUSY: set = set()
-MAX_PAGES = 12
 
 # ---------------------------------------------------------------- config ---
 
@@ -184,83 +181,6 @@ def read_details(name: str, person_texts: list[str], model: str = "", ollama_url
     return parse_details(text)
 
 
-# ------------------------------------------------------- chat pictures -----
-
-_FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\segoeui.ttf",
-    r"C:\Windows\Fonts\arial.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-)
-
-
-def _font(size: int):
-    from PIL import ImageFont
-
-    for p in _FONT_CANDIDATES:
-        if Path(p).exists():
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:  # noqa: BLE001
-                continue
-    return ImageFont.load_default()
-
-
-def _wrap(draw, text: str, font, width: int) -> list[str]:
-    lines: list[str] = []
-    for para in (text or "").splitlines() or [""]:
-        cur = ""
-        for word in para.split(" "):
-            test = (cur + " " + word).strip()
-            if draw.textlength(test, font=font) <= width or not cur:
-                cur = test
-            else:
-                lines.append(cur)
-                cur = word
-        lines.append(cur)
-    return lines
-
-
-def render_pages(name: str, messages: list[dict], width: int = 720, page_h: int = 1280) -> list[bytes]:
-    """The whole chat, first message to last, as PNG pictures (chat bubbles)."""
-    from PIL import Image, ImageDraw
-
-    font, small = _font(22), _font(15)
-    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
-    pad, bubble_w = 24, int(width * 0.72)
-    items = []  # (height, draw_fn)
-    for m in messages:
-        mine = m.get("role") == "agent"
-        lines = _wrap(probe, (m.get("text") or "").strip() or " ", font, bubble_w - 28)
-        line_h = 30
-        h = len(lines) * line_h + 52
-        items.append((h, mine, lines, (m.get("created_at") or "")[:16].replace("T", " "), name if not mine else "Me"))
-    pages: list[bytes] = []
-    i = 0
-    while i < len(items) and len(pages) < MAX_PAGES:
-        img = Image.new("RGB", (width, page_h), (236, 229, 221))
-        d = ImageDraw.Draw(img)
-        d.rectangle([0, 0, width, 56], fill=(7, 94, 84))
-        d.text((pad, 14), f"Chat with {name or 'lead'}", font=font, fill=(255, 255, 255))
-        y = 72
-        while i < len(items):
-            h, mine, lines, stamp, who = items[i]
-            if y + h + 12 > page_h and y > 72:
-                break
-            x0 = width - pad - bubble_w if mine else pad
-            d.rounded_rectangle([x0, y, x0 + bubble_w, y + h], radius=14, fill=(220, 248, 198) if mine else (255, 255, 255))
-            d.text((x0 + 14, y + 8), f"{who}  {stamp}", font=small, fill=(110, 110, 110))
-            ty = y + 34
-            for ln in lines:
-                d.text((x0 + 14, ty), ln, font=font, fill=(20, 20, 20))
-                ty += 30
-            y += h + 12
-            i += 1
-        buf = io.BytesIO()
-        img.save(buf, "PNG", optimize=True)
-        pages.append(buf.getvalue())
-    return pages
-
-
 def transcript_text(name: str, messages: list[dict]) -> str:
     out = []
     for m in messages:
@@ -307,9 +227,6 @@ def send_report(thread_id: str, post=None, generate=None, model: str = "", ollam
         details = read_details(name, person, model, ollama_url, generate=generate)
         phones = find_phones(person)
         _call(token, "sendMessage", {"chat_id": chat_id, "text": build_summary(thread, details, phones), "parse_mode": "HTML", "disable_web_page_preview": "true"}, post=post)
-        for n, png in enumerate(render_pages(name, messages), 1):
-            _call(token, "sendPhoto", {"chat_id": chat_id, "caption": f"{name} — chat page {n}"}, files={"photo": (f"chat-{n}.png", png, "image/png")}, post=post)
-            time.sleep(0.6)
         text = transcript_text(name, messages).encode("utf-8")
         _call(token, "sendDocument", {"chat_id": chat_id, "caption": f"{name} — full chat (text)"}, files={"document": ("chat.txt", text, "text/plain")}, post=post)
         db.set_setting(f"tg_report:{thread_id}", "sent")

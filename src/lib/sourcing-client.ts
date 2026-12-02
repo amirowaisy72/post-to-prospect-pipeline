@@ -16,6 +16,11 @@ export interface AgentSource {
   accountId: string;
   lastScrapedAt: string | null;
   postCount: number;
+  /** People read from the group's member list (Data Sourcing "People"). */
+  peopleCount?: number;
+  peopleMatches?: number;
+  /** What the AI judges members against. */
+  membersQuery?: string;
   /** The questions the group asks before it accepts a member. */
   joinQuestions?: string[];
 }
@@ -67,7 +72,7 @@ export interface RejectedSource {
 export interface AgentJob {
   result?: { rejected?: RejectedSource[] } | null;
   id: string;
-  kind: "scrape" | "sync" | "collect" | "join";
+  kind: "scrape" | "sync" | "collect" | "join" | "members";
   sourceId: string | null;
   postId: string | null;
   status: string;
@@ -189,6 +194,9 @@ export const startCollect = (
     join: boolean;
     minComments: number;
     minMembers: number;
+    /** Keep quiet groups too (their members can be read later), judged by `membersQuery`. */
+    acceptQuiet?: boolean;
+    membersQuery?: string;
   },
 ) => call<{ jobId: string }>(url, "/collect-sources", post(b));
 
@@ -234,3 +242,30 @@ export const setSourceStatus = (url: string, sourceId: string, status: "not-join
 /** Make the agent open the group / page and read its real status. */
 export const checkSourceStatus = (url: string, sourceId: string, accountId: string) =>
   call<{ jobId: string }>(url, `/sources/${encodeURIComponent(sourceId)}/check-status`, post({ accountId }));
+
+// ---- Data Sourcing "People": read the members of a group (opt-in, capped, paced) ----
+export interface MemberPerson {
+  id: string;
+  name: string;
+  url: string;
+  verdict: "match" | "maybe" | "no" | "none" | "";
+  reason: string;
+  text: string;
+  scannedAt: string | null;
+}
+
+export const startMembersScan = (url: string, b: { accountId: string; sourceId: string; query: string; limit: number }) =>
+  call<{ jobId: string }>(url, "/members/scan", post(b));
+
+export const listSourceMembers = (url: string, sourceId: string, verdict: string, offset: number, limit: number) =>
+  call<{ counts: { total: number; match: number; maybe: number }; people: MemberPerson[] }>(
+    url,
+    `/sources/${encodeURIComponent(sourceId)}/members?verdict=${encodeURIComponent(verdict)}&offset=${offset}&limit=${limit}`,
+    undefined,
+    15000,
+  );
+
+export const getMembersSettings = (url: string, accountId: string) =>
+  call<{ dailyCap: number; scannedToday: number }>(url, `/members/settings?accountId=${encodeURIComponent(accountId)}`, undefined, 8000);
+
+export const setMembersCap = (url: string, dailyCap: number) => call<{ dailyCap: number }>(url, "/members/settings", post({ dailyCap }), 8000);

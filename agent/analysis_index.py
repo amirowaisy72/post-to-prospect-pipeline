@@ -113,7 +113,12 @@ def refresh(db, batch=5000) -> dict:
                 "FROM replies r JOIN comments c ON c.id = r.comment_id "
                 "JOIN posts p ON p.id = c.post_id WHERE r.rowid > ? ORDER BY r.rowid LIMIT ?",
             }
-            kinds = {"posts": "post", "comments": "comment", "replies": "reply"}
+            queries["members"] = (
+                "SELECT rowid AS rid, id, source_id, profile_url AS author_url, name AS author_name, "
+                "'' AS post_author_url, '' AS post_author_name "
+                "FROM source_members WHERE rowid > ? ORDER BY rowid LIMIT ?"
+            )
+            kinds = {"posts": "post", "comments": "comment", "replies": "reply", "members": "member"}
             now = _iso()
             for table, sql in queries.items():
                 last = wm.get(table, 0)
@@ -209,7 +214,7 @@ def _load(conn, keys, source_ids, own_name):
         keys,
     ).fetchall()
     refs = [r for r in refs if scope is None or r["source_id"] in scope]
-    by_kind = {"post": [], "comment": [], "reply": []}
+    by_kind = {"post": [], "comment": [], "reply": [], "member": []}
     for r in refs:
         by_kind[r["kind"]].append(r["item_id"])
     rows = {}  # (kind, id) -> item dict
@@ -253,6 +258,18 @@ def _load(conn, keys, source_ids, own_name):
                          "permalink": r["permalink"] or ""},
             }
             post_ids.add(r["post_id"])
+    for chunk in _chunks(by_kind["member"]):
+        for r in conn.execute(
+            "SELECT id, name, profile_url, text, scanned_at FROM source_members "
+            f"WHERE id IN ({','.join('?' * len(chunk))})",
+            chunk,
+        ):
+            # a member's public profile text is their OWN writing: it counts like their own post
+            rows[("member", r["id"])] = {
+                "name": r["name"],
+                "item": {"kind": "post", "text": r["text"] or "", "time": r["scanned_at"],
+                         "post_id": "m:" + r["id"], "parent": "", "permalink": r["profile_url"] or ""},
+            }
     posts = {}
     for chunk in _chunks(sorted(i for i in post_ids if i)):
         for r in conn.execute(
@@ -270,7 +287,7 @@ def _load(conn, keys, source_ids, own_name):
         r[0]: r[1]
         for r in conn.execute(f"SELECT person_key, url FROM ix_person WHERE person_key IN ({q})", keys)
     }
-    order = {"post": 0, "comment": 1, "reply": 2}
+    order = {"post": 0, "member": 0, "comment": 1, "reply": 2}
     people: dict = {}
     for r in sorted(refs, key=lambda r: order[r["kind"]]):
         got = rows.get((r["kind"], r["item_id"]))

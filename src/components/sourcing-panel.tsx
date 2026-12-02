@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -27,8 +28,13 @@ import {
   startCollect,
   startScrape,
   startSyncSource,
+  startMembersScan,
+  listSourceMembers,
+  getMembersSettings,
+  setMembersCap,
   type AgentJob,
   type AgentSource,
+  type MemberPerson,
   type RejectedSource,
 } from "@/lib/sourcing-client";
 import { useT } from "@/lib/i18n";
@@ -46,6 +52,8 @@ export function SourcesPanel() {
   const [loaded, setLoaded] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [scrapeFor, setScrapeFor] = useState<AgentSource | null>(null);
+  const [scanFor, setScanFor] = useState<AgentSource | null>(null);
+  const [peopleFor, setPeopleFor] = useState<AgentSource | null>(null);
   const [panelFor, setPanelFor] = useState<AgentSource | null>(null);
   const [unchecked, setUnchecked] = useState<Record<string, { people: number; unchecked: number }>>({});
 
@@ -144,6 +152,7 @@ export function SourcesPanel() {
                 <TableHead>{tr("Status")}</TableHead>
                 <TableHead className="hidden 2xl:table-cell">{tr("Last scraped")}</TableHead>
                 <TableHead className="text-right">{tr("Scraped")}</TableHead>
+                <TableHead className="text-right">{tr("People")}</TableHead>
                 <TableHead className="hidden xl:table-cell">{tr("AI check")}</TableHead>
                 <TableHead className="sticky right-0 bg-card pr-6 shadow-[-8px_0_8px_-8px_rgba(0,0,0,0.25)]">{tr("Actions")}</TableHead>
               </TableRow>
@@ -184,6 +193,21 @@ export function SourcesPanel() {
                       <span className="text-muted-foreground">0</span>
                     )}
                   </TableCell>
+                  <TableCell className="text-right tabular">
+                    {(s.peopleCount ?? 0) > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setPeopleFor(s)}
+                        className="font-medium text-primary hover:underline"
+                        title={tr("View the people read from this group's member list")}
+                      >
+                        {s.peopleCount} {tr("people")}
+                        {(s.peopleMatches ?? 0) > 0 ? ` · ${s.peopleMatches} ${tr("match")}` : ""}
+                      </button>
+                    ) : (
+                      <span className="text-muted-foreground">0</span>
+                    )}
+                  </TableCell>
                   <TableCell className="hidden xl:table-cell">
                     {renderCheck(s)}
                   </TableCell>
@@ -192,6 +216,7 @@ export function SourcesPanel() {
                       source={s}
                       disabled={running}
                       onScrap={() => setScrapeFor(s)}
+                      onScanMembers={() => setScanFor(s)}
                       onRemoved={() => void load()}
                       onStarted={() => {
                         refresh();
@@ -214,6 +239,15 @@ export function SourcesPanel() {
           void load();
         }}
       />
+      <MembersScanDialog
+        source={scanFor}
+        onClose={() => setScanFor(null)}
+        onStarted={() => {
+          refresh();
+          void load();
+        }}
+      />
+      <PeopleDialog source={peopleFor} onClose={() => setPeopleFor(null)} />
       <ScrapeDialog
         source={scrapeFor}
         onClose={() => setScrapeFor(null)}
@@ -288,12 +322,14 @@ function RowActions({
   source,
   disabled,
   onScrap,
+  onScanMembers,
   onRemoved,
   onStarted,
 }: {
   source: AgentSource;
   disabled: boolean;
   onScrap: () => void;
+  onScanMembers: () => void;
   onRemoved: () => void;
   onStarted: () => void;
 }) {
@@ -378,6 +414,11 @@ function RowActions({
       <Button size="sm" onClick={onScrap} title={tr("Scrape more posts from this source")}>
         {tr("Scrap")}
       </Button>
+      {source.type === "group" && (
+        <Button size="sm" variant="outline" disabled={disabled} onClick={onScanMembers} title={tr("Read the group's members and judge each person (slow and capped per day, to keep the account safe)")}>
+          {tr("Scan members")}
+        </Button>
+      )}
       <Button
         size="sm"
         variant="secondary"
@@ -530,6 +571,164 @@ function ScrapeDialog({
   );
 }
 
+function MembersScanDialog({
+  source,
+  onClose,
+  onStarted,
+}: {
+  source: AgentSource | null;
+  onClose: () => void;
+  onStarted: () => void;
+}) {
+  const { state } = useStore();
+  const agentUrl = state.settings.agentUrl;
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState("15");
+  const [cap, setCap] = useState("30");
+  const [today, setToday] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!source) return;
+    setQuery(source.membersQuery ?? "");
+    void getMembersSettings(agentUrl, state.activeAccountId).then((r) => {
+      if (r.ok) {
+        setCap(String(r.value.dailyCap));
+        setToday(r.value.scannedToday);
+      }
+    });
+  }, [source, agentUrl, state.activeAccountId]);
+
+  const go = async () => {
+    if (!source) return;
+    if (!query.trim()) {
+      toast.error(tr("Write who you are looking for first."));
+      return;
+    }
+    const capN = Math.max(1, Math.min(200, Math.floor(Number(cap)) || 30));
+    const n = Math.max(1, Math.min(capN, Math.floor(Number(limit)) || 15));
+    setBusy(true);
+    await setMembersCap(agentUrl, capN);
+    const r = await startMembersScan(agentUrl, { accountId: state.activeAccountId, sourceId: source.id, query: query.trim(), limit: n });
+    setBusy(false);
+    if (!r.ok) {
+      toast.error(r.error);
+      return;
+    }
+    toast.success(tr("Reading members started"));
+    onClose();
+    onStarted();
+  };
+
+  return (
+    <Dialog open={!!source} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{tr("Scan members")}</DialogTitle>
+          <DialogDescription>
+            {source?.name} {tr("— the agent opens members of this group one by one, reads their public profile and the AI judges each person against your query.")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-1.5">
+          <Label htmlFor="scan-q">{tr("Who are you looking for?")}</Label>
+          <Textarea id="scan-q" rows={3} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr("e.g. People who want to grow or monetize a YouTube channel")} />
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="scan-n">{tr("People to read now")}</Label>
+            <Input id="scan-n" type="number" min={1} max={200} value={limit} onChange={(e) => setLimit(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="scan-cap">{tr("Daily limit per account")}</Label>
+            <Input id="scan-cap" type="number" min={1} max={200} value={cap} onChange={(e) => setCap(e.target.value)} />
+            <p className="text-xs text-muted-foreground">{today} {tr("read today")}</p>
+          </div>
+        </div>
+        <p className="rounded-md bg-warning-soft px-3 py-2 text-xs text-foreground">
+          {tr("Opening many profiles is what Facebook watches most. The agent waits 20-60 seconds between profiles, never goes over the daily limit, and stops at the first login or security check. Keep the limit low, especially on a new account.")}
+        </p>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>{tr("Cancel")}</Button>
+          <Button onClick={go} disabled={busy}>{tr("Start reading members")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const VERDICT_LABEL: Record<string, string> = { match: "Match", maybe: "Maybe", no: "No", none: "Nothing public" };
+const PEOPLE_PAGE = 50;
+
+function PeopleDialog({ source, onClose }: { source: AgentSource | null; onClose: () => void }) {
+  const { state } = useStore();
+  const agentUrl = state.settings.agentUrl;
+  const [verdict, setVerdict] = useState("");
+  const [people, setPeople] = useState<MemberPerson[]>([]);
+  const [counts, setCounts] = useState({ total: 0, match: 0, maybe: 0 });
+  const [more, setMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const load = useCallback(
+    async (offset: number, replace: boolean) => {
+      if (!source) return;
+      setLoading(true);
+      const r = await listSourceMembers(agentUrl, source.id, verdict, offset, PEOPLE_PAGE);
+      setLoading(false);
+      if (!r.ok) return void toast.error(r.error);
+      setCounts(r.value.counts);
+      setMore(r.value.people.length === PEOPLE_PAGE);
+      setPeople((cur) => (replace ? r.value.people : [...cur, ...r.value.people]));
+    },
+    [agentUrl, source, verdict],
+  );
+  useEffect(() => {
+    setPeople([]);
+    if (source) void load(0, true);
+  }, [source, verdict, load]);
+
+  return (
+    <Dialog open={!!source} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{tr("People")} — {source?.name}</DialogTitle>
+          <DialogDescription>
+            {counts.total} {tr("people read")} · {counts.match} {tr("match")} · {counts.maybe} {tr("maybe")}. {tr("They are included in AI Analysis of this group.")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap gap-1.5">
+          {([["", "All"], ["match", "Match"], ["maybe", "Maybe"], ["no", "No"], ["none", "Nothing public"]] as const).map(([v, label]) => (
+            <Button key={v} size="sm" variant={verdict === v ? "default" : "outline"} onClick={() => setVerdict(v)}>
+              {tr(label)}
+            </Button>
+          ))}
+        </div>
+        <div className="space-y-2">
+          {people.length === 0 && !loading && <p className="text-sm text-muted-foreground">{tr("No people here yet.")}</p>}
+          {people.map((m) => (
+            <div key={m.id} className="rounded-md border p-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <a href={m.url} target="_blank" rel="noreferrer" className="font-semibold text-primary hover:underline">
+                  {m.name || shortUrl(m.url)} <ExternalLink className="inline size-3" />
+                </a>
+                <Badge variant={m.verdict === "match" ? "success" : m.verdict === "maybe" ? "warning" : "outline"}>
+                  {tr(VERDICT_LABEL[m.verdict] ?? "No")}
+                </Badge>
+              </div>
+              {m.reason && <p className="mt-1 text-xs text-muted-foreground">{m.reason}</p>}
+              {m.text && <p className="mt-1 line-clamp-3 whitespace-pre-line text-xs">{m.text}</p>}
+            </div>
+          ))}
+        </div>
+        {more && (
+          <Button variant="outline" disabled={loading} onClick={() => void load(people.length, false)}>
+            {loading ? tr("Loading…") : tr("Load more")}
+          </Button>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 type Mode = "agent" | "manual";
 
 function AddSourceDialog({
@@ -548,6 +747,8 @@ function AddSourceDialog({
   const [topic, setTopic] = useState("");
   const [country, setCountry] = useState("");
   const [recheck, setRecheck] = useState(false);
+  const [acceptQuiet, setAcceptQuiet] = useState(false);
+  const [membersQuery, setMembersQuery] = useState("");
   const [qty, setQty] = useState("5");
   const [kind, setKind] = useState<"group" | "page" | "both">("group");
   const [join, setJoin] = useState(true);
@@ -567,6 +768,10 @@ function AddSourceDialog({
       toast.error(tr("Quantity must be between 1 and 50."));
       return;
     }
+    if (acceptQuiet && !membersQuery.trim()) {
+      toast.error(tr("Write who you are looking for — the AI needs it to judge the members of quiet groups."));
+      return;
+    }
     setBusy(true);
     const r = await startCollect(agentUrl, {
       accountId,
@@ -578,6 +783,8 @@ function AddSourceDialog({
       join,
       minComments: state.settings.sourcing.minComments,
       minMembers: state.settings.sourcing.minMembers,
+      acceptQuiet,
+      membersQuery: membersQuery.trim(),
     });
     setBusy(false);
     if (!r.ok) {
@@ -668,6 +875,21 @@ function AddSourceDialog({
               <input type="checkbox" checked={recheck} onChange={(e) => setRecheck(e.target.checked)} />
               {tr("Re-check groups rejected in the last 14 days")}
             </label>
+            <div className="space-y-2 rounded-md border p-3">
+              <label className="flex items-start gap-1.5 text-sm">
+                <input type="checkbox" className="mt-1" checked={acceptQuiet} onChange={(e) => setAcceptQuiet(e.target.checked)} />
+                <span>
+                  {tr("Also keep quiet groups (few posts or comments)")}
+                  <span className="block text-xs text-muted-foreground">
+                    {tr("They are added to the list, and you can read their members one by one with “Scan members”.")}
+                  </span>
+                </span>
+              </label>
+              <div className="space-y-1.5">
+                <Label htmlFor="src-mq">{tr("Who are you looking for? (used to judge members)")}</Label>
+                <Textarea id="src-mq" rows={2} value={membersQuery} onChange={(e) => setMembersQuery(e.target.value)} placeholder={tr("e.g. People who want to grow or monetize a YouTube channel")} />
+              </div>
+            </div>
             <p className="text-xs text-muted-foreground">
               {tr("The agent judges each group/page from several of its posts, checking whether comments/replies are really coming in (not just the first post). Min comments")} {state.settings.sourcing.minComments}{tr(", min members")} {state.settings.sourcing.minMembers} {tr("(from Configurations).")}
             </p>

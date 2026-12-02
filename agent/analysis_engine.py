@@ -451,6 +451,27 @@ def build_people(db, source_ids, own_name=""):
                     },
                 )
 
+        # People read from a group's member list (Data Sourcing "People"): their public profile
+        # text is their OWN writing, so it counts like their own post.
+        for m in conn.execute(
+            "SELECT id, profile_url, name, text, scanned_at FROM source_members "
+            f"WHERE source_id IN ({q})",
+            source_ids,
+        ).fetchall():
+            stats["members"] = stats.get("members", 0) + 1
+            add(
+                m["profile_url"],
+                m["name"],
+                {
+                    "kind": "post",
+                    "text": m["text"] or "",
+                    "time": m["scanned_at"],
+                    "post_id": "m:" + m["id"],
+                    "parent": "",
+                    "permalink": m["profile_url"] or "",
+                },
+            )
+
     for p in people.values():
         finish_person(p, by_id)
     people = {k: v for k, v in people.items() if v["items"]}

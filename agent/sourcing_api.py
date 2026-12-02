@@ -38,6 +38,9 @@ def _source_view(row: dict) -> dict:
         "accountId": row.get("joined_by_account_id") or "",
         "lastScrapedAt": row.get("last_scraped_at"),
         "postCount": int(row.get("post_count") or 0),
+        "peopleCount": int(row.get("people_count") or 0),
+        "peopleMatches": int(row.get("people_matches") or 0),
+        "membersQuery": row.get("members_query") or "",
     }
 
 
@@ -48,7 +51,10 @@ def build_router(db, post_view, is_busy, run_browser=None) -> APIRouter:
     def list_sources(accountId: str = ""):
         sql = (
             "SELECT s.*, (SELECT COUNT(*) FROM posts p WHERE p.source_id = s.id) "
-            "AS post_count FROM sources s"
+            "AS post_count, "
+            "(SELECT COUNT(*) FROM source_members m WHERE m.source_id = s.id) AS people_count, "
+            "(SELECT COUNT(*) FROM source_members m WHERE m.source_id = s.id AND m.verdict = 'match') "
+            "AS people_matches FROM sources s"
         )
         args: tuple = ()
         if accountId:
@@ -164,6 +170,31 @@ def build_router(db, post_view, is_busy, run_browser=None) -> APIRouter:
                 }
             )
         return {"total": int(total), "offset": offset, "limit": limit, "posts": posts}
+
+    @r.get("/sources/{source_id}/members")
+    def source_members(source_id: str, verdict: str = "", offset: int = 0, limit: int = 50):
+        offset = max(0, offset)
+        limit = max(1, min(limit, 200))
+        verdict = verdict if verdict in ("match", "maybe", "no", "none") else ""
+        counts = db.member_counts(source_id)
+        rows = db.list_members(source_id, verdict, limit, offset)
+        return {
+            "counts": counts,
+            "offset": offset,
+            "limit": limit,
+            "people": [
+                {
+                    "id": m["id"],
+                    "name": m.get("name") or "",
+                    "url": m.get("profile_url") or "",
+                    "verdict": m.get("verdict") or "",
+                    "reason": m.get("reason") or "",
+                    "text": (m.get("text") or "")[:600],
+                    "scannedAt": m.get("scanned_at"),
+                }
+                for m in rows
+            ],
+        }
 
     @r.get("/posts/{post_id}")
     def one_post(post_id: str):
