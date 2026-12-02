@@ -204,6 +204,7 @@ export interface StartAnalysis extends AnalysisSettings {
 }
 
 const DOWN = "The agent is not running — start run-agent.bat.";
+const SLOW = "The agent is still working (the AI model can be slow on this PC, especially the first time). Wait a minute and try again.";
 
 async function call<T>(agentUrl: string, path: string, init?: RequestInit, timeoutMs = 20000): Promise<AnResult<T>> {
   const base = agentUrl.replace(/\/+$/, "");
@@ -217,7 +218,10 @@ async function call<T>(agentUrl: string, path: string, init?: RequestInit, timeo
       return { ok: false, error: detail };
     }
     return { ok: true, value: data as T };
-  } catch {
+  } catch (err) {
+    // A timeout is NOT "agent down": the agent is busy (e.g. the local AI model is still
+    // loading or answering on a slow PC). Say so, instead of sending the user to run-agent.bat.
+    if (err instanceof DOMException && err.name === "AbortError") return { ok: false, error: SLOW };
     return { ok: false, error: DOWN };
   } finally {
     window.clearTimeout(timer);
