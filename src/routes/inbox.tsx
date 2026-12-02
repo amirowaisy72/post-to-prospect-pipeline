@@ -1047,6 +1047,17 @@ function InboxPage() {
                     </div>
                   </div>
                 )}
+                {selLive?.comment?.state === "failed" && (
+                  <div className="mx-auto max-w-xl space-y-2 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm" role="alert">
+                    <p className="font-semibold">{t("The comment could not be posted")}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {t("The agent tried 3 times and stopped. Check that the account is signed in (Agent Control → Re-check session), then retry.")}
+                    </p>
+                    <Button size="sm" onClick={() => void approveComment(selected.id, undefined)}>
+                      <Check /> {t("Retry posting")}
+                    </Button>
+                  </div>
+                )}
                 {selLive?.unverified && (
                   <div className="flex flex-wrap items-center justify-center gap-2 text-center text-[11px] text-muted-foreground" role="status">
                     <span>{t("Sent (not verified yet) — the agent checks again later and never sends it twice by itself.")}</span>

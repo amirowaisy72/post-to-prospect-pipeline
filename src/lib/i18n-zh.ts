@@ -720,4 +720,7 @@ export const ZH: Record<string, string> = {
   "rejected by the checks": "被检查排除",
   "{n} first message(s) are being prepared. Press Send again when they are ready.": "正在准备 {n} 条首条消息。准备好后请再次点击发送。",
   "{n} matches, {m} rejected by the checks": "{n} 个匹配，{m} 个被检查排除",
+  "Retry posting": "重试发布",
+  "The comment could not be posted": "评论无法发布",
+  "The agent tried 3 times and stopped. Check that the account is signed in (Agent Control → Re-check session), then retry.": "代理已尝试 3 次后停止。请确认账号已登录（代理控制 → 重新检查会话），然后重试。",
 };

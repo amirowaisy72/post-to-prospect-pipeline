@@ -222,7 +222,8 @@ def approve(thread_id: str, text: str | None = None) -> tuple[bool, str]:
     ok, reason = acceptable_comment(final, _previous_texts(thread_id))
     if not ok:
         return False, reason
-    db.upsert_comment_action(thread_id, draft=final, state="approved")
+    # An explicit approve (also the owner's "Retry" on a failed comment) starts a fresh set of tries.
+    db.upsert_comment_action(thread_id, draft=final, state="approved", attempts=0, last_error="")
     db.add_chat_event(thread_id, "comment", "Comment approved - will be posted")
     return True, ""
 

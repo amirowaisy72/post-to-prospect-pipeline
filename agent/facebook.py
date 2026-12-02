@@ -2896,6 +2896,54 @@ class FacebookWorker:
             _note(ctx, f"read comment activity failed: {exc}")
         return out
 
+    _LOAD_MORE_COMMENTS_JS = r"""() => {
+      let n = 0;
+      const re = /^(view|see) (\d+ )?(more|previous|earlier)( \d+)? (comments?|replies|reply)|^view all \d+ (comments?|replies)/i;
+      for (const b of document.querySelectorAll('div[role="button"], span[role="button"]')) {
+        const t = (b.innerText || '').trim();
+        if (t.length < 60 && re.test(t)) { try { b.click(); n++; } catch (e) {} }
+      }
+      for (const el of document.querySelectorAll('[role="dialog"] *, [role="main"]')) {
+        if (el.scrollHeight > el.clientHeight + 40) { try { el.scrollTop = el.scrollTop + 600; } catch (e) {} }
+      }
+      window.scrollBy(0, 600);
+      return n;
+    }"""
+
+    def _find_comment_article(self, page, url: str, name: str, ctx, rounds: int = 6):
+        """The lead's own comment/reply article on the open post, or None.
+
+        Match by the comment id in the stored link first (names can differ
+        in spacing/case/script), then by name. A comment that is not on
+        screen yet is searched for by expanding "View more comments" and
+        scrolling, a few rounds, instead of giving up after one look."""
+        cid = re.search(r"[?&]comment_id=(\d+)", url or "")
+        rid = re.search(r"[?&]reply_comment_id=(\d+)", url or "")
+        tries = []  # (selector, pick_last)
+        if rid:
+            tries.append((f'div[role="article"][aria-label^="Reply by"]:has(a[href*="reply_comment_id={rid.group(1)}"])', True))
+        elif cid:
+            tries.append((f'div[role="article"][aria-label^="Comment by"]:has(a[href*="comment_id={cid.group(1)}"])', False))
+        nm = (name or "").strip().replace("\\", " ").replace('"', " ")
+        if nm:
+            tries.append((f'div[role="article"][aria-label*="Comment by {nm}" i], div[role="article"][aria-label*="Reply by {nm}" i]', False))
+        for i in range(max(1, rounds)):
+            for sel, last in tries:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        return loc.last if last else loc.first
+                except Exception:
+                    continue
+            if _should_stop(ctx):
+                return None
+            try:
+                page.evaluate(self._LOAD_MORE_COMMENTS_JS)
+                page.wait_for_timeout(1500)
+            except Exception:
+                time.sleep(1.5)
+        return None
+
     def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
         """Reply under the lead's comment (or comment on their post, mentioning
         them). Types like a person, then verifies the text is on the page.
@@ -2915,10 +2963,11 @@ class FacebookWorker:
                 time.sleep(2.5)
             box = None
             if not is_post_author:
-                # click "Reply" inside the lead's own comment
+                # click "Reply" inside the lead's own comment (found by its comment id first,
+                # then by name; more comments are loaded while it is not on screen yet)
                 try:
-                    art = page.locator(f'div[role="article"][aria-label*="Comment by {name}" i]').first
-                    if art.count() > 0:
+                    art = self._find_comment_article(page, url, name, ctx)
+                    if art is not None:
                         btn = art.locator('div[role="button"]:has-text("Reply")').first
                         if btn.count() > 0 and btn.is_visible():
                             btn.click(timeout=4000)
@@ -2928,6 +2977,11 @@ class FacebookWorker:
                     box = None
             if box is None or box.count() == 0:
                 if not is_post_author:
+                    try:  # evidence for the next look: what the agent's browser really showed
+                        import sourcing_engine
+                        sourcing_engine.snapshot(page, "comment-not-found", lambda m: _note(ctx, m))
+                    except Exception:
+                        pass
                     return False, "their comment was not found on the page"
                 try:
                     cand = page.locator('div[role="textbox"][contenteditable="true"]').last
