@@ -808,7 +808,7 @@ _EXPAND_JS = r"""
 """
 
 _POST_JS = r"""
-() => {
+(pid) => {
   const NOISE = /^(facebook|like|reply|share|edited|author|top fan|follow|·|\.|admin|moderator|most relevant|all comments|newest|write a comment.*|see translation|see original|rate this translation|hide|reactions?)$/i;
   // A post opened in a dialog sits on top of the group feed: read ONLY the
   // dialog, never the posts and comments behind it.
@@ -932,7 +932,12 @@ _POST_JS = r"""
       if (pure.test(par)) { expected = par; break; }
     }
   }
-  return {post, comments, expected: expected, articles: arts.length};
+  // Guard: the post we read must be the one that was asked for. When the
+  // dialog did not render, `main` can be some OTHER post from the feed
+  // behind it - its links then never mention the requested post id.
+  const owner = dlgTop || main;
+  const ownsId = !pid || !owner || !!owner.querySelector('a[href*="' + pid + '"]');
+  return {post, comments, expected: expected, articles: arts.length, ownsId, hasDialog: !!dlgTop};
 }
 """
 
@@ -1044,9 +1049,14 @@ def extract_post(page, url, note=None):
             idle = 0
             _pause(1.2, 2.2)
     try:
-        got = page.evaluate(_POST_JS) or {}
+        m_id = re.search(r"/(?:posts|permalink)/(\d+)", url) or re.search(r"story_fbid=(\d+)", url)
+        got = page.evaluate(_POST_JS, m_id.group(1) if m_id else None) or {}
     except Exception as exc:  # noqa: BLE001
         raise EngineError(f"could not read the post: {exc}") from exc
+    if got.get("ownsId") is False:
+        # Never save another post's text under this post's URL.
+        snapshot(page, "post-wrong-content", note)
+        raise EngineError("the page did not show the requested post (read a different post) - skipped")
     post = got.get("post") or {}
     out_comments = []
     for c in got.get("comments") or []:
