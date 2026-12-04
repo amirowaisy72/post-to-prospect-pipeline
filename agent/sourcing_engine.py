@@ -385,6 +385,88 @@ def judge(counts, seen, min_comments):
     return True, "", active, need
 
 
+def _deep_post_links(page, want=8, rounds=14, note=None, should_stop=lambda: False):
+    """Post links on the OPEN source page, found the same way Scrap finds them
+    (timestamps are hovered, because Facebook hides the real link until then)."""
+    links = []
+    idle = 0
+    for _ in range(rounds):
+        if should_stop():
+            break
+        try:
+            got = page.evaluate(_LINKS_JS) or []
+        except Exception:
+            got = []
+        before = len(links)
+        for u in list(got) + _resolve_hover_links(page):
+            if u not in links:
+                links.append(u)
+        if len(links) >= want:
+            break
+        idle = idle + 1 if len(links) == before else 0
+        if idle >= 5:
+            break
+        scroll(page, 2, 1.4)
+    return links
+
+
+def _post_comment_total(page, url, note=None):
+    """How many comments one post has (a light look: no expanding, no saving)."""
+    goto(page, url, note)
+    seen = 0
+    for _ in range(8):
+        try:
+            seen = int(page.evaluate(_COMMENT_COUNT_JS) or 0)
+            data = page.evaluate(_POST_JS, None) or {}
+        except Exception:
+            data = {}
+        shown = _num(str(data.get("expected") or "")) or 0
+        if shown or seen:
+            return max(shown, seen)
+        time.sleep(1.0)
+    return seen
+
+
+def _second_look(page, url, min_comments, seen, note=None, should_stop=lambda: False):
+    """The quick feed read could not judge this source (too few posts or comment
+    counts it could not read). Look again the way Scrap does and open a few
+    posts. Returns {posts, ok, why, active, unsure}."""
+    thr = max(2, int(min_comments or 0))
+    goto(page, url, note)
+    links = _deep_post_links(page, note=note, should_stop=should_stop)
+    total = max(len(links), seen)
+    out = {"posts": total, "ok": False, "why": "", "active": 0, "unsure": False}
+    if total < 5:
+        out["why"] = f"only {total} post(s) could be read (at least 5 needed)"
+        out["unsure"] = total <= 1
+        return out
+    sample = links[:4]
+    read = active = 0
+    for link in sample:
+        if should_stop():
+            break
+        try:
+            n = _post_comment_total(page, link, note)
+        except EngineError as exc:
+            if re.search(r"logged out|checkpoint", str(exc), re.I):
+                raise
+            continue
+        read += 1
+        if n >= thr:
+            active += 1
+        if active >= 2:
+            break
+    out["active"] = active
+    if read == 0:
+        out["why"] = "posts found but none could be opened"
+        out["unsure"] = True
+    elif active >= min(2, read):
+        out["ok"] = True
+    else:
+        out["why"] = f"only {active} of {read} opened posts have {thr}+ comments"
+    return out
+
+
 def check_activity(page, url, min_comments, note=None, should_stop=lambda: False):
     """Open a source and judge whether it is an active community (see
     ``judge``). Decides as soon as the evidence is clear so dead
@@ -399,7 +481,9 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
         "private": False,
         "ok": False,
         "why": "",
+        "unsure": False,
     }
+    note = note or (lambda m: None)
     goto(page, url, note)
     thr = max(2, int(min_comments or 0))
     best = None
@@ -428,21 +512,29 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
         if seen >= 10:
             break
         scroll(page, 1, 1.2)
-    if not best or best["seen"] == 0:
-        snapshot(page, "activity-no-posts", note)
-        res["why"] = (
-            "private group (posts not visible)"
-            if best and best["private"]
-            else "no post detected on the page (see debug snapshot)"
-        )
+    if not best or (best["seen"] == 0 and best["private"]):
+        res["why"] = "private group (posts not visible)" if best else "page was not read"
         res["private"] = bool(best and best["private"])
+        res["unsure"] = not best
         return res
     counts = best["counts"]
-    ok, why, active, _need = judge(counts, best["seen"], min_comments)
+    seen = best["seen"]
+    ok, why, active, _need = judge(counts, seen, min_comments)
+    # "Not active" is only believed when the page was really read: enough posts
+    # AND a comment count for most of them. Otherwise look again, properly.
+    readable = seen >= 5 and len(counts) >= max(3, seen // 2)
+    unsure = False
+    if not ok and not readable and not should_stop():
+        look = _second_look(page, url, min_comments, seen, note, should_stop)
+        ok, why, unsure = look["ok"], look["why"], look["unsure"]
+        seen, active = look["posts"], look["active"]
+        if unsure:
+            snapshot(page, "activity-unreadable", note)
+    res["unsure"] = unsure
     res.update(
         {
             "name": best["name"],
-            "posts": best["seen"],
+            "posts": seen,
             "active": active,
             "comments": sum(counts),
             "members": _num(best["members"] or ""),
@@ -1183,7 +1275,7 @@ def _recently_rejected(db, url):
             row = conn.execute(
                 "SELECT * FROM source_checks WHERE url=?", (_canon(url),)
             ).fetchone()
-        if not row or row["verdict"] != "rejected":
+        if not row or row["verdict"] != "rejected-v2":
             return None
         age = _now() - datetime.fromisoformat(row["checked_at"])
         return row["reason"] if age < timedelta(days=_MEMORY_DAYS) else None
@@ -1212,6 +1304,9 @@ def _batches(it, size):
             batch = []
     if batch:
         yield batch
+
+
+UNREADABLE_LIMIT = 15
 
 
 def _variants(keyword):
@@ -1272,10 +1367,10 @@ def run_collect(worker, page, db, job, should_stop, note=None):
         }
         stopped = False
 
-        def reject(c, why, key):
+        def reject(c, why, key, remember=True):
             counts[key] += 1
-            if key in ("inactive", "few_members", "private"):
-                _remember(db, c["url"], "rejected", why)
+            if remember and key in ("inactive", "few_members", "private"):
+                _remember(db, c["url"], "rejected-v2", why)
             if len(rejected) < 150:
                 rejected.append(
                     {
@@ -1294,6 +1389,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                 result={"sources": saved, "rejected": rejected},
             )
 
+        unreadable = 0
         recheck = bool(job.get("recheck"))
         _memory_init(db)
         tried = set()
@@ -1366,10 +1462,19 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                                 "few_members",
                             )
                             continue
+                        unreadable = unreadable + 1 if act.get("unsure") else 0
+                        if unreadable >= UNREADABLE_LIMIT:
+                            return _fail(
+                                db,
+                                job_id,
+                                f"Stopped: {unreadable} sources in a row could not be read. Facebook may be "
+                                "limiting this account or showing a different page. Check the agent's "
+                                f"Facebook window before trying again. {len(saved)} sources saved.",
+                            )
                         quiet = False
                         if not act["ok"]:
                             if not accept_quiet or act.get("private"):
-                                reject(cand, act["why"], "inactive")
+                                reject(cand, act["why"], "inactive", remember=not act.get("unsure"))
                                 continue
                             quiet = True
                             note(f"quiet group kept (members can be read): {cand['name']} - {act['why']}")

@@ -96,17 +96,14 @@ describe("Inbox: Problem chats (Round 3)", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("Not started chats are at the TOP (newest first), above active chats", async () => {
+  it("the chat with the newest activity moves up by itself", async () => {
     await renderInbox();
     await screen.findByText("Newest Nina");
-    const names = ["Newest Nina", "Fresh Fay", "Active Anna", "Problem Paul"];
-    const order = names.map((n) => screen.getAllByText(n)[0]!).map((el) => el.compareDocumentPosition(screen.getByText("Problem Paul")));
-    // each earlier name precedes the next one in the list
-    const pos = names.map((n) => Array.from(document.querySelectorAll("li")).findIndex((li) => li.textContent?.includes(n)));
-    expect(pos[0]).toBeLessThan(pos[1]!);
-    expect(pos[1]).toBeLessThan(pos[2]!);
-    expect(pos[1]).toBeLessThan(pos[3]!);
-    expect(order.length).toBe(4);
+    const pos = (n: string) => Array.from(document.querySelectorAll("li")).findIndex((li) => li.textContent?.includes(n));
+    // Anna's chat had the latest activity (20th), then Nina (13th), Fay (12th), Paul (11th)
+    await waitFor(() => expect(pos("Active Anna")).toBeLessThan(pos("Newest Nina")));
+    expect(pos("Newest Nina")).toBeLessThan(pos("Fresh Fay"));
+    expect(pos("Fresh Fay")).toBeLessThan(pos("Problem Paul"));
   });
 
   it("a chat with a problem shows a '!' in the list and the three buttons with the full error", async () => {

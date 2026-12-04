@@ -2847,13 +2847,16 @@ class FacebookWorker:
     # ---- Round 2: comment flow (best effort against Facebook's DOM) ----
     _COMMENT_ARTICLES_JS = r"""(arg) => {
       const name = (arg.name || '').toLowerCase();
-      const ours = (arg.ours || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(-40);
+      const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+      const ours = norm(arg.ours).slice(-40);
       const arts = Array.from(document.querySelectorAll('div[role="article"]'));
       let target = null, oursFound = false, replies = [], reactions = 0, bodyHit = false;
       for (const a of arts) {
         const label = (a.getAttribute('aria-label') || '').toLowerCase();
         const text = (a.innerText || '').replace(/\s+/g, ' ').toLowerCase();
-        if (ours && text.indexOf(ours) !== -1 && /^(comment|reply) by/.test(label) && label.indexOf(name.split(' ')[0] || '~~') === -1) {
+        const by = /^(?:comment|reply) by (.+?)(?: to .+?'s (?:comment|reply))?(?: (?:\d+|an?|about) .*ago| yesterday| just now)?$/.exec(label);
+        const author = by ? by[1] : '';
+        if (ours && by && norm(text).indexOf(ours) !== -1 && !(name && author.indexOf(name) === 0)) {
           oursFound = true;
           const m = text.match(/(\d+)\s*(reaction|like)/);
           if (m) reactions = parseInt(m[1], 10);
@@ -2868,7 +2871,7 @@ class FacebookWorker:
           if (m && m[2].indexOf(name) !== -1) {
             const author = m[1];
             const t = (a.innerText || '').replace(/\s+/g, ' ').trim();
-            if (ours && t.toLowerCase().indexOf(ours) !== -1) continue; // our own reply
+            if (ours && norm(t).indexOf(ours) !== -1) continue; // our own reply
             replies.push({author: author, text: t.slice(0, 200)});
           }
         }
@@ -2944,10 +2947,114 @@ class FacebookWorker:
                 time.sleep(1.5)
         return None
 
+    # Mark the text boxes already on the page, so the one "Reply" opens can be told apart.
+    _MARK_OLD_BOXES_JS = r"""() => {
+      for (const b of document.querySelectorAll('[data-lh-old],[data-lh-box]')) { b.removeAttribute('data-lh-old'); b.removeAttribute('data-lh-box'); }
+      for (const b of document.querySelectorAll('div[contenteditable="true"]')) b.setAttribute('data-lh-old', '1');
+    }"""
+
+    # Pick the box to type in and mark it. mode "reply" (after pressing Reply) or "post".
+    _PICK_BOX_JS = r"""(mode) => {
+      const visible = (e) => { const r = e.getBoundingClientRect(); return r.width > 40 && r.height > 8; };
+      const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('aria-placeholder') || '')).toLowerCase().trim();
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(d => d.querySelector('[role="article"]') || /comment/i.test(d.innerText || ''));
+      const scope = dialogs.length ? dialogs[dialogs.length - 1] : document;
+      const boxes = Array.from(scope.querySelectorAll('div[contenteditable="true"]'))
+        .filter(e => visible(e) && !/^message\b|search/.test(label(e)));
+      let hit = null;
+      if (mode === 'reply') {
+        const act = document.activeElement;
+        hit = boxes.filter(e => !e.hasAttribute('data-lh-old')).pop()
+          || (act && boxes.indexOf(act) !== -1 && !/^(write a (public )?comment|comment as)/.test(label(act)) ? act : null)
+          || boxes.filter(e => /^reply/.test(label(e))).pop() || null;
+      } else {
+        const own = boxes.filter(e => !/^reply/.test(label(e)) && !e.closest('[role="article"][aria-label^="Comment by"],[role="article"][aria-label^="Reply by"]'));
+        hit = own.filter(e => /comment|answer/.test(label(e))).pop() || own.pop() || null;
+      }
+      if (!hit) return false;
+      hit.setAttribute('data-lh-box', '1');
+      return true;
+    }"""
+
+    # Is our text really on the page as a comment (NOT just still sitting in the box)?
+    _COMMENT_STATE_JS = r"""(probe) => {
+      const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+      const outside = (root) => { const c = root.cloneNode(true); c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
+      const box = document.querySelector('[data-lh-box="1"]');
+      const body = document.body;
+      return {
+        shown: norm(outside(body)).indexOf(probe) !== -1,
+        inBox: !!box && norm(box.textContent).indexOf(probe) !== -1,
+        pending: /pending (admin )?approval|submitted for approval|waiting for (admin )?approval|comment is pending/i.test(body.innerText || ''),
+      };
+    }"""
+
+    def _pick_box(self, page, mode: str, ctx, tries: int = 16):
+        for _ in range(tries):
+            if _should_stop(ctx):
+                return None
+            try:
+                if page.evaluate(self._PICK_BOX_JS, mode):
+                    return page.locator('[data-lh-box="1"]').first
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+        return None
+
+    def _open_reply_box(self, page, art, ctx):
+        """Press "Reply" under the lead's comment and return the box it opens, or None.
+        (Facebook puts that box NEXT TO the comment, not inside it.)"""
+        try:
+            art.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        btn = art.locator('div[role="button"], span[role="button"]').filter(has_text=re.compile(r"^\s*Reply\s*$")).first
+        if btn.count() == 0:
+            return None
+        page.evaluate(self._MARK_OLD_BOXES_JS)
+        try:
+            btn.click(timeout=4000)
+        except Exception:
+            btn.click(timeout=4000, force=True)
+        return self._pick_box(page, "reply", ctx)
+
+    def _open_post_box(self, page, ctx):
+        """The box for a comment on the post itself; presses "Comment" if none is open."""
+        page.evaluate(self._MARK_OLD_BOXES_JS)
+        box = self._pick_box(page, "post", ctx, tries=8)
+        if box is not None:
+            return box
+        self._click_first_visible(page, (
+            'div[role="button"][aria-label="Leave a comment"]',
+            'div[role="button"][aria-label="Comment"]',
+            'div[role="button"]:text-is("Comment")',
+        ))
+        box = self._pick_box(page, "post", ctx, tries=8)
+        if box is not None:
+            return box
+        try:
+            page.evaluate(self._LOAD_MORE_COMMENTS_JS)
+        except Exception:
+            pass
+        return self._pick_box(page, "post", ctx, tries=8)
+
+    def _why_no_box(self, page) -> str:
+        try:
+            low = (page.inner_text("body") or "").lower().replace("\u2019", "'")
+        except Exception:
+            low = ""
+        if "this content isn't available" in low:
+            return "the post is no longer available"
+        if re.search(r"(turned off commenting|commenting has been turned off|limited who can comment|comments are turned off)", low):
+            return "comments are turned off on this post"
+        if re.search(r"\bjoin group\b", low):
+            return "this account must join the group before it can comment"
+        return "comment box not found"
+
     def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
         """Reply under the lead's comment (or comment on their post, mentioning
-        them). Types like a person, then verifies the text is on the page.
-        Never raises. Returns (ok, detail)."""
+        them). Types like a person, then verifies the comment is on the page
+        (outside the typing box). Never raises. Returns (ok, detail)."""
         if _should_stop(ctx):
             return False, "stopped"
         try:
@@ -2957,69 +3064,80 @@ class FacebookWorker:
             if self._check_block(page, ctx):
                 return False, "blocked"
             self.dismiss_known_popups(page, ctx)
-            try:
-                page.wait_for_timeout(2500)
-            except Exception:
-                time.sleep(2.5)
-            box = None
-            if not is_post_author:
-                # click "Reply" inside the lead's own comment (found by its comment id first,
-                # then by name; more comments are loaded while it is not on screen yet)
-                try:
-                    art = self._find_comment_article(page, url, name, ctx)
-                    if art is not None:
-                        btn = art.locator('div[role="button"]:has-text("Reply")').first
-                        if btn.count() > 0 and btn.is_visible():
-                            btn.click(timeout=4000)
-                            page.wait_for_timeout(1200)
-                            box = art.locator('div[contenteditable="true"]').last
+            page.wait_for_timeout(2500)
+            text = re.sub(r"\s+", " ", text or "").strip()  # a line break would press Enter too early
+
+            def snap(tag):
+                try:  # evidence for the next look: what the agent's browser really showed
+                    import sourcing_engine
+                    sourcing_engine.snapshot(page, tag, lambda m: _note(ctx, m))
                 except Exception:
-                    box = None
-            if box is None or box.count() == 0:
-                if not is_post_author:
-                    try:  # evidence for the next look: what the agent's browser really showed
-                        import sourcing_engine
-                        sourcing_engine.snapshot(page, "comment-not-found", lambda m: _note(ctx, m))
-                    except Exception:
-                        pass
-                    return False, "their comment was not found on the page"
-                try:
-                    cand = page.locator('div[role="textbox"][contenteditable="true"]').last
-                    if cand.count() > 0:
-                        box = cand
-                except Exception:
-                    box = None
-                if box is None or box.count() == 0:
-                    return False, "comment box not found"
-            box.click()
+                    pass
+
             if is_post_author:
-                first = (name or "").split()[0] if (name or "").split() else ""
-                if first:
-                    page.keyboard.type("@" + first, delay=90)
-                    page.wait_for_timeout(1500)
-                    try:
-                        opt = page.locator('li[role="option"], div[role="option"]').first
-                        if opt.count() > 0 and opt.is_visible():
-                            opt.click(timeout=2000)
-                        else:
-                            page.keyboard.type(" ")
-                    except Exception:
-                        page.keyboard.type(" ")
+                box = self._open_post_box(page, ctx)
+                if box is None:
+                    snap("comment-box-not-found")
+                    return False, self._why_no_box(page)
+            else:
+                art = self._find_comment_article(page, url, name, ctx)
+                if art is None:
+                    snap("comment-not-found")
+                    return False, "their comment was not found on the page"
+                box = self._open_reply_box(page, art, ctx)
+                if box is None:
+                    snap("reply-box-not-found")
+                    why = self._why_no_box(page)
+                    return False, "the Reply box under their comment did not open" if why == "comment box not found" else why
+            box.click()
+            if is_post_author and (name or "").split():
+                page.keyboard.type("@" + name.split()[0], delay=90)
+                page.wait_for_timeout(1500)
+                try:  # only ever tag the lead: the suggestion must carry their full name
+                    opt = page.locator('li[role="option"], div[role="option"]').filter(has_text=name).first
+                    if opt.count() > 0 and opt.is_visible():
+                        opt.click(timeout=2000)
+                    else:
+                        page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.keyboard.type(" ")
             try:
                 self._human_type(page, text)
             except Exception:
                 page.keyboard.type(text, delay=70)
             page.wait_for_timeout(900)
+            probe = re.sub(r"[\W_]+", "", text.lower())[-30:]
+
+            def state():
+                try:
+                    return page.evaluate(self._COMMENT_STATE_JS, probe) or {}
+                except Exception:
+                    return {}
+
+            if probe and not state().get("inBox"):
+                snap("comment-not-typed")
+                return False, "the text did not go into the comment box (nothing was sent)"
             page.keyboard.press("Enter")
-            page.wait_for_timeout(3000)
-            probe = re.sub(r"\s+", " ", text).strip()[-40:].lower()
-            try:
-                body = re.sub(r"\s+", " ", page.inner_text("body") or "").lower()
-            except Exception:
-                body = ""
-            if probe and probe in body:
-                return True, "comment posted"
-            return False, "comment not found on the page after posting"
+            got = {}
+            for i in range(24):
+                page.wait_for_timeout(1000)
+                got = state()
+                if got.get("shown") and not got.get("inBox"):
+                    return True, "comment posted"
+                if i == 6 and got.get("inBox"):
+                    try:  # Enter was swallowed: press the box's own send button once
+                        box.click()
+                        page.keyboard.press("End")
+                        page.keyboard.press("Enter")
+                    except Exception:
+                        pass
+            snap("comment-unconfirmed")
+            if got.get("inBox"):
+                return False, "the comment was typed but Facebook did not send it"
+            if got.get("pending"):
+                return True, "comment sent - waiting for the group admin to approve it"
+            return False, "sent but not confirmed - open it on Facebook and check before retrying"
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"post comment failed: {exc}")
             return False, str(exc)

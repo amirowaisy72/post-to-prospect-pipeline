@@ -563,6 +563,10 @@ const jsonPost = (body: unknown): RequestInit => ({
 export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number; confirmedResend?: boolean }) =>
   call<{ queued: number }>(agentUrl, "/chat/retry", jsonPost(b), 15000);
 
+/** Send a friend request to the person of one chat (only on your click). */
+export const friendRequest = (agentUrl: string, threadId: string) =>
+  call<{ state: string; detail: string }>(agentUrl, "/chat/friend-request", jsonPost({ threadId }), 120000);
+
 /** Open the agent's own browser window on Messenger and pause all automation in it. */
 export const assistStart = (agentUrl: string, threadId: string) =>
   call<{ ok: boolean; detail: string }>(agentUrl, "/chat/assist/start", jsonPost({ threadId }), 60000);

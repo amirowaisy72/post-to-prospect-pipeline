@@ -32,6 +32,7 @@ NO_RESPONSE_AFTER_HOURS = 96
 MONITOR_BATCH = 5
 MONITOR_EVERY_MINUTES = 30
 MAX_ATTEMPTS = 3
+UNCONFIRMED = "sent but not confirmed"
 
 ACTIVE_STATES = ("posted", "followed-up", "replied")
 _LINK_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly)\b)", re.I)
@@ -307,17 +308,21 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
                                      last_error="")
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
             label = "Commented on their post" if a.get("source_type") == "post" else "Replied to their comment"
+            if "admin" in detail:
+                label += " (waiting for group admin approval)"
             db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}")
             posted += 1
         else:
             attempts = int(a.get("attempts") or 0) + 1
             step = selfheal.next_step(detail, attempts)
+            # It may already be on Facebook: never send it again by itself.
+            retry = step["action"] == "retry" and attempts < MAX_ATTEMPTS and not detail.startswith(UNCONFIRMED)
             db.upsert_comment_action(
                 a["thread_id"], attempts=attempts, last_error=detail,
-                state="approved" if step["action"] == "retry" and attempts < MAX_ATTEMPTS else "failed",
+                state="approved" if retry else "failed",
             )
-            db.add_chat_event(a["thread_id"], "retry" if attempts < MAX_ATTEMPTS else "error",
-                              f"Comment not posted ({selfheal.plain_error(detail)})" + (" - will retry" if attempts < MAX_ATTEMPTS else ""))
+            db.add_chat_event(a["thread_id"], "retry" if retry else "error",
+                              f"Comment not posted ({selfheal.plain_error(detail)})" + (" - will retry" if retry else ""))
     return posted
 
 

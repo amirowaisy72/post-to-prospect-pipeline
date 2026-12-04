@@ -217,6 +217,7 @@ interface StoreValue {
 }
 
 export interface LiveInfo {
+  friend?: string;
   channel: "messenger" | "comment";
   linkPending: boolean;
   /** Round 3: '' = fine; otherwise the kind of problem, with a plain sentence. */
@@ -983,6 +984,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               events: t.events ?? [],
               comment: t.comment ?? null,
               review: t.review ?? null,
+              friend: t.friend ?? "",
             };
           }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));

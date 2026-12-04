@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from urllib.parse import urlparse
 
 import help_requests
@@ -46,6 +47,18 @@ _ID_PATTERNS = (
     r'"profile_id":"(\d+)"',
     r'"userID":"(\d+)"',
 )
+
+# A profile may keep "Message" behind its "..." menu.
+_MORE_BUTTONS = (
+    'div[role="main"] [aria-label="Profile settings see more options"]',
+    'div[role="main"] [aria-label="See options"]',
+    'div[role="main"] [aria-label="More options"]',
+)
+_MENU_MESSAGE = (
+    'div[role="menuitem"]:text-is("Message")',
+    'div[role="menuitem"]:has-text("Send message")',
+)
+NO_BUTTON = "no Message button"
 
 # JS: every /messages/ link on the page (the opened chat's thread link).
 _THREAD_LINKS_JS = r"""() => Array.from(document.querySelectorAll('a[href*="/messages/"]'))
@@ -102,6 +115,19 @@ def _canon(url):
     if not m:
         return None
     return f"{BASE}/messages/{'e2ee/' if m.group(1) else ''}t/{m.group(2)}"
+
+
+def plain_name(text):
+    """Letters and digits only, lower case: emojis, boxes and "fancy" fonts in
+    Facebook names must not stop the agent from recognising the right chat."""
+    t = unicodedata.normalize("NFKC", text or "").lower()
+    return " ".join("".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in t).split())
+
+
+def real_profile_url(url):
+    """The person's own profile for a group-member link (/groups/x/user/ID), else ''."""
+    m = re.search(r"/groups/[^/?#]+/user/(\d{5,})", url or "")
+    return f"{BASE}/profile.php?id={m.group(1)}" if m else ""
 
 
 def _username(profile_url):
@@ -260,7 +286,7 @@ _MARK_JS = r"""(toks) => {
      if (r.width >= 260 && r.width <= 520 && r.height >= 280) { box = el; break; }
    }
    if (!box) continue;
-   const head = (box.innerText || '').replace(/\s+/g, ' ').slice(0, 80).toLowerCase();
+   const head = (box.innerText || '').slice(0, 120).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ');
    if (toks.every(t => head.indexOf(t) !== -1)) { hit = c; n++; }
  }
  if (n === 1) { hit.setAttribute('data-lh-target', '1'); return true; }
@@ -270,7 +296,7 @@ _MARK_JS = r"""(toks) => {
 
 def mark_popup(page, name):
     """True only when exactly ONE chat popup shows this person's full name in its header."""
-    toks = [t for t in re.split(r"\s+", (name or "").lower()) if len(t) > 1]
+    toks = [t for t in plain_name(name).split() if len(t) > 1]
     if not toks:
         return False
     try:
@@ -321,9 +347,11 @@ def cannot_message(body_low):
     return any(m.replace("’", "'") in low for m in _CANNOT_MESSAGE)
 
 
-def plan_attempts(known_url, url_id):
+def plan_attempts(known_url, url_id, profile_url=""):
     """The ladder, at most MAX_ATTEMPTS ways: [(name, thread_url | marker)].
-    "BUTTON" / "SEARCH" mark the profile-button / search ways (they need the page)."""
+    "BUTTON" / "SEARCH" mark the profile-button / search ways (they need the page).
+    A group-member link adds one way: first the person's own profile, then the
+    member page inside the group."""
     out = []
     if known_url:
         out.append(("known thread", known_url))
@@ -331,7 +359,10 @@ def plan_attempts(known_url, url_id):
         out.append(("direct thread", f"{BASE}/messages/t/{url_id}"))
     out.append(("profile Message button", "BUTTON"))
     out.append(("messenger search", "SEARCH"))
-    return out[:MAX_ATTEMPTS]
+    out = out[:MAX_ATTEMPTS]
+    if real_profile_url(profile_url):
+        out.insert(len(out) - 1, ("group page Message button", "BUTTON"))
+    return out
 
 
 def _thread_id_of(url):
@@ -346,9 +377,10 @@ def _verify(page, name, first, ids, user, thread_url):
     if tid and "/e2ee/" not in final and tid in ids:
         return True, "thread id equals the person's id", ""
     who = _who(page, ids, user)
-    blob = " ".join([who.get("selectedText") or "", who.get("mainHead") or ""]).lower()
+    blob = plain_name(" ".join([who.get("selectedText") or "", who.get("mainHead") or ""]))
+    first = plain_name(first)
     try:
-        body_low = (page.inner_text("body") or "").lower()
+        body_low = plain_name(page.inner_text("body") or "")
     except Exception:
         body_low = ""
     hits = body_low.count(first) if first else 0
@@ -362,10 +394,40 @@ def _verify(page, name, first, ids, user, thread_url):
     return False, "cannot confirm", seen
 
 
+def _click_message(worker, page, ctx):
+    """Press the profile's "Message" button (waiting for a slow page, and looking
+    in the "..." menu). -> "clicked" | "none" (page is there, no button) | "blank"."""
+    for _ in range(16):
+        if _should_stop(ctx):
+            return "blank"
+        if worker._click_first_visible(page, _MESSAGE_BUTTONS):
+            return "clicked"
+        _pause(page, 0.5)
+    if worker._click_first_visible(page, _MORE_BUTTONS):
+        _pause(page, 1.2)
+        if worker._click_first_visible(page, _MENU_MESSAGE):
+            return "clicked"
+    try:
+        rendered = page.locator('div[role="main"] h1, h1').count() > 0
+    except Exception:
+        rendered = False
+    return "none" if rendered else "blank"
+
+
+def _popup_for(page, name, seconds=6):
+    for _ in range(int(seconds * 2)):
+        if mark_popup(page, name):
+            return True
+        _pause(page, 0.5)
+    return False
+
+
 def _try_way(worker, page, how, url, name, first, ids, user, profile_url, ctx, viewer):
     """One way of the ladder. -> (thread_url | None, state, info) with state
     ok | unavailable | fail | unverified | pin | stopped."""
-    if how == "profile Message button":
+    if how.endswith("Message button"):
+        if how == "profile Message button":
+            profile_url = real_profile_url(profile_url) or profile_url
         if not worker._goto(page, profile_url, ctx, "open_chat"):
             return None, "fail", "profile page did not load"
         _pause(page, 1.5)
@@ -379,13 +441,14 @@ def _try_way(worker, page, how, url, name, first, ids, user, profile_url, ctx, v
             if i not in ids:
                 ids.append(i)
         _close_popups(page)
-        if not worker._click_first_visible(page, _MESSAGE_BUTTONS):
-            return None, "fail", "no Message button"
+        pressed = _click_message(worker, page, ctx)
+        if pressed != "clicked":
+            return None, "fail", NO_BUTTON if pressed == "none" else "profile page did not show"
         _pause(page, 1.5)
         found = _find_thread(page, ctx)
         if not found or _is_self(found, viewer):
             # the popup chat has no URL: the header check below decides
-            if not (first and mark_popup(page, name)):
+            if not (first and _popup_for(page, name)):
                 return None, "fail", "Message button gave no chat"
             found = "compose:" + name
         url = found
@@ -447,7 +510,8 @@ def open_chat(worker, page, profile_url, ctx, strict=False, known_url="", truste
         tried = []
         seen_all = ""
         loose = None
-        for how, url in plan_attempts(known_url, uid):
+        buttons = []  # what each "Message button" way found
+        for how, url in plan_attempts(known_url, uid, profile_url):
             if _should_stop(ctx):
                 return None, "stopped"
             tried.append(how)
@@ -467,11 +531,18 @@ def open_chat(worker, page, profile_url, ctx, strict=False, known_url="", truste
                     ctx["open_ms"] = ms
                 _note(ctx, f"open chat verified via {how} in {ms} ms: {got}")
                 return got, f"opened (verified via {how})"
+            if how.endswith("Message button"):
+                buttons.append(info)
             if state == "unverified":
                 loose = got
                 seen_all = info
         if loose and help_requests.is_confirmed(profile_url):
             return loose, "opened (confirmed by you)"
+        if buttons and not loose and all(b == NO_BUTTON for b in buttons):
+            return None, (
+                "this person cannot be messaged: their profile has no Message button "
+                "(use Send Friend Request or the comment way)"
+            )
         worker.report_stuck(page, ctx, f"the agent could not confirm the open chat is with '{name}'")
         return None, (
             f"cannot confirm the open chat is with '{name}' "

@@ -1935,6 +1935,8 @@ export interface LiveChatThread {
   audit?: { reason: string } | null;
   /** Why a first message was not sent ('' = nothing held). */
   hold?: string;
+  /** Friend request sent from this chat: '' | 'sent' | 'friends'. */
+  friend?: string;
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;

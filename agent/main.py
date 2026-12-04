@@ -55,6 +55,7 @@ import ai_models
 import questions
 import followups
 import assist
+import friend_request
 import browser as _browser_mod
 import help_requests
 import selfheal
@@ -1819,6 +1820,32 @@ def chat_messages_endpoint(threadId: str = "", before: str = "", limit: int = 40
     }
 
 
+@app.post("/chat/friend-request")
+async def chat_friend_request(request: Request):
+    """The owner pressed "Send Friend Request" in one chat. Body: {threadId}."""
+    body = await request.json()
+    thread_id = (body.get("threadId") or "").strip()
+    row = db.get_chat_thread(thread_id)
+    if not row or not (row.get("profile_url") or "").strip():
+        return JSONResponse(status_code=404, content={"detail": "This chat has no Facebook profile link."})
+    acct = row.get("account_id") or ""
+    if friend_request.sent_today(acct) >= friend_request.DAILY_CAP:
+        return JSONResponse(status_code=429, content={"detail": f"Daily friend request limit reached ({friend_request.DAILY_CAP}). Try tomorrow."})
+    account = _browser_account(acct)
+    ctx = {"note": agent_log, "should_stop": lambda: False}
+
+    def _send(page):
+        return friend_request.press_add_friend(FacebookWorker(), page, row["profile_url"], ctx)
+
+    try:
+        state, detail = await asyncio.to_thread(BROWSER.run_with_page, account, False, _send, priority=PRIORITY_CHAT)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+    friend_request.record(thread_id, acct, state, detail)
+    agent_log(f"friend request {row.get('profile_name')}: {state} - {detail}")
+    return {"state": state, "detail": detail}
+
+
 @app.get("/chat/threads")
 def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
     """Live chat state for the app to poll: every thread with its
@@ -1865,6 +1892,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "channel": row.get("channel") or "messenger",
                 "linkPending": bool(row.get("link_pending")),
                 "comment": _comment_view(actions.get(row["id"])),
+                "friend": friend_request.status_of(row["id"]),
                 "events": [
                     {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
                      "resolved": e["id"] in resolved,

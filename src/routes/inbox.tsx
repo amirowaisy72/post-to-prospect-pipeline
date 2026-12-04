@@ -16,6 +16,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  UserPlus,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -25,7 +26,7 @@ import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
 import { FbLink } from "@/components/fb-link";
-import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, shotUrl } from "@/lib/chat-client";
+import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, friendRequest, shotUrl } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -60,7 +61,7 @@ export const Route = createFileRoute("/inbox")({
   component: InboxPage,
 });
 
-type View = "all" | "not-started" | "active" | "completed" | "done" | "attention";
+type View = "all" | "approval" | "not-started" | "active" | "completed" | "done" | "attention";
 const PAGE_OF_MESSAGES = 50;
 const LIST_LIMIT = 100;
 const READ_KEY = "leadhunter:inbox-read";
@@ -257,34 +258,28 @@ function InboxPage() {
     return (byThread.get(id) ?? []).filter((m) => m.role === "candidate" && (!r || m.createdAt > r)).length;
   };
 
-  const rank = (th: ChatThread) => {
-    if (th.status === "not-started") return -1; // Not started chats stay at the TOP
-    if (th.status !== "active") return 3;
-    const last = lastOf(th.id);
-    if (!last) return 2;
-    if (last.role === "candidate") return 0;
-    if (last.delivery === "failed") return 1;
-    return 2;
+  // The chat where something happened last is on top. Silent background checks do not count.
+  const activityOf = (th: ChatThread) => {
+    const info = liveInfo[th.id];
+    let at = lastOf(th.id)?.createdAt ?? th.createdAt ?? "";
+    for (const e of info?.events ?? []) if (e.kind !== "check" && e.kind !== "info" && e.createdAt > at) at = e.createdAt;
+    const commented = info?.comment?.commentedAt ?? "";
+    return commented > at ? commented : at;
   };
   const sortedAll = useMemo(
-    () =>
-      [...allThreads].sort(
-        (a, b) =>
-          rank(a) - rank(b) ||
-          (rank(a) === -1
-            ? (b.createdAt ?? "").localeCompare(a.createdAt ?? "")
-            : (lastOf(b.id)?.createdAt ?? "").localeCompare(lastOf(a.id)?.createdAt ?? "")),
-      ),
+    () => [...allThreads].sort((a, b) => activityOf(b).localeCompare(activityOf(a))),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allThreads, byThread],
+    [allThreads, byThread, liveInfo],
   );
   // flagged chats and replies waiting for you live under "Needs attention"; flagged ones leave the other lists
   const flagOf = (th: ChatThread) => th.audit?.reason ?? "";
   const reviewOf = (th: ChatThread) => (th.status === "active" ? (liveInfo[th.id]?.review ?? null) : null);
   const holdOf = (th: ChatThread) => th.hold ?? "";
   const wantsYou = (th: ChatThread) => !!flagOf(th) || !!reviewOf(th) || !!holdOf(th);
+  // A comment or a reply the AI wrote that waits for your OK.
+  const needsApproval = (th: ChatThread) => liveInfo[th.id]?.comment?.state === "review" || !!reviewOf(th);
   const inView = (th: ChatThread, v: View) =>
-    v === "all" ? true : v === "attention" ? wantsYou(th) : th.status === v && !flagOf(th);
+    v === "all" ? true : v === "attention" ? wantsYou(th) : v === "approval" ? needsApproval(th) : th.status === v && !flagOf(th);
   const countOf = (v: View) => sortedAll.filter((x) => inView(x, v)).length;
   const notStartedIds = sortedAll.filter((x) => inView(x, "not-started")).map((x) => x.id);
   const channelOf = (th: ChatThread): "messenger" | "comment" | null =>
@@ -373,6 +368,15 @@ function InboxPage() {
     setProblemBusy("");
     if (!r.ok) toast.error(r.error);
     else toast.success(t("Chat saved. The agent sends the message now."));
+  };
+  const addFriend = async () => {
+    if (!selected) return;
+    setProblemBusy("friend");
+    const r = await friendRequest(state.settings.agentUrl, selected.id);
+    setProblemBusy("");
+    if (!r.ok) toast.error(r.error);
+    else if (r.value.state === "failed") toast.error(tAgent(r.value.detail));
+    else toast.success(tAgent(r.value.detail));
   };
   const cancelHelp = async () => {
     setProblemBusy("cancel");
@@ -568,10 +572,13 @@ function InboxPage() {
   // Messages and small system lines ("Commented on post 10:15") in one timeline.
   type TimelineRow =
     | { kind: "msg"; at: string; m: ChatMessage }
-    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean } };
+    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean } }
+    | { kind: "comment"; at: string };
+  const posted = selLive?.comment?.postedText ? selLive.comment : null;
   const timeline: TimelineRow[] = [
     ...shownMessages.map((m): TimelineRow => ({ kind: "msg", at: m.createdAt, m })),
     ...(selLive?.events ?? []).map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
+    ...(posted ? [{ kind: "comment" as const, at: posted.commentedAt ?? selected?.createdAt ?? "" }] : []),
   ].sort((a, b) => a.at.localeCompare(b.at));
 
   return (
@@ -671,6 +678,7 @@ function InboxPage() {
               {(
                 [
                   ["all", t("All"), sortedAll.length],
+                  ["approval", t("To approve"), countOf("approval")],
                   ["not-started", t("Not started"), countOf("not-started")],
                   ["active", t("Active"), countOf("active")],
                   ["completed", t("Completed"), countOf("completed")],
@@ -726,7 +734,7 @@ function InboxPage() {
                   const armed = armedRowId === th.id;
                   const q = replyQueue[th.id];
                   return (
-                    <li key={th.id} className={`group flex items-stretch border-b ${on ? "bg-accent/60" : "hover:bg-muted/50"}`}>
+                    <li key={th.id} className={`group flex items-stretch border-b ${needsApproval(th) ? `border-l-4 border-l-amber-500 ${on ? "bg-amber-500/25" : "bg-amber-500/15"}` : on ? "bg-accent/60" : "hover:bg-muted/50"}`}>
                       <button onClick={() => setSelectedId(th.id)} className="flex min-w-0 flex-1 items-start gap-3 p-3 text-left">
                         <Avatar name={th.profileName} />
                         <span className="min-w-0 flex-1">
@@ -752,7 +760,7 @@ function InboxPage() {
                                 </span>
                               )}
                             </span>
-                            {last && <span className="shrink-0 text-[11px] text-muted-foreground tabular">{rowTime(last.createdAt)}</span>}
+                            {activityOf(th) && <span className="shrink-0 text-[11px] text-muted-foreground tabular">{rowTime(activityOf(th))}</span>}
                           </span>
                           <span className="mt-0.5 flex items-center gap-1.5">
                             <span className={`line-clamp-1 flex-1 text-xs ${unread ? "text-foreground" : "text-muted-foreground"}`}>
@@ -775,6 +783,8 @@ function InboxPage() {
                             )}
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
+                            {needsApproval(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
+                            {liveInfo[th.id]?.comment?.postedText && <Badge variant="success">{t("Comment posted")}</Badge>}
                             {th.status !== "active" && (
                               <Badge variant={statusVariant(th.status)}>{doneLabel(th)}</Badge>
                             )}
@@ -853,6 +863,24 @@ function InboxPage() {
                     </span>
                   </div>
                 </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  disabled={!agentOnline || !!problemBusy || !!selLive?.friend}
+                  onClick={() => void addFriend()}
+                >
+                  <UserPlus />
+                  <span className="hidden sm:inline">
+                    {selLive?.friend === "friends"
+                      ? t("Already friends")
+                      : selLive?.friend === "sent"
+                        ? t("Friend request sent")
+                        : problemBusy === "friend"
+                          ? t("Sending…")
+                          : t("Send Friend Request")}
+                  </span>
+                </Button>
                 <Button
                   variant="ghost"
                   size="icon"
@@ -1044,18 +1072,27 @@ function InboxPage() {
                       <Button size="sm" variant="outline" onClick={() => void rejectComment(selected.id)}>
                         {t("Write another")}
                       </Button>
+                      <FbLink url={selLive.comment.commentUrl} fallbackUrl={selLive.comment.postUrl} stop={false} />
                     </div>
+                  </div>
+                )}
+                {selLive?.comment?.state === "approved" && (
+                  <div className="mx-auto max-w-xl space-y-1 rounded-xl border border-dashed border-violet-500/60 bg-violet-500/10 p-3 text-sm" role="status">
+                    <p className="font-semibold">{t("Approved — not posted yet. The agent posts it shortly.")}</p>
+                    <p className="whitespace-pre-wrap break-words">{selLive.comment.draft}</p>
                   </div>
                 )}
                 {selLive?.comment?.state === "failed" && (
                   <div className="mx-auto max-w-xl space-y-2 rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm" role="alert">
                     <p className="font-semibold">{t("The comment could not be posted")}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {t("The agent tried 3 times and stopped. Check that the account is signed in (Agent Control → Re-check session), then retry.")}
-                    </p>
-                    <Button size="sm" onClick={() => void approveComment(selected.id, undefined)}>
-                      <Check /> {t("Retry posting")}
-                    </Button>
+                    {selLive.comment.lastError && <p className="text-xs">{tAgent(selLive.comment.lastError)}</p>}
+                    <p className="text-xs text-muted-foreground">{t("Open it on Facebook to check, then retry if it is not there.")}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" onClick={() => void approveComment(selected.id, undefined)}>
+                        <Check /> {t("Retry posting")}
+                      </Button>
+                      <FbLink url={selLive.comment.commentUrl} fallbackUrl={selLive.comment.postUrl} stop={false} />
+                    </div>
                   </div>
                 )}
                 {selLive?.unverified && (
@@ -1085,6 +1122,29 @@ function InboxPage() {
                   const dk = dayKey(row.at);
                   const sep = dk !== lastDay;
                   lastDay = dk;
+                  if (row.kind === "comment") {
+                    return (
+                      <div key="posted-comment">
+                        {sep && (
+                          <div className="my-3 flex items-center gap-3 text-[11px] font-medium text-muted-foreground">
+                            <span className="h-px flex-1 bg-border" />
+                            {dateLabel(row.at)}
+                            <span className="h-px flex-1 bg-border" />
+                          </div>
+                        )}
+                        <div className="flex justify-end">
+                          <div className="max-w-[85%] space-y-1 rounded-2xl rounded-br-sm border border-violet-500/60 bg-violet-500/15 px-3.5 py-2 text-sm sm:max-w-[70%]">
+                            <p className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-violet-600 dark:text-violet-300">
+                              <CheckCheck className="size-3" aria-hidden="true" />
+                              {selected.sourceType === "post" ? t("Public comment on their post") : t("Public reply to their comment")} · {timeOf(row.at)}
+                            </p>
+                            <p className="whitespace-pre-wrap break-words">{posted?.postedText}</p>
+                            <FbLink url={posted?.commentUrl} fallbackUrl={posted?.postUrl} label={t("Check it on Facebook")} stop={false} />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
                   if (row.kind === "event") {
                     return (
                       <div key={`e-${row.e.id}`}>
