@@ -28,3 +28,13 @@ def test_index_sees_members_too(tmp_path):
     people = IX.load_people(db, keys, ["s1"], "")
     assert [p["name"] for p in people.values()] == ["Sara Khan"]
     assert IX.refresh(db)["items"] == 0  # nothing is indexed twice
+
+
+def test_member_only_group_shows_in_unchecked_counts(tmp_path):
+    _setup(tmp_path)
+    E.init(db)
+    with db._connect() as conn:
+        conn.execute("UPDATE sources SET joined_by_account_id='acc' WHERE id='s1'")
+        conn.commit()
+    assert E.unchecked_counts(db, "acc")["s1"] == {"people": 1, "unchecked": 1}
+    assert E.source_summary(db, "s1")["people"] == 1

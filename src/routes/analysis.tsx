@@ -106,7 +106,7 @@ function AnalysisHome() {
       if (off) return;
       setOffline(!s.ok);
       if (s.ok) {
-        const withPosts = s.value.sources.filter((x) => x.postCount > 0);
+        const withPosts = s.value.sources.filter((x) => x.postCount > 0 || (x.peopleCount ?? 0) > 0);
         setSources(withPosts);
         setSelected(withPosts.map((x) => x.id));
       }
@@ -223,7 +223,7 @@ function AnalysisHome() {
             <div>
               <CardTitle className="text-base">{tr("1. Which data?")}</CardTitle>
               <CardDescription>
-                {sources.length} {tr("group/page whose posts have been scraped ·")} {accountName(state, accountId)}
+                {sources.length} {tr("group/page with collected data ·")} {accountName(state, accountId)}
               </CardDescription>
             </div>
             {sources.length > 0 && (
@@ -245,7 +245,7 @@ function AnalysisHome() {
                     <Checkbox checked={on} onCheckedChange={() => toggle(s.id)} disabled={trainingMode} />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold text-foreground">{s.name}</p>
-                      <p className="text-xs text-muted-foreground tabular">{s.postCount} {tr("posts scraped")}</p>
+                      <p className="text-xs text-muted-foreground tabular">{s.postCount} {tr("posts scraped")}{(s.peopleCount ?? 0) > 0 ? ` · ${s.peopleCount} ${tr("people read")}` : ""}</p>
                       {counts[s.id] && (
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
                           <Badge variant="outline" className="tabular">{counts[s.id]?.people ?? 0} {tr("unique people")}</Badge>

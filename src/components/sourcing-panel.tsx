@@ -90,7 +90,7 @@ export function SourcesPanel() {
   const running = !!job;
 
   const renderCheck = (s: AgentSource) => {
-    if (s.postCount === 0) return <span className="text-muted-foreground">—</span>;
+    if (s.postCount === 0 && !s.peopleCount) return <span className="text-muted-foreground">—</span>;
     const u = unchecked[s.id];
     if (!u) return <span className="text-xs text-muted-foreground">…</span>;
     return (

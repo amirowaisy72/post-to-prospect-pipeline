@@ -2031,6 +2031,12 @@ def source_summary(db, source_id: str):
                 "SELECT id FROM posts WHERE source_id=?", (source_id,)
             ).fetchall()
         }
+        post_ids |= {
+            "m:" + r[0]
+            for r in conn.execute(
+                "SELECT id FROM source_members WHERE source_id=?", (source_id,)
+            ).fetchall()
+        }
         analysed = {
             r[0]
             for r in conn.execute(
@@ -2091,7 +2097,8 @@ def unchecked_counts(db, account_id: str):
         srcs = [
             dict(r)
             for r in conn.execute(
-                "SELECT s.id, (SELECT COUNT(*) FROM posts p WHERE p.source_id=s.id) AS n "
+                "SELECT s.id, (SELECT COUNT(*) FROM posts p WHERE p.source_id=s.id) "
+                "+ (SELECT COUNT(*) FROM source_members m WHERE m.source_id=s.id) AS n "
                 "FROM sources s WHERE s.joined_by_account_id=?",
                 (account_id,),
             ).fetchall()

@@ -764,4 +764,5 @@ export const ZH: Record<string, string> = {
   "Maybe": "可能",
   "No": "否",
   "Nothing public": "没有公开内容",
+  "group/page with collected data ·": "个已采集数据的群组/主页 ·",
 };
