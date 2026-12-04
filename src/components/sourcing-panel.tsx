@@ -842,6 +842,9 @@ function AddSourceDialog({
             <div className="space-y-1.5">
               <Label htmlFor="src-country">{tr("Country (optional)")}</Label>
               <Input id="src-country" value={country} onChange={(e) => setCountry(e.target.value)} placeholder={tr("e.g. Pakistan — leave empty for a general search")} />
+              <p className="text-xs text-muted-foreground">
+                {tr("With a country, only groups/pages that show proof of it (location, phone, name or description) are added.")}
+              </p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="src-qty">{tr("How many (1–50)")}</Label>

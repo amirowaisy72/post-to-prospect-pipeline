@@ -127,6 +127,7 @@ function InboxPage() {
     sendOwnMessage,
     deleteChatThread,
     refreshChatLive,
+    markFriend,
     loadOlderMessages,
     sendChatWatch,
     stopAllChatting,
@@ -372,11 +373,19 @@ function InboxPage() {
   const addFriend = async () => {
     if (!selected) return;
     setProblemBusy("friend");
-    const r = await friendRequest(state.settings.agentUrl, selected.id);
+    const r = await friendRequest(state.settings.agentUrl, {
+      threadId: selected.id,
+      profileUrl: selected.profileUrl,
+      profileName: selected.profileName,
+      accountId: selected.accountId,
+    });
     setProblemBusy("");
     if (!r.ok) toast.error(r.error);
     else if (r.value.state === "failed") toast.error(tAgent(r.value.detail));
-    else toast.success(tAgent(r.value.detail));
+    else {
+      markFriend(selected.id, r.value.state === "friends" ? "friends" : "sent");
+      toast.success(tAgent(r.value.detail));
+    }
   };
   const cancelHelp = async () => {
     setProblemBusy("cancel");
@@ -867,14 +876,14 @@ function InboxPage() {
                   variant="outline"
                   size="sm"
                   className="shrink-0"
-                  disabled={!agentOnline || !!problemBusy || !!selLive?.friend}
+                  disabled={!agentOnline || !!problemBusy || !!selLive?.friend || !!selected.friend}
                   onClick={() => void addFriend()}
                 >
                   <UserPlus />
                   <span className="hidden sm:inline">
-                    {selLive?.friend === "friends"
+                    {(selLive?.friend || selected.friend) === "friends"
                       ? t("Already friends")
-                      : selLive?.friend === "sent"
+                      : (selLive?.friend || selected.friend) === "sent"
                         ? t("Friend request sent")
                         : problemBusy === "friend"
                           ? t("Sending…")

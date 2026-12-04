@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { ModelPicker } from "@/components/model-picker";
+import { SheetSettings } from "@/components/sheet-settings";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -434,6 +435,8 @@ function ConfigurationsPage() {
         </Section>
 
         <TelegramSection agentUrl={form.agentUrl} />
+
+        <SheetSettings agentUrl={state.settings.agentUrl} />
 
         <Section icon={<Database className="size-4" />} title={tr("Database")} description={tr("Central database for the backend phase. Not connected yet.")}>
           <div className="space-y-1.5">

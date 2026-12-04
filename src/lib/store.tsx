@@ -47,6 +47,8 @@ import {
   chatStop,
   chatThreads,
   chatWatch,
+  sheetTrust,
+  sheetUpdate,
 } from "./chat-client";
 import type {
   AgentReloadResult,
@@ -58,6 +60,7 @@ import type {
 } from "./chat-client";
 import type { LiveChatThread } from "./leadhunter-service";
 import * as svc from "./leadhunter-service";
+import * as sheet from "./sheet";
 import { createDefaultSettings, createSeedState } from "./seed";
 import type {
   AccountStatus,
@@ -128,6 +131,15 @@ interface StoreValue {
   rejectComment: (threadId: string) => Promise<boolean>;
   /** Remove a wrongly picked lead from Leads (only when no chat exists). */
   removeLead: (leadId: string) => boolean;
+  /** Google Sheet: take the ticked rows into Leads. */
+  importSheetLeads: (tab: string, rows: sheet.SheetRow[]) => { added: number; badLink: number; already: number };
+  /** Move one sheet lead to the Inbox ("Not started") and return its chat id. */
+  sheetChat: (leadId: string) => string;
+  skipSheetLead: (leadId: string) => void;
+  /** Remember that a friend request went out (the sheet is updated from this). */
+  markFriend: (threadId: string, value: "sent" | "friends") => void;
+  /** Why the last write into the sheet failed ("" = fine). */
+  sheetError: string;
   /** Default chat instructions for NEW chats pushed from Leads. */
   updateChatDefaults: (d: { topic: string; endGoal: string }) => void;
   /** What the AI should talk about in this chat + the end goal. */
@@ -251,6 +263,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // The agent audits every lead / chat with its local models. Leads live in this browser, so
   // the ones it has not seen are sent to it, and its results are applied here.
   const auditAsked = useRef(new Set<string>());
+  const [sheetError, setSheetError] = useState("");
   const syncAudit = useCallback(async (): Promise<void> => {
     const s = stateRef.current;
     if (s.leads.length === 0 && s.threads.length === 0) return;
@@ -776,6 +789,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         return true;
       },
+      importSheetLeads: (tab, rows) => {
+        const s = stateRef.current;
+        const accountId = s.activeAccountId;
+        const made = sheet.leadsFromRows(s, tab, rows, accountId, newId);
+        if (made.leads.length > 0) {
+          const next = svc.addLeads(s, made.leads, accountId, 0, nowIso()).state;
+          stateRef.current = next;
+          setState(next);
+          void sheetTrust(s.settings.agentUrl, made.leads.map((l) => l.profileUrl));
+          window.setTimeout(() => void writeFirstMessages(), 0);
+        }
+        return { added: made.leads.length, badLink: made.badLink, already: made.already };
+      },
+      sheetChat: (leadId) => {
+        const s = stateRef.current;
+        const lead = s.leads.find((l) => l.id === leadId);
+        if (!lead) return "";
+        const old = sheet.threadOfLead(s, lead);
+        if (old) return old.id;
+        const made = svc.moveLeadsToInbox(s, lead.accountId, [lead], newId, nowIso());
+        stateRef.current = made.state;
+        setState(made.state);
+        return made.threadIds[0] ?? "";
+      },
+      skipSheetLead: (leadId) => setState((prev) => sheet.skipSheetLead(prev, leadId)),
+      markFriend: (threadId, v) => {
+        stateRef.current = sheet.markFriend(stateRef.current, threadId, v);
+        setState((prev) => sheet.markFriend(prev, threadId, v));
+      },
+      sheetError,
       removeLead: (leadId) => {
         const s = stateRef.current;
         const next = svc.removeLead(s, leadId);
@@ -1131,7 +1174,42 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       unwatchAgent: () => agentUnwatch(stateRef.current.settings.agentUrl),
       refreshAgentLogs: () => agentLogs(stateRef.current.settings.agentUrl),
     };
-  }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped, auditProgress, syncAudit]);
+  }, [state, hydrated, apply, replyQueue, liveInfo, limits, chatStopped, auditProgress, syncAudit, sheetError]);
+
+  // Google Sheet leads with a chat: read what happened, then write it into the sheet.
+  const live = useRef({ value, liveInfo });
+  live.current = { value, liveInfo };
+  const sheetBusy = useRef(false);
+  const hasSheetChats = state.threads.length > 0 && state.leads.some((l) => !!l.sheet);
+  useEffect(() => {
+    if (!hydrated || !hasSheetChats) return;
+    const pass = async () => {
+      if (sheetBusy.current) return;
+      sheetBusy.current = true;
+      try {
+        await live.current.value.refreshChatLive();
+        const s = stateRef.current;
+        const comments: Record<string, string> = {};
+        for (const [id, info] of Object.entries(live.current.liveInfo)) if (info.comment) comments[id] = info.comment.state;
+        const push = s.settings.sheetPush ?? { completed: "", notFit: "", noResponse: "" };
+        let failed = "";
+        for (const w of sheet.pendingSheetWrites(s, comments, push).slice(0, 5)) {
+          const r = await sheetUpdate(s.settings.agentUrl, w);
+          if (r.ok) setState((prev) => sheet.applySheetWritten(prev, w.leadId, w.field, w.value));
+          else failed = `${w.name}: ${r.error}`;
+        }
+        setSheetError(failed);
+      } finally {
+        sheetBusy.current = false;
+      }
+    };
+    const first = window.setTimeout(() => void pass(), 4000);
+    const every = window.setInterval(() => void pass(), 45000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+    };
+  }, [hydrated, hasSheetChats]);
 
   // Any lead waiting for its opening message (new, reloaded, or a flag just lifted) gets one.
   const pendingKey = state.leads.filter((l) => l.firstMessageState === "pending").map((l) => l.id).join(",");

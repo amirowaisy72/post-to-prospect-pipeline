@@ -1517,6 +1517,63 @@ async def chat_complete_endpoint(request: Request):
 
 
 # ---- Telegram report for completed leads (Configurations -> Telegram) ----
+# --- optional Google Sheet lead source ---------------------------------
+@app.get("/sheet/config")
+async def sheet_config_get():
+    import sheet_sync
+
+    return sheet_sync.public_config()
+
+
+@app.post("/sheet/config")
+async def sheet_config_set(request: Request):
+    import sheet_sync
+
+    body = await request.json()
+    try:
+        sheet_sync.save_config(str(body.get("url") or ""))
+    except sheet_sync.SheetError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return sheet_sync.public_config()
+
+
+@app.get("/sheet/rows")
+async def sheet_rows(tab: str = ""):
+    import sheet_sync
+
+    try:
+        return await asyncio.to_thread(sheet_sync.rows, tab)
+    except sheet_sync.SheetError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.post("/sheet/update")
+async def sheet_update(request: Request):
+    import sheet_sync
+
+    b = await request.json()
+    try:
+        out = await asyncio.to_thread(sheet_sync.update, str(b.get("tab") or ""), str(b.get("profile") or ""),
+                                      str(b.get("field") or ""), str(b.get("value") or ""))
+    except sheet_sync.SheetError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+    agent_log(f"sheet: {b.get('field')} = {out.get('value')} (row {out.get('row')})")
+    return out
+
+
+@app.post("/sheet/trust")
+async def sheet_trust(request: Request):
+    """People the owner took from their own sheet: the auto-audit does not overrule that."""
+    b = await request.json()
+    n = 0
+    for url in b.get("profileUrls") or []:
+        key = audit.person_key(str(url))
+        if key and not audit.overrides(db).get(key):
+            audit.set_override(db, key, "good")
+            n += 1
+    return {"trusted": n}
+
+
 @app.get("/telegram/config")
 async def telegram_config_get():
     import telegram_report
@@ -1825,24 +1882,27 @@ async def chat_friend_request(request: Request):
     """The owner pressed "Send Friend Request" in one chat. Body: {threadId}."""
     body = await request.json()
     thread_id = (body.get("threadId") or "").strip()
-    row = db.get_chat_thread(thread_id)
-    if not row or not (row.get("profile_url") or "").strip():
+    row = db.get_chat_thread(thread_id) or {}
+    # A "Not started" chat is not known to the agent yet: the app sends the person with the request.
+    profile = (row.get("profile_url") or body.get("profileUrl") or "").strip()
+    name = row.get("profile_name") or body.get("profileName") or ""
+    if not thread_id or not profile:
         return JSONResponse(status_code=404, content={"detail": "This chat has no Facebook profile link."})
-    acct = row.get("account_id") or ""
+    acct = row.get("account_id") or (body.get("accountId") or "")
     if friend_request.sent_today(acct) >= friend_request.DAILY_CAP:
         return JSONResponse(status_code=429, content={"detail": f"Daily friend request limit reached ({friend_request.DAILY_CAP}). Try tomorrow."})
     account = _browser_account(acct)
     ctx = {"note": agent_log, "should_stop": lambda: False}
 
     def _send(page):
-        return friend_request.press_add_friend(FacebookWorker(), page, row["profile_url"], ctx)
+        return friend_request.press_add_friend(FacebookWorker(), page, profile, ctx)
 
     try:
         state, detail = await asyncio.to_thread(BROWSER.run_with_page, account, False, _send, priority=PRIORITY_CHAT)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=502, content={"detail": str(exc)})
     friend_request.record(thread_id, acct, state, detail)
-    agent_log(f"friend request {row.get('profile_name')}: {state} - {detail}")
+    agent_log(f"friend request {name}: {state} - {detail}")
     return {"state": state, "detail": detail}
 
 

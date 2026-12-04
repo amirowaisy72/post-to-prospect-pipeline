@@ -69,23 +69,32 @@ def _words(text: str) -> set:
     return set(re.findall(r"[a-z一-鿿]{3,}", (text or "").lower()))
 
 
-def too_similar(text: str, previous: list[str], threshold: float = 0.7) -> bool:
-    """Never identical wording twice: Jaccard on words against earlier comments."""
-    a = _words(text)
+# Nearly every comment invites to the Inbox: those words must not make two comments "the same".
+_INVITE_WORDS = {"message", "msg", "inbox", "feel", "free", "can", "you", "your", "for", "more", "and",
+                 "the", "send", "drop", "details", "help"}
+
+
+def same_text(text: str, previous: list[str]) -> bool:
+    plain = lambda t: " ".join(re.findall(r"\w+", (t or "").lower()))
+    mine = plain(text)
+    return bool(mine) and any(plain(p) == mine for p in previous)
+
+
+def too_similar(text: str, previous: list[str], threshold: float = 0.75) -> bool:
+    """Never identical wording twice: Jaccard on the meaningful words against recent comments."""
+    if same_text(text, previous):
+        return True
+    a = _words(text) - _INVITE_WORDS
     if not a:
         return False
-    for p in previous:
-        b = _words(p)
-        if not b:
-            continue
-        if (text or "").strip().lower() == (p or "").strip().lower():
-            return True
-        if len(a & b) / max(1, len(a | b)) >= threshold:
+    for p in previous[-60:]:
+        b = _words(p) - _INVITE_WORDS
+        if b and len(a & b) / max(1, len(a | b)) >= threshold:
             return True
     return False
 
 
-def acceptable_comment(text: str, previous: list[str] | None = None) -> tuple[bool, str]:
+def acceptable_comment(text: str, previous: list[str] | None = None, approved: bool = False) -> tuple[bool, str]:
     t = (text or "").strip()
     if not t:
         return False, "empty"
@@ -101,7 +110,8 @@ def acceptable_comment(text: str, previous: list[str] | None = None) -> tuple[bo
         return False, "money talk"
     if safety.violates_safety(t):
         return False, "breaks a safety rule"
-    if too_similar(t, previous or []):
+    # a comment you approved yourself is only refused when it is word for word the same
+    if (same_text if approved else too_similar)(t, previous or []):
         return False, "same wording as an earlier comment"
     return True, ""
 
@@ -141,13 +151,26 @@ def build_comment_prompt(
 
 
 def _previous_texts(exclude_thread: str = "") -> list[str]:
+    """Comments that are on Facebook or waiting to go there (failed drafts do not count)."""
     out = []
     for a in db.list_comment_actions():
-        if a["thread_id"] != exclude_thread:
-            for key in ("posted_text", "draft"):
-                if a.get(key):
-                    out.append(a[key])
+        if a["thread_id"] == exclude_thread:
+            continue
+        if a.get("posted_text"):
+            out.append(a["posted_text"])
+        elif a.get("draft") and a.get("state") in ("review", "approved"):
+            out.append(a["draft"])
     return out
+
+
+# Each new try asks for a different shape, so a small model does not repeat itself.
+_ANGLES = (
+    "",
+    "Write it differently: start by naming the exact thing they wrote about.",
+    "Write it differently: start with one practical tip, then the invitation in new words.",
+    "Write it differently: start with a short friendly question about their situation.",
+    "Write it differently: begin with their first name and use completely new sentences.",
+)
 
 
 def draft_comment(action: dict, followup: bool = False, model="", ollama_url="", generate=None) -> tuple[str, str]:
@@ -156,12 +179,14 @@ def draft_comment(action: dict, followup: bool = False, model="", ollama_url="",
     previous = _previous_texts(action["thread_id"])
     is_author = (action.get("source_type") or "comment") == "post"
     last_reason = ""
-    for _ in range(3):
+    for i in range(len(_ANGLES)):
         prompt = build_comment_prompt(
             action.get("profile_name") or "", action.get("their_text") or "",
             action.get("topic") or "", action.get("end_goal") or "", is_author, previous, followup,
         )
-        text, err = generate(prompt, model, ollama_url, num_ctx=2048, num_predict=90, temperature=0.8)
+        if i:
+            prompt += chr(10) + _ANGLES[i]
+        text, err = generate(prompt, model, ollama_url, num_ctx=2048, num_predict=90, temperature=0.8 + 0.08 * i)
         if err or not (text or "").strip():
             last_reason = err or "empty answer"
             continue
@@ -220,7 +245,14 @@ def approve(thread_id: str, text: str | None = None) -> tuple[bool, str]:
     if not a:
         return False, "not found"
     final = (text if text is not None else a.get("draft") or "").strip()
-    ok, reason = acceptable_comment(final, _previous_texts(thread_id))
+    if not final and a["state"] in ("failed", "queued"):
+        # "Retry" when no comment could be written: write a new one
+        db.upsert_comment_action(thread_id, state="queued", draft="", attempts=0, last_error="")
+        db.add_chat_event(thread_id, "comment", "Writing a new comment")
+        return True, ""
+    if not final:
+        return False, "the comment is empty"
+    ok, reason = acceptable_comment(final, _previous_texts(thread_id), approved=True)
     if not ok:
         return False, reason
     # An explicit approve (also the owner's "Retry" on a failed comment) starts a fresh set of tries.

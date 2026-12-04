@@ -17,6 +17,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import geo
+
 BASE = "https://www.facebook.com"
 DEBUG_DIR = Path(__file__).resolve().parent / "debug"
 
@@ -546,6 +548,38 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
         f"activity {best['name'] or url}: posts={res['posts']} comments per post={counts[:12]} -> {'ACTIVE' if ok else 'skip'}"
     )
     return res
+
+
+def about_url(url):
+    u = (url or "").rstrip("/")
+    return f"{u}&sk=about" if "profile.php?" in u else f"{u}/about"
+
+
+def read_about(page, url, note=None):
+    """Text of the About page ("" when it could not be read)."""
+    _pause(2.0, 4.0)  # one more page per source: keep the account's pace calm
+    goto(page, about_url(url), note)
+    wait_ready(page)
+    _pause()
+    try:
+        text = page.evaluate(
+            "() => { const m = document.querySelector('[role=main]') || document.body;"
+            " return (m.innerText || '').slice(0, 6000); }"
+        )
+    except Exception:
+        return ""
+    return text if len((text or "").strip()) >= 40 else ""
+
+
+def check_country(page, target, cand, note=None):
+    """(verdict, why, readable) for one group/page against the asked country."""
+    about = read_about(page, cand["url"], note)
+    verdict, why = geo.judge(target, cand.get("name", ""), cand.get("info", ""), about)
+    if not about:
+        if verdict != "yes":
+            snapshot(page, "about-unreadable", note)
+            why = "country not confirmed: the About page could not be read"
+    return verdict, why, bool(about)
 
 
 # ----------------------------------------------------------------------
@@ -1267,7 +1301,7 @@ def _remember(db, url, verdict, reason):
         pass
 
 
-def _recently_rejected(db, url):
+def _recently_rejected(db, url, country=""):
     """Reason string when this URL was judged unfit in the last 14 days."""
     try:
         _memory_init(db)
@@ -1275,7 +1309,9 @@ def _recently_rejected(db, url):
             row = conn.execute(
                 "SELECT * FROM source_checks WHERE url=?", (_canon(url),)
             ).fetchone()
-        if not row or row["verdict"] != "rejected-v2":
+        # a "wrong country" rejection only counts for a search for that same country
+        wanted = {"rejected-v2"} | ({f"not-in:{country}"} if country else set())
+        if not row or row["verdict"] not in wanted:
             return None
         age = _now() - datetime.fromisoformat(row["checked_at"])
         return row["reason"] if age < timedelta(days=_MEMORY_DAYS) else None
@@ -1309,10 +1345,14 @@ def _batches(it, size):
 UNREADABLE_LIMIT = 15
 
 
-def _variants(keyword):
+def _variants(keyword, country=""):
     """Search phrasings: Facebook shows a limited result list per
-    phrase, so rephrasing reaches different groups."""
-    kw = keyword.strip()
+    phrase, so rephrasing reaches different groups. With a country the
+    big cities are searched too: that finds far more local groups."""
+    kw = topic = keyword.strip()
+    key = geo.resolve(country)
+    if key and key not in geo.mentions(kw, key):
+        kw = f"{kw} {country.strip()}"
     return [
         kw,
         f"{kw} group",
@@ -1320,7 +1360,7 @@ def _variants(keyword):
         f"{kw} discussion",
         f"{kw} forum",
         f"{kw} traders",
-    ]
+    ] + [f"{topic} {city}" for city in geo.cities(key)]
 
 
 def run_collect(worker, page, db, job, should_stop, note=None):
@@ -1334,8 +1374,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
         if not keyword:
             return _fail(db, job_id, "keyword missing")
         country = (job.get("country") or "").strip()
-        if country:
-            keyword = f"{keyword} {country}"
+        target = geo.resolve(country)
         kind_arg = (job.get("type") or "group").lower()
         kinds = (
             ["group", "page"]
@@ -1364,6 +1403,8 @@ def run_collect(worker, page, db, job, should_stop, note=None):
             "inactive": 0,
             "private": 0,
             "join_failed": 0,
+            "other_country": 0,
+            "country_unknown": 0,
         }
         stopped = False
 
@@ -1394,7 +1435,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
         _memory_init(db)
         tried = set()
         for kind in kinds:
-            for phrase in _variants(keyword):
+            for phrase in _variants(keyword, country):
                 if stopped or len(saved) >= want:
                     break
                 note(f"{kind}s search: {phrase}")
@@ -1419,10 +1460,15 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                             counts["already"] += 1
                             continue
                         if not recheck:
-                            old = _recently_rejected(db, url)
+                            old = _recently_rejected(db, url, target)
                             if old:
                                 counts["remembered"] += 1
                                 note(f"skip (seen before, {old}): {cand['name']}")
+                                continue
+                        if target:
+                            wrong = geo.name_conflict(target, cand.get("name", ""))
+                            if wrong:  # no need to even open it
+                                reject(cand, wrong, "other_country", remember=False)
                                 continue
                         members = cand.get("member_count")
                         if members is not None and members < min_members:
@@ -1478,6 +1524,15 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                                 continue
                             quiet = True
                             note(f"quiet group kept (members can be read): {cand['name']} - {act['why']}")
+                        if target:  # last check before saving/joining: proof of the country
+                            verdict, why, readable = check_country(work, target, cand, note)
+                            if verdict != "yes":
+                                key = "other_country" if verdict == "other" else "country_unknown"
+                                reject(cand, why, key, remember=False)
+                                if readable:
+                                    _remember(db, url, f"not-in:{target}", why)
+                                continue
+                            note(f"country confirmed for {cand['name']}: {why}")
                         status = "not-joined"
                         if join:
                             if kind == "group":
@@ -1535,6 +1590,11 @@ def run_collect(worker, page, db, job, should_stop, note=None):
             f"{counts['already']} already saved, {counts['remembered']} rejected before, {counts['few_members']} too few members, "
             f"{counts['inactive']} inactive, {counts['private']} private, {counts['join_failed']} join failed"
         )
+        if target:
+            msg += (
+                f", {counts['other_country']} from another country, "
+                f"{counts['country_unknown']} country not confirmed"
+            )
         if len(saved) < want and not stopped:
             msg += ". Search results exhausted"
         _finish(

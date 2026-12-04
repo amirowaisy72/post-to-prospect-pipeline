@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { PriorityBadge } from "@/components/badges";
 import { FbLink } from "@/components/fb-link";
 import { ReachDialog } from "@/components/reach-dialog";
+import { SheetPanel } from "@/components/sheet-panel";
 import { LeadDetailSheet } from "@/components/lead-detail-sheet";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState, PageHeader } from "@/components/page-header";
@@ -162,6 +163,8 @@ function LeadsPage() {
           </Button>
         </CardContent>
       </Card>
+
+      <SheetPanel />
 
       <Card className="shadow-card">
         <CardContent className="p-0">

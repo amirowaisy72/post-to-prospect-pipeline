@@ -72,6 +72,10 @@ export type LeadPriority = "rich-beginner" | "rich-experienced" | "other";
 export type LeadStatus = "new" | "shortlisted" | "rejected" | "completed";
 
 export interface Lead {
+  /** Taken from the Google Sheet: where it is there, and whether you skipped it in the queue. */
+  sheet?: { tab: string; profile: string; row: number; skipped?: boolean };
+  /** What was already written back into that sheet. */
+  sheetDone?: { friend?: string; chat?: string; push?: string };
   id: string;
   name: string;
   profileUrl: string;
@@ -120,6 +124,13 @@ export interface Lead {
 }
 
 export type AiProvider = "ollama" | "gemini";
+
+/** Which dropdown choice of the Google Sheet's last column means what ("" = leave it). */
+export interface SheetPushMap {
+  completed: string;
+  notFit: string;
+  noResponse: string;
+}
 
 export interface LeadCriteria {
   richBeginner: string;
@@ -182,6 +193,7 @@ export interface Settings {
   leadRules: LeadRules;
   sourcing: SourcingRules;
   database: DatabaseConfig;
+  sheetPush?: SheetPushMap;
 }
 
 export type ActivityType =
@@ -246,6 +258,8 @@ export interface ChatThread {
   hold?: string;
   /** "not-a-fit" = closed after they said no / were not a fit. */
   outcome?: string;
+  /** A friend request was sent to this person from LeadHunter. */
+  friend?: "sent" | "friends";
 }
 
 export type ChatMessageRole = "agent" | "candidate" | "system";

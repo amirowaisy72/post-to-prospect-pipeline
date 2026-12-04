@@ -564,8 +564,18 @@ export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: num
   call<{ queued: number }>(agentUrl, "/chat/retry", jsonPost(b), 15000);
 
 /** Send a friend request to the person of one chat (only on your click). */
-export const friendRequest = (agentUrl: string, threadId: string) =>
-  call<{ state: string; detail: string }>(agentUrl, "/chat/friend-request", jsonPost({ threadId }), 120000);
+export const friendRequest = (agentUrl: string, b: { threadId: string; profileUrl: string; profileName: string; accountId: string }) =>
+  call<{ state: string; detail: string }>(agentUrl, "/chat/friend-request", jsonPost(b), 120000);
+
+/* Optional Google Sheet lead source (the agent talks to the sheet's own web app). */
+export const sheetConfig = (agentUrl: string) => call<{ url: string; script: string }>(agentUrl, "/sheet/config", undefined, 10000);
+export const sheetSave = (agentUrl: string, url: string) => call<{ url: string; script: string }>(agentUrl, "/sheet/config", jsonPost({ url }), 10000);
+export const sheetRows = (agentUrl: string, tab = "") =>
+  call<import("./sheet").SheetData>(agentUrl, `/sheet/rows?tab=${encodeURIComponent(tab)}`, undefined, 90000);
+export const sheetUpdate = (agentUrl: string, b: { tab: string; profile: string; field: string; value: string }) =>
+  call<{ ok: boolean; value: string }>(agentUrl, "/sheet/update", jsonPost(b), 90000);
+export const sheetTrust = (agentUrl: string, profileUrls: string[]) =>
+  call<{ trusted: number }>(agentUrl, "/sheet/trust", jsonPost({ profileUrls }), 15000);
 
 /** Open the agent's own browser window on Messenger and pause all automation in it. */
 export const assistStart = (agentUrl: string, threadId: string) =>

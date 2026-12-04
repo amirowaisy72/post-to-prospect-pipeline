@@ -2303,7 +2303,7 @@ export function auditItems(state: AppState, known: Set<string>) {
   return state.leads
     .filter((l) => {
       const k = personKey(l.profileUrl);
-      return !!k && !known.has(k);
+      return !!k && !known.has(k) && !l.sheet; // your sheet already vouches for them
     })
     .map((l) => ({
       profileUrl: l.profileUrl,
