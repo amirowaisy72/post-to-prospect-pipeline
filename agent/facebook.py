@@ -2913,13 +2913,71 @@ class FacebookWorker:
       return n;
     }"""
 
-    def _find_comment_article(self, page, url: str, name: str, ctx, rounds: int = 6):
-        """The lead's own comment/reply article on the open post, or None.
+    # Find their comment without relying on Facebook's labels: a visible "Reply" button whose own
+    # block starts with their name and holds their words. Marks that block.
+    _MARK_BY_TEXT_JS = r"""(arg) => {
+      const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+      const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+      for (const e of document.querySelectorAll('[data-lh-art]')) e.removeAttribute('data-lh-art');
+      const name = norm(arg.name), words = norm(arg.text).slice(0, 24);
+      if (!name) return false;
+      const isReply = (b) => (b.innerText || '').trim() === 'Reply';
+      const all = Array.from(document.querySelectorAll('[role="button"], button')).filter(b => isReply(b) && seen(b));
+      all.sort((a, b) => (b.closest('[role="dialog"]') ? 1 : 0) - (a.closest('[role="dialog"]') ? 1 : 0));
+      for (const btn of all) {
+        let c = btn;
+        for (let i = 0; i < 9 && c.parentElement; i++) {
+          c = c.parentElement;
+          if (all.filter(x => c.contains(x)).length > 1) break;
+          const t = norm(c.innerText);
+          const at = t.indexOf(name);
+          if (at >= 0 && at < 40 && (!words || t.indexOf(words) !== -1)) { c.setAttribute('data-lh-art', '1'); return true; }
+        }
+      }
+      return false;
+    }"""
 
-        Match by the comment id in the stored link first (names can differ
-        in spacing/case/script), then by name. A comment that is not on
-        screen yet is searched for by expanding "View more comments" and
-        scrolling, a few rounds, instead of giving up after one look."""
+    @staticmethod
+    def _visible_match(loc, last: bool):
+        """The first (or last) match that can really be seen; Facebook keeps hidden
+        copies of a comment behind the post window. Prefers the one in a dialog."""
+        found = []
+        for i in range(min(loc.count(), 12)):
+            one = loc.nth(i)
+            if one.is_visible():
+                found.append((bool(one.evaluate("e => !!e.closest('[role=\"dialog\"]')")), one))
+        if not found:
+            return None
+        pool = [o for d, o in found if d] or [o for _, o in found]
+        return pool[-1] if last else pool[0]
+
+    def _has_reply(self, art) -> bool:
+        try:
+            buttons = art.locator('[role="button"], button').filter(has_text=re.compile(r"^\s*Reply\s*$"))
+            return self._visible_match(buttons, False) is not None
+        except Exception:
+            return False
+
+    def _show_all_comments(self, page):
+        """Facebook hides comments under "Most relevant": switch to all of them."""
+        try:
+            btn = page.locator('div[role="button"]:has-text("Most relevant")').last
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=3000)
+                page.wait_for_timeout(800)
+                opt = page.locator('div[role="menuitem"]:has-text("All comments")').first
+                if opt.count() and opt.is_visible():
+                    opt.click(timeout=3000)
+                    page.wait_for_timeout(2000)
+        except Exception:
+            pass
+
+    def _find_comment_article(self, page, url: str, name: str, ctx, rounds: int = 8):
+        """The lead's own comment/reply on the open post (a VISIBLE one), or None.
+
+        By the comment id in the stored link, then by name in Facebook's label,
+        then by their name and words next to a "Reply" button. While it is not on
+        screen: expand "View more comments", scroll, show "All comments"."""
         cid = re.search(r"[?&]comment_id=(\d+)", url or "")
         rid = re.search(r"[?&]reply_comment_id=(\d+)", url or "")
         tries = []  # (selector, pick_last)
@@ -2931,16 +2989,30 @@ class FacebookWorker:
         if nm:
             tries.append((f'div[role="article"][aria-label*="Comment by {nm}" i], div[role="article"][aria-label*="Reply by {nm}" i]', False))
         for i in range(max(1, rounds)):
+            hit = None
             for sel, last in tries:
                 try:
-                    loc = page.locator(sel)
-                    if loc.count() > 0:
-                        return loc.last if last else loc.first
+                    hit = self._visible_match(page.locator(sel), last)
+                    if hit is not None:
+                        break
                 except Exception:
                     continue
+            if hit is not None and self._has_reply(hit):
+                return hit
+            words = (ctx or {}).get("their_text") or ""
+            if words and not rid:
+                try:
+                    if page.evaluate(self._MARK_BY_TEXT_JS, {"name": name, "text": words}):
+                        return page.locator('[data-lh-art="1"]').first
+                except Exception:
+                    pass
+            if hit is not None:
+                return hit
             if _should_stop(ctx):
                 return None
             try:
+                if i == 2:
+                    self._show_all_comments(page)
                 page.evaluate(self._LOAD_MORE_COMMENTS_JS)
                 page.wait_for_timeout(1500)
             except Exception:
@@ -2950,29 +3022,43 @@ class FacebookWorker:
     # Mark the text boxes already on the page, so the one "Reply" opens can be told apart.
     _MARK_OLD_BOXES_JS = r"""() => {
       for (const b of document.querySelectorAll('[data-lh-old],[data-lh-box]')) { b.removeAttribute('data-lh-old'); b.removeAttribute('data-lh-box'); }
-      for (const b of document.querySelectorAll('div[contenteditable="true"]')) b.setAttribute('data-lh-old', '1');
+      for (const b of document.querySelectorAll('[contenteditable="true"]')) b.setAttribute('data-lh-old', '1');
     }"""
 
-    # Pick the box to type in and mark it. mode "reply" (after pressing Reply) or "post".
+    # Pick the VISIBLE box to type in and mark it. mode "reply" (after pressing Reply) or "post".
     _PICK_BOX_JS = r"""(mode) => {
-      const visible = (e) => { const r = e.getBoundingClientRect(); return r.width > 40 && r.height > 8; };
+      const visible = (e) => { const r = e.getBoundingClientRect(); return r.width > 40 && r.height > 8 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
       const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('aria-placeholder') || '')).toLowerCase().trim();
-      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(d => d.querySelector('[role="article"]') || /comment/i.test(d.innerText || ''));
-      const scope = dialogs.length ? dialogs[dialogs.length - 1] : document;
-      const boxes = Array.from(scope.querySelectorAll('div[contenteditable="true"]'))
+      const boxes = Array.from(document.querySelectorAll('[contenteditable="true"]'))
         .filter(e => visible(e) && !/^message\b|search/.test(label(e)));
       let hit = null;
       if (mode === 'reply') {
+        const art = document.querySelector('[data-lh-art="1"]');
+        const under = (e) => { if (!art) return 1e9; const d = e.getBoundingClientRect().top - art.getBoundingClientRect().bottom; return d > -80 && d < 320 ? Math.abs(d) : 1e9; };
+        const nearest = (list) => list.slice().sort((a, b) => under(a) - under(b))[0] || null;
+        const fresh = boxes.filter(e => !e.hasAttribute('data-lh-old'));
         const act = document.activeElement;
-        hit = boxes.filter(e => !e.hasAttribute('data-lh-old')).pop()
-          || (act && boxes.indexOf(act) !== -1 && !/^(write a (public )?comment|comment as)/.test(label(act)) ? act : null)
-          || boxes.filter(e => /^reply/.test(label(e))).pop() || null;
+        hit = (fresh.length ? nearest(fresh) : null)
+          || (act && boxes.indexOf(act) !== -1 && !/^write a (public )?comment/.test(label(act)) ? act : null)
+          || boxes.filter(e => /^reply/.test(label(e))).pop()
+          || nearest(boxes.filter(e => under(e) < 1e9));
       } else {
-        const own = boxes.filter(e => !/^reply/.test(label(e)) && !e.closest('[role="article"][aria-label^="Comment by"],[role="article"][aria-label^="Reply by"]'));
+        let own = boxes.filter(e => !/^reply/.test(label(e)) && !e.closest('[role="article"][aria-label^="Comment by"],[role="article"][aria-label^="Reply by"]'));
+        const inDialog = own.filter(e => e.closest('[role="dialog"]'));
+        if (inDialog.length) own = inDialog;
         hit = own.filter(e => /comment|answer/.test(label(e))).pop() || own.pop() || null;
       }
       if (!hit) return false;
       hit.setAttribute('data-lh-box', '1');
+      return true;
+    }"""
+
+    # Facebook may swap the box for a new editor when it is clicked: follow the cursor.
+    _FOLLOW_CURSOR_JS = r"""() => {
+      const a = document.activeElement;
+      if (!a || !a.isContentEditable || /^message\b/i.test(a.getAttribute('aria-label') || '')) return !!document.querySelector('[data-lh-box="1"]');
+      for (const b of document.querySelectorAll('[data-lh-box]')) b.removeAttribute('data-lh-box');
+      a.setAttribute('data-lh-box', '1');
       return true;
     }"""
 
@@ -3008,14 +3094,18 @@ class FacebookWorker:
             art.scroll_into_view_if_needed(timeout=4000)
         except Exception:
             pass
-        btn = art.locator('div[role="button"], span[role="button"]').filter(has_text=re.compile(r"^\s*Reply\s*$")).first
-        if btn.count() == 0:
+        art.evaluate("e => e.setAttribute('data-lh-art', '1')")
+        all_btn = art.locator('[role="button"], button').filter(has_text=re.compile(r"^\s*Reply\s*$"))
+        if all_btn.count() == 0:
             return None
+        btn = self._visible_match(all_btn, False)
         page.evaluate(self._MARK_OLD_BOXES_JS)
         try:
+            if btn is None:
+                raise RuntimeError("hidden")
             btn.click(timeout=4000)
         except Exception:
-            btn.click(timeout=4000, force=True)
+            (btn or all_btn.first).evaluate("e => e.click()")
         return self._pick_box(page, "reply", ctx)
 
     def _open_post_box(self, page, ctx):
@@ -3041,15 +3131,28 @@ class FacebookWorker:
     def _why_no_box(self, page) -> str:
         try:
             low = (page.inner_text("body") or "").lower().replace("\u2019", "'")
+            empty = page.locator('[role="article"], [contenteditable="true"]').count() == 0
         except Exception:
-            low = ""
-        if "this content isn't available" in low:
+            low, empty = "", False
+        # the same words also appear inside shared posts: believe them only on an empty page
+        if empty and "this content isn't available" in low:
             return "the post is no longer available"
         if re.search(r"(turned off commenting|commenting has been turned off|limited who can comment|comments are turned off)", low):
             return "comments are turned off on this post"
         if re.search(r"\bjoin group\b", low):
             return "this account must join the group before it can comment"
         return "comment box not found"
+
+    def _focus_box(self, page, box):
+        try:
+            box.click(timeout=4000)
+        except Exception:
+            try:
+                box.evaluate("e => { e.scrollIntoView({block: 'center'}); e.focus(); }")
+            except Exception:
+                pass
+        page.wait_for_timeout(700)
+        page.evaluate(self._FOLLOW_CURSOR_JS)
 
     def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
         """Reply under the lead's comment (or comment on their post, mentioning
@@ -3089,19 +3192,7 @@ class FacebookWorker:
                     snap("reply-box-not-found")
                     why = self._why_no_box(page)
                     return False, "the Reply box under their comment did not open" if why == "comment box not found" else why
-            box.click()
-            if is_post_author and (name or "").split():
-                page.keyboard.type("@" + name.split()[0], delay=90)
-                page.wait_for_timeout(1500)
-                try:  # only ever tag the lead: the suggestion must carry their full name
-                    opt = page.locator('li[role="option"], div[role="option"]').filter(has_text=name).first
-                    if opt.count() > 0 and opt.is_visible():
-                        opt.click(timeout=2000)
-                    else:
-                        page.keyboard.press("Escape")
-                except Exception:
-                    pass
-                page.keyboard.type(" ")
+            self._focus_box(page, box)
             try:
                 self._human_type(page, text)
             except Exception:
@@ -3115,6 +3206,11 @@ class FacebookWorker:
                 except Exception:
                     return {}
 
+            if probe and not state().get("inBox"):  # nothing arrived: focus again, put the text in at once
+                self._focus_box(page, page.locator('[data-lh-box="1"]').first)
+                if not state().get("inBox"):
+                    page.keyboard.insert_text(text)
+                    page.wait_for_timeout(900)
             if probe and not state().get("inBox"):
                 snap("comment-not-typed")
                 return False, "the text did not go into the comment box (nothing was sent)"
@@ -3127,7 +3223,7 @@ class FacebookWorker:
                     return True, "comment posted"
                 if i == 6 and got.get("inBox"):
                     try:  # Enter was swallowed: press the box's own send button once
-                        box.click()
+                        self._focus_box(page, page.locator('[data-lh-box="1"]').first)
                         page.keyboard.press("End")
                         page.keyboard.press("Enter")
                     except Exception:

@@ -289,7 +289,8 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
             sleep(delay if delay is not None else human_delay())
         text = a.get("draft") or ""
         # never duplicate: is our text already under that comment?
-        ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(2.0), "profile_name": a.get("profile_name") or ""}
+        ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(2.0), "profile_name": a.get("profile_name") or "",
+               "their_text": a.get("their_text") or ""}
         target = a.get("comment_url") or a.get("post_url")
         found = None
         try:
@@ -406,6 +407,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
         if silent and a["state"] == "posted" and age_h >= FOLLOWUP_AFTER_HOURS:
             text, err = draft_comment(a, followup=True, generate=generate)
             if text:
+                ctx["their_text"] = a.get("their_text") or ""
                 ok, detail = worker.post_comment(page, a.get("comment_url") or a.get("post_url"), text,
                                                  a.get("profile_name") or "", a.get("source_type") == "post", ctx)
                 if ok:

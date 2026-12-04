@@ -13,12 +13,34 @@ import chat_open
 import db
 
 DAILY_CAP = 20
-_ADD = ('div[role="main"] div[role="button"][aria-label="Add friend" i]',)
-_SENT = (
-    'div[role="main"] div[role="button"][aria-label="Cancel request" i]',
-    'div[role="main"] div[role="button"]:text-is("Cancel request")',
-)
-_FRIENDS = ('div[role="main"] div[role="button"][aria-label="Friends" i]',)
+# The profile's own button: next to the name at the top, above the tabs, and not
+# labelled with somebody else's name ("people you may know" cards).
+_FIND_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  for (const e of document.querySelectorAll('[data-lh-fr]')) e.removeAttribute('data-lh-fr');
+  const h1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !/^(notifications|chats|facebook)?$/.test(norm(h.innerText))).shift();
+  if (!h1) return '';
+  const name = norm(h1.innerText), first = name.split(' ')[0];
+  const top = h1.getBoundingClientRect().top;
+  const tab = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top).filter(y => y > top)[0];
+  const limit = Math.min(tab || 1e9, top + 450);
+  const kinds = [['sent', 'cancel request'], ['friends', 'friends'], ['add', 'add friend']];
+  for (const [kind, word] of kinds) {
+    let best = null, dist = 1e9;
+    for (const b of document.querySelectorAll('[role="button"], button')) {
+      if (!seen(b)) continue;
+      const aria = norm(b.getAttribute('aria-label')), text = norm(b.innerText);
+      const mine = (l) => l === word || (l.indexOf(word + ' ') === 0 && l.slice(word.length).indexOf(first) !== -1);
+      if (aria ? !mine(aria) : text !== word) continue;
+      const y = b.getBoundingClientRect().top;
+      if (y < top - 150 || y >= limit) continue;
+      if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
+    }
+    if (best) { best.setAttribute('data-lh-fr', kind); return kind; }
+  }
+  return '';
+}"""
 
 
 def _day_key(account_id: str) -> str:
@@ -37,15 +59,21 @@ def status_of(thread_id: str) -> str:
     return db.get_setting(f"friend:{thread_id}", "")
 
 
-def _visible(page, selectors) -> bool:
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.count() > 0 and loc.is_visible():
-                return True
-        except Exception:
-            continue
-    return False
+def _look(page) -> str:
+    """"" | "add" | "sent" | "friends" - and marks that button."""
+    try:
+        return page.evaluate(_FIND_JS) or ""
+    except Exception:
+        return ""
+
+
+def _snap(page, tag, ctx) -> None:
+    try:
+        import sourcing_engine
+
+        sourcing_engine.snapshot(page, tag, (ctx or {}).get("note"))
+    except Exception:
+        pass
 
 
 def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
@@ -56,27 +84,36 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             return "failed", "The profile page did not load."
         if worker._check_block(page, ctx):
             return "failed", "Facebook shows a security check or a block. Nothing was sent."
-        for _ in range(20):
-            if _visible(page, _SENT):
-                return "already", "A friend request was already sent to this person."
-            if _visible(page, _FRIENDS):
-                return "friends", "You are already friends."
-            if _visible(page, _ADD):
+        found = ""
+        for _ in range(40):  # a slow PC needs a while to draw the profile
+            found = _look(page)
+            if found:
                 break
             page.wait_for_timeout(500)
-        else:
-            return "failed", "Their profile has no \"Add friend\" button (they do not accept requests), or it did not load."
-        if not worker._click_first_visible(page, _ADD):
-            return "failed", "The \"Add friend\" button could not be pressed."
-        for _ in range(16):
+        if found == "sent":
+            return "already", "A friend request was already sent to this person."
+        if found == "friends":
+            return "friends", "You are already friends."
+        if found == "add":
+            page.locator('[data-lh-fr="add"]').first.click(timeout=5000)
+        elif not (
+            worker._click_first_visible(page, chat_open._MORE_BUTTONS)
+            and (page.wait_for_timeout(1200) or True)
+            and worker._click_first_visible(page, ('div[role="menuitem"]:has-text("Add friend")',))
+        ):
+            _snap(page, "friend-no-button", ctx)
+            return "failed", "The agent did not find the \"Add friend\" button on this profile. Open the profile and check."
+        for _ in range(20):
             page.wait_for_timeout(500)
-            if _visible(page, _SENT):
+            if _look(page) == "sent":
                 return "sent", "Friend request sent."
         if worker._check_block(page, ctx):
             return "failed", "Facebook blocked the request."
+        _snap(page, "friend-unconfirmed", ctx)
         return "failed", "Pressed \"Add friend\" but Facebook did not confirm it. Check the profile before trying again."
     except Exception as exc:  # noqa: BLE001
-        return "failed", f"Friend request failed: {exc}"
+        _snap(page, "friend-error", ctx)
+        return "failed", "The friend request did not work. Open the profile and check."
 
 
 def record(thread_id: str, account_id: str, state: str, detail: str) -> None:

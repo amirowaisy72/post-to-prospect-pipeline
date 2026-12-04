@@ -107,7 +107,7 @@ def snapshot(page, tag, note=None):
         except Exception:
             pass
         files = sorted(DEBUG_DIR.glob("*"), key=lambda p: p.stat().st_mtime)
-        for old in files[:-8]:
+        for old in files[:-30]:
             try:
                 old.unlink()
             except Exception:

@@ -227,6 +227,8 @@ def plain_error(detail: str) -> str:
     d = (detail or "").strip()
     low = d.lower()
     k = classify_failure(d)
+    if "call log" in low and "locator" in low:  # never show the browser's raw log
+        return "A button on Facebook could not be pressed (the page hid it)."
     if k == UNAVAILABLE:
         return "This person cannot be messaged (privacy settings, or not available on Messenger)."
     if k == CANNOT_CONFIRM:
