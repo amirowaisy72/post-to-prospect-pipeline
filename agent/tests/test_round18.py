@@ -131,3 +131,39 @@ def test_notification_count_is_cut_from_group_names(page):
     import sourcing_engine
     page.set_content("<title>(20+) Indian Stock Market Training | Facebook</title><p>x</p>")
     assert page.evaluate(sourcing_engine._FEED_JS)["name"] == "Indian Stock Market Training"
+
+
+# Real group feed: every post's text starts with the same hidden padding words.
+FEED = """<title>Group | Facebook</title><div role="feed">%s</div>"""
+POST = """<div><div>%s</div><div>Author · %s</div>
+  <div role="button" aria-label="Comment on Author's post%s">c</div></div>"""
+
+
+def test_posts_with_identical_padding_are_counted_separately(page):
+    import sourcing_engine
+    pad = "Facebook " * 20
+    posts = [POST % (pad, f"message {i}", ", 3 comments" if i < 3 else "") for i in range(6)]
+    posts += [POST % (pad, "message 5", "")]  # the same text posted twice
+    page.set_content(FEED % "".join(posts))
+    for _ in range(2):  # a second look at the same page adds nothing
+        got = page.evaluate(sourcing_engine._FEED_JS)
+        assert sorted(got["counts"]) == ["0", "0", "0", "0", "3", "3", "3"]
+
+
+def test_scrambled_timestamp_links_are_hovered(page):
+    import sourcing_engine
+    page.set_content('<a href="?__cft__[0]=abc"><span style="display:inline-block;width:40px;height:10px"></span></a>'
+                     '<a href="https://x.test/profile">Some Name</a>')
+    assert len(page.evaluate(sourcing_engine._TS_JS)) == 1
+
+
+def test_one_kind_of_snapshot_never_pushes_out_another(tmp_path):
+    import os
+
+    import sourcing_engine
+    names = ["20260101-000000-friend-unconfirmed.png"] + [f"20260102-0000{i:02d}-posts-unreadable.png" for i in range(20)]
+    for i, n in enumerate(names):
+        (tmp_path / n).write_text("x")
+        os.utime(tmp_path / n, (1000 + i, 1000 + i))
+    gone = {f.name for f in sourcing_engine._old_snapshots(tmp_path.glob("*"))}
+    assert names[0] not in gone and len(gone) == 17

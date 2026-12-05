@@ -125,6 +125,9 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         return "failed", "Pressed \"Add friend\" but Facebook did not confirm it. Check the profile before trying again."
     except Exception as exc:  # noqa: BLE001
         _snap(page, "friend-error", ctx)
+        note = (ctx or {}).get("note")
+        if note:
+            note(f"friend request error: {exc}"[:600])
         return "failed", "The friend request did not work. Open the profile and check."
 
 

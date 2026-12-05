@@ -94,6 +94,18 @@ def _num(text):
         return None
 
 
+def _old_snapshots(files, per_tag=6, total=60):
+    """Files to delete: the newest few of EVERY kind of failure are kept, so many
+    of one kind never push out the evidence of another."""
+    seen: dict = {}
+    keep, drop = [], []
+    for f in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+        tag = re.sub(r"^\d{8}-\d{6}-", "", f.name)  # kind + extension
+        seen[tag] = seen.get(tag, 0) + 1
+        (keep if seen[tag] <= per_tag // 2 else drop).append(f)
+    return drop + keep[total:]
+
+
 def snapshot(page, tag, note=None):
     """Save a screenshot + html of the current page for debugging."""
     try:
@@ -108,8 +120,7 @@ def snapshot(page, tag, note=None):
             Path(str(base) + ".html").write_text(page.content(), encoding="utf-8")
         except Exception:
             pass
-        files = sorted(DEBUG_DIR.glob("*"), key=lambda p: p.stat().st_mtime)
-        for old in files[:-30]:
+        for old in _old_snapshots(DEBUG_DIR.glob("*")):
             try:
                 old.unlink()
             except Exception:
@@ -319,10 +330,12 @@ _FEED_JS = r"""
   // the comment icon. Facebook removes old posts from the page while you
   // scroll, so posts are remembered across calls (window.__lh).
   window.__lh = window.__lh || {};
+  const clean = (t) => (t || '').replace(/\s+/g, ' ').replace(/(Facebook ?){2,}/g, '').replace(/\b[A-Za-z0-9]{5,14}\.com\b/g, '').trim();
   const NUM = /(\d[\d.,]*\s*[KM]?)\s+comments?\b/i;
   const PURE = /^\d[\d.,]*\s*[KM]?$/;
   const OKLAB = /^(leave a comment|comment|comments?)$|comment on .*post|\d[\d.,]*\s*[KM]?\s+comments?\b/i;
   const btns = [];
+  const twins = {};
   for (const el of document.querySelectorAll('[aria-label]')) {
     const lab = (el.getAttribute('aria-label') || '').trim();
     if (!lab || lab.length > 140 || !OKLAB.test(lab)) continue;
@@ -344,10 +357,14 @@ _FEED_JS = r"""
     for (let i = 0; i < 16 && c.parentElement; i++) {
       const p = c.parentElement;
       if (btns.filter(x => p.contains(x[0])).length !== 1) break;
-      if ((p.innerText || '').length > 4000) break;
+      if (clean(p.innerText).length > 4000) break;
       c = p;
     }
-    const key = (c.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+    // Facebook pads every post with the same hidden words, so the first characters
+    // are identical on all posts: strip the padding before telling posts apart.
+    let key = (lab + ' ' + clean(c.innerText)).slice(0, 400);
+    twins[key] = (twins[key] || 0) + 1;  // the same text posted twice is still two posts
+    key += '#' + twins[key];
     if (!key) continue;
     window.__lh[key] = n;
     if (samples.length < 4) samples.push(lab + ' | ' + n);
@@ -825,7 +842,9 @@ _TS_JS = r"""
   for (const a of document.querySelectorAll('a')) {
     if (a.dataset.lhDone) continue;
     const t = (a.innerText || '').trim();
-    if (!t || t.length > 40 || !TIME.test(t)) continue;
+    // newer pages scramble the time text; its link is a bare "?__cft__" until the mouse is on it
+    const blank = (a.getAttribute('href') || '').indexOf('?__cft__') === 0;
+    if (!blank && (!t || t.length > 40 || !TIME.test(t))) continue;
     const c = a.closest('[role="article"]');
     if (c && /^(comment|reply) by /i.test(c.getAttribute('aria-label') || '')) continue;
     const h = a.getAttribute('href') || '';
