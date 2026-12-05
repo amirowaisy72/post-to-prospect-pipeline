@@ -55,6 +55,7 @@ import ai_models
 import questions
 import followups
 import assist
+import friend_auto
 import friend_request
 import browser as _browser_mod
 import help_requests
@@ -700,6 +701,7 @@ app.include_router(dashboard_api.build_router(db))
 def health():
     _ensure_join_recheck()
     _ensure_help_watcher()
+    _ensure_friend_thread()
     if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
         _ensure_comment_thread()
     return {
@@ -1848,6 +1850,38 @@ def _comment_loop():
         except Exception as exc:  # noqa: BLE001
             agent_log(f"comment loop failed: {exc}")
         threading.Event().wait(15)
+
+
+_friend_thread = None
+
+
+def _ensure_friend_thread():
+    """Automatic friend requests / accepting, at LOW priority on the browser queue."""
+    global _friend_thread
+    if _friend_thread is not None and _friend_thread.is_alive():
+        return
+
+    def _run(acct, fn):
+        return BROWSER.run_with_page(_browser_account(acct), False, fn, priority=PRIORITY_BACKGROUND)
+
+    _friend_thread = threading.Thread(
+        target=friend_auto.run_loop, args=(_run, chat.stopped_by_owner, agent_log), daemon=True
+    )
+    _friend_thread.start()
+
+
+@app.get("/chat/friend-settings")
+def friend_settings_get():
+    return {"send": friend_auto.enabled("send"), "accept": friend_auto.enabled("accept")}
+
+
+@app.post("/chat/friend-settings")
+async def friend_settings_set(request: Request):
+    body = await request.json()
+    for kind in ("send", "accept"):
+        if isinstance(body.get(kind), bool):
+            friend_auto.set_enabled(kind, body[kind])
+    return friend_settings_get()
 
 
 def _ensure_comment_thread():

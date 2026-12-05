@@ -814,4 +814,9 @@ export const ZH: Record<string, string> = {
   "already in Leads": "已在线索中",
   "{n} lead(s) added from the sheet.": "已从表格添加 {n} 条线索。",
   "{n} waiting": "{n} 人等待中",
+  "Friend requests": "好友请求",
+  "One at a time with pauses, at most 20 a day, to keep the Facebook account safe.": "逐个发送并留有间隔，每天最多 20 个，以保护 Facebook 账号安全。",
+  "Start the agent to change these.": "启动代理后才能修改。",
+  "Send a friend request to every client we contacted": "向每位已联系的客户发送好友请求",
+  "Accept friend requests from people in our chats": "接受聊天对象发来的好友请求",
 };

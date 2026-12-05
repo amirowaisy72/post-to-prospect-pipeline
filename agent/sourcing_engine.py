@@ -159,6 +159,24 @@ def wait_ready(page, timeout=25):
         time.sleep(0.5)
 
 
+def wait_feed(page, seconds=15):
+    """A slow PC draws the posts well after the page frame: wait for the first one."""
+    for _ in range(int(seconds * 2)):
+        try:
+            if page.evaluate(_HAS_POST_JS) is not False:
+                return
+        except Exception:
+            return
+        time.sleep(0.5)
+
+
+_HAS_POST_JS = (
+    "() => !!document.querySelector('[aria-label=\"Leave a comment\"], [aria-label^=\"Comment\"], "
+    "[aria-posinset], div[role=article], a[href*=\"/posts/\"], a[href*=\"/permalink\"]')"
+    " || /private group|no posts/i.test((document.body && document.body.innerText) || '')"
+)
+
+
 def scroll(page, rounds=1, wait=1.4):
     for _ in range(rounds):
         try:
@@ -349,7 +367,7 @@ _FEED_JS = r"""
   }
   const head = (document.body.innerText || '').slice(0, 6000);
   const mem = /([\d.,]+\s*[KM]?)\s+(?:total\s+)?members?\b/i.exec(head);
-  let name = (document.title || '').replace(/^\(\d+\)\s*/, '').replace(/\s*\|\s*Facebook\s*$/i, '').trim();
+  let name = (document.title || '').replace(/^\(\d+\+?\)\s*/, '').replace(/\s*\|\s*Facebook\s*$/i, '').trim();
   if (!name || /^facebook$/i.test(name)) {
     const h1 = Array.from(document.querySelectorAll('h1')).map(h => (h.innerText || '').trim()).find(t => t.length > 1 && !/^notifications$/i.test(t));
     name = h1 || '';
@@ -435,12 +453,14 @@ def _second_look(page, url, min_comments, seen, note=None, should_stop=lambda: F
     posts. Returns {posts, ok, why, active, unsure}."""
     thr = max(2, int(min_comments or 0))
     goto(page, url, note)
+    wait_feed(page)
     links = _deep_post_links(page, note=note, should_stop=should_stop)
     total = max(len(links), seen)
     out = {"posts": total, "ok": False, "why": "", "active": 0, "unsure": False}
     if total < 5:
         out["why"] = f"only {total} post(s) could be read (at least 5 needed)"
         out["unsure"] = total <= 1
+        snapshot(page, "posts-unreadable", note)
         return out
     sample = links[:4]
     read = active = 0
@@ -487,6 +507,7 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
     }
     note = note or (lambda m: None)
     goto(page, url, note)
+    wait_feed(page)
     thr = max(2, int(min_comments or 0))
     best = None
     for _ in range(9):

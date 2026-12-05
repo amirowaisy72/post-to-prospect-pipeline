@@ -294,6 +294,35 @@ _MARK_JS = r"""(toks) => {
 }"""
 
 
+# JS: Messenger's full-page "New message to <name>" screen: its one message box.
+_NEW_MESSAGE_JS = r"""(toks) => {
+ const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ');
+ for (const c of document.querySelectorAll('div[contenteditable="true"]')) c.removeAttribute('data-lh-target');
+ const main = document.querySelector('[role="main"]');
+ if (!main) return false;
+ const t = norm(main.innerText);
+ const at = t.indexOf('new message to');
+ if (at < 0) return false;
+ const head = t.slice(at, at + 120);
+ if (!toks.every(x => head.indexOf(x) !== -1)) return false;
+ const boxes = Array.from(main.querySelectorAll('div[contenteditable="true"]')).filter(b => b.getBoundingClientRect().width > 0);
+ if (boxes.length !== 1) return false;
+ boxes[0].setAttribute('data-lh-target', '1');
+ return true;
+}"""
+
+
+def mark_new_message(page, name):
+    """True only on a "New message to <full name>" screen with exactly one message box."""
+    toks = [t for t in plain_name(name).split() if len(t) > 1]
+    if not toks:
+        return False
+    try:
+        return page.evaluate(_NEW_MESSAGE_JS, toks) is True
+    except Exception:
+        return False
+
+
 def mark_popup(page, name):
     """True only when exactly ONE chat popup shows this person's full name in its header."""
     toks = [t for t in plain_name(name).split() if len(t) > 1]

@@ -1262,6 +1262,9 @@ def _stage(ctx: dict | None, stage: str, detail: str = "") -> None:
         pass
 
 
+DECLINED_COMMENT = "Facebook declined the comment - open it on Facebook and press See feedback"
+
+
 class FacebookWorker:
     """Facebook browsing worker. Methods take a live ``page`` + ``ctx``."""
 
@@ -2661,9 +2664,14 @@ class FacebookWorker:
             if thread_url.startswith("compose:"):
                 import chat_open
 
-                if not chat_open.mark_popup(
-                    page, (ctx or {}).get("profile_name") or ""
-                ):
+                who = (ctx or {}).get("profile_name") or ""
+                if not (chat_open.mark_popup(page, who) or chat_open.mark_new_message(page, who)):
+                    try:
+                        import sourcing_engine
+
+                        sourcing_engine.snapshot(page, "chat-popup-mismatch", lambda m: _note(ctx, m))
+                    except Exception:
+                        pass
                     return (
                         False,
                         "chat popup is not the right person's - nothing was sent",
@@ -2890,7 +2898,10 @@ class FacebookWorker:
                 page.wait_for_timeout(2500)
             except Exception:
                 time.sleep(2.5)
+            if self._open_reel_comments(page):
+                page.wait_for_timeout(1000)
             got = page.evaluate(self._COMMENT_ARTICLES_JS, {"name": (ctx or {}).get("profile_name") or "", "ours": our_text or ""}) or {}
+            out["declined"] = self.comment_declined(page, our_text)
             out["ours_found"] = bool(got.get("oursFound"))
             out["replies"] = got.get("replies") or []
             out["reactions"] = int(got.get("reactions") or 0)
@@ -2906,7 +2917,7 @@ class FacebookWorker:
         const t = (b.innerText || '').trim();
         if (t.length < 60 && re.test(t)) { try { b.click(); n++; } catch (e) {} }
       }
-      for (const el of document.querySelectorAll('[role="dialog"] *, [role="main"]')) {
+      for (const el of document.querySelectorAll('[role="dialog"] *, [role="complementary"] *, [role="main"]')) {
         if (el.scrollHeight > el.clientHeight + 40) { try { el.scrollTop = el.scrollTop + 600; } catch (e) {} }
       }
       window.scrollBy(0, 600);
@@ -2936,6 +2947,55 @@ class FacebookWorker:
       }
       return false;
     }"""
+
+    # A Reel opens as a video with its comments closed: press the comment icon of the reel on screen.
+    _OPEN_REEL_COMMENTS_JS = r"""() => {
+      const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+      if (Array.from(document.querySelectorAll('div[role="article"][aria-label^="Comment by"]')).some(seen)) return false;
+      if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(b => seen(b) && /comment|answer|reply/i.test((b.getAttribute('aria-label') || '') + (b.getAttribute('aria-placeholder') || '')))) return false;
+      const reel = /\/(reel|watch|videos)\b/.test(location.pathname);
+      const btn = Array.from(document.querySelectorAll('[role="button"][aria-label]')).find(b => {
+        const l = b.getAttribute('aria-label').trim();
+        return seen(b) && (/^comment, [\d.,]+\s*[km]? comments?$/i.test(l) || (reel && /^(comment|leave a comment)$/i.test(l)));
+      });
+      if (!btn) return false;
+      btn.click();
+      return true;
+    }"""
+
+    def _open_reel_comments(self, page) -> bool:
+        try:
+            if page.evaluate(self._OPEN_REEL_COMMENTS_JS) is True:
+                page.wait_for_timeout(2500)
+                return True
+        except Exception:
+            pass
+        return False
+
+    # Facebook writes "Declined - See feedback" under a comment it (or the group) refused.
+    _DECLINED_JS = r"""(probe) => {
+      const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+      if (!probe) return false;
+      for (const e of document.querySelectorAll('span, div, a')) {
+        if (e.childElementCount !== 0 || norm(e.textContent) !== 'seefeedback') continue;
+        let c = e;
+        for (let i = 0; i < 10 && c.parentElement; i++) {
+          c = c.parentElement;
+          if (c.querySelectorAll('[role="article"]').length > 1) break;  // now it holds other comments too
+          const t = norm(c.textContent);
+          if (t.length > probe.length + 500) break;
+          if (t.indexOf(probe) !== -1) { if (t.indexOf('declined') !== -1) return true; break; }
+        }
+      }
+      return false;
+    }"""
+
+    def comment_declined(self, page, text: str) -> bool:
+        probe = re.sub(r"[\W_]+", "", (text or "").lower())[-30:]
+        try:
+            return page.evaluate(self._DECLINED_JS, probe) is True
+        except Exception:
+            return False
 
     @staticmethod
     def _visible_match(loc, last: bool):
@@ -2989,6 +3049,8 @@ class FacebookWorker:
         if nm:
             tries.append((f'div[role="article"][aria-label*="Comment by {nm}" i], div[role="article"][aria-label*="Reply by {nm}" i]', False))
         for i in range(max(1, rounds)):
+            if i in (0, 3):
+                self._open_reel_comments(page)
             hit = None
             for sel, last in tries:
                 try:
@@ -3110,6 +3172,7 @@ class FacebookWorker:
 
     def _open_post_box(self, page, ctx):
         """The box for a comment on the post itself; presses "Comment" if none is open."""
+        self._open_reel_comments(page)
         page.evaluate(self._MARK_OLD_BOXES_JS)
         box = self._pick_box(page, "post", ctx, tries=8)
         if box is not None:
@@ -3220,6 +3283,10 @@ class FacebookWorker:
                 page.wait_for_timeout(1000)
                 got = state()
                 if got.get("shown") and not got.get("inBox"):
+                    page.wait_for_timeout(6000)  # a refusal appears a few seconds later
+                    if self.comment_declined(page, text):
+                        snap("comment-declined")
+                        return False, DECLINED_COMMENT
                     return True, "comment posted"
                 if i == 6 and got.get("inBox"):
                     try:  # Enter was swallowed: press the box's own send button once

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { ModelPicker } from "@/components/model-picker";
+import { FriendSettings } from "@/components/friend-settings";
 import { SheetSettings } from "@/components/sheet-settings";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -435,6 +436,8 @@ function ConfigurationsPage() {
         </Section>
 
         <TelegramSection agentUrl={form.agentUrl} />
+
+        <FriendSettings agentUrl={state.settings.agentUrl} />
 
         <SheetSettings agentUrl={state.settings.agentUrl} />
 

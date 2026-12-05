@@ -308,6 +308,9 @@ def draft_pass(note=None, generate=None, limit: int = 3) -> int:
     return n
 
 
+DECLINED = "Facebook declined the comment - open it on Facebook and press See feedback"
+
+
 def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
     """Post approved comments ONE at a time with a human pause."""
     note = note or (lambda m: None)
@@ -329,7 +332,9 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
             found = worker.read_comment_activity(page, target, text, ctx)
         except Exception:
             found = None
-        if found and found.get("ours_found"):
+        if found and found.get("declined"):
+            ok, detail = False, DECLINED
+        elif found and found.get("ours_found"):
             ok, detail = True, "already there"
         else:
             ok, detail = worker.post_comment(
@@ -349,7 +354,8 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
             attempts = int(a.get("attempts") or 0) + 1
             step = selfheal.next_step(detail, attempts)
             # It may already be on Facebook: never send it again by itself.
-            retry = step["action"] == "retry" and attempts < MAX_ATTEMPTS and not detail.startswith(UNCONFIRMED)
+            retry = (step["action"] == "retry" and attempts < MAX_ATTEMPTS and not detail.startswith(UNCONFIRMED)
+                     and detail != DECLINED)
             db.upsert_comment_action(
                 a["thread_id"], attempts=attempts, last_error=detail,
                 state="approved" if retry else "failed",
@@ -418,6 +424,10 @@ def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
             act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"), a.get("posted_text") or "", ctx) or {}
         except Exception:
             act = {}
+        if act.get("declined"):
+            db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
+            db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})")
+            continue
         replies = act.get("replies") or []
         if len(replies) > int(a.get("seen_replies") or 0):
             new = replies[int(a.get("seen_replies") or 0):]

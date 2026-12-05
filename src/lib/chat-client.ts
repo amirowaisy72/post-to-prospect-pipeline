@@ -577,6 +577,12 @@ export const sheetUpdate = (agentUrl: string, b: { tab: string; profile: string;
 export const sheetTrust = (agentUrl: string, profileUrls: string[]) =>
   call<{ trusted: number }>(agentUrl, "/sheet/trust", jsonPost({ profileUrls }), 15000);
 
+/* Automatic friend requests: send to contacted clients, accept theirs. */
+export type FriendAuto = { send: boolean; accept: boolean };
+export const friendSettings = (agentUrl: string) => call<FriendAuto>(agentUrl, "/chat/friend-settings", undefined, 10000);
+export const friendSettingsSave = (agentUrl: string, b: Partial<FriendAuto>) =>
+  call<FriendAuto>(agentUrl, "/chat/friend-settings", jsonPost(b), 10000);
+
 /** Open the agent's own browser window on Messenger and pause all automation in it. */
 export const assistStart = (agentUrl: string, threadId: string) =>
   call<{ ok: boolean; detail: string }>(agentUrl, "/chat/assist/start", jsonPost({ threadId }), 60000);

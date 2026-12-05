@@ -1,0 +1,217 @@
+"""Friend requests by themselves: send one to each contacted client, accept theirs.
+
+Safety: one request at a time with minutes in between, the same daily cap as the
+manual button, each person is tried only once by itself, a security check or
+block pauses everything for a day, and only people who are in our chats are
+ever accepted.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+import chat_open
+import db
+import friend_request
+
+ACCEPT_CAP = 20  # per account and day
+ACCEPT_PER_PASS = 5
+ACCEPT_EVERY_SECONDS = 30 * 60
+SEND_GAP = (6 * 60, 12 * 60)
+FAILS_BEFORE_PAUSE = 3
+REQUESTS_URL = f"{chat_open.BASE}/friends/requests"
+
+
+def enabled(kind: str) -> bool:
+    """kind: "send" | "accept". On unless the owner switched it off."""
+    return db.get_setting(f"friendAuto.{kind}", "1") == "1"
+
+
+def set_enabled(kind: str, value: bool) -> None:
+    db.set_setting(f"friendAuto.{kind}", "1" if value else "0")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def paused(now=None) -> bool:
+    until = db.get_setting("friendAuto.pauseUntil", "")
+    try:
+        return bool(until) and (now or _now()) < datetime.fromisoformat(until)
+    except ValueError:
+        return False
+
+
+def pause(hours: float) -> None:
+    db.set_setting("friendAuto.pauseUntil", (_now() + timedelta(hours=hours)).isoformat())
+
+
+def _contacted() -> list[dict]:
+    """Chats where we really reached the person (a message or a comment), newest first."""
+    commented = {a["thread_id"] for a in db.list_comment_actions() if a.get("commented_at")}
+    rows = [r for r in db.list_chat_threads()
+            if r.get("profile_url") and (r.get("first_sent_at") or r["id"] in commented)]
+    return rows[::-1]
+
+
+def next_to_send() -> dict | None:
+    for row in _contacted():
+        tid = row["id"]
+        if friend_request.status_of(tid) or db.get_setting(f"friendAuto.tried:{tid}", ""):
+            continue
+        if friend_request.sent_today(row.get("account_id") or "") >= friend_request.DAILY_CAP:
+            continue
+        return row
+    return None
+
+
+def send_one(worker, page, row: dict, note=None) -> str:
+    note = note or (lambda m: None)
+    tid, acct = row["id"], row.get("account_id") or ""
+    db.set_setting(f"friendAuto.tried:{tid}", "1")  # first: a crash must not repeat it
+    ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
+    state, detail = friend_request.press_add_friend(worker, page, row["profile_url"], ctx)
+    friend_request.record(tid, acct, state, detail)
+    note(f"auto friend request {row.get('profile_name') or ''}: {state} - {detail}")
+    if state == "failed":
+        fails = int(db.get_setting("friendAuto.fails", "0") or 0) + 1
+        if "block" in detail.lower():
+            pause(24)
+            fails = 0
+        elif fails >= FAILS_BEFORE_PAUSE:
+            pause(6)
+            fails = 0
+        db.set_setting("friendAuto.fails", str(fails))
+    else:
+        db.set_setting("friendAuto.fails", "0")
+    return state
+
+
+# ---- accepting ------------------------------------------------------------
+def person_id(url: str) -> str:
+    """The numeric id or user name a profile link points at, or ''."""
+    url = chat_open.real_profile_url(url or "") or (url or "")
+    u = urlparse(url)
+    if "facebook.com" not in u.netloc.lower():
+        return ""
+    parts = [p for p in u.path.split("/") if p]
+    if parts[:1] == ["profile.php"]:
+        return (parse_qs(u.query).get("id") or [""])[0]
+    if parts[:1] == ["people"] and len(parts) >= 3:
+        return parts[2]
+    if len(parts) == 1 and parts[0].lower() not in ("friends", "groups", "pages", "me"):
+        return parts[0].lower()
+    return ""
+
+
+def find_chat(chats: list[dict], href: str, name: str) -> dict | None:
+    """The chat of the person who asked: by profile link. A name counts only when
+    the two links cannot be compared (numeric id vs user name), it has two words
+    or more and exactly one chat carries it."""
+    pid = person_id(href)
+    if not pid:
+        return None
+    for c in chats:
+        if person_id(c.get("profile_url") or "") == pid:
+            return c
+    want = chat_open.plain_name(name)
+    if len(want.split()) < 2:
+        return None
+    same = [c for c in chats if chat_open.plain_name(c.get("profile_name") or "") == want]
+    if len(same) != 1:
+        return None
+    other = person_id(same[0].get("profile_url") or "")
+    return same[0] if other and other.isdigit() != pid.isdigit() else None
+
+
+# Each visible "Confirm" button with the person on its card. Marks the buttons.
+_REQUESTS_JS = r"""() => {
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !e.closest('[aria-hidden="true"]'); };
+  const isConfirm = (b) => (b.innerText || '').trim() === 'Confirm';
+  const all = Array.from(document.querySelectorAll('[role="button"], button')).filter(b => isConfirm(b) && seen(b));
+  const out = [];
+  all.forEach((btn, i) => {
+    let c = btn;
+    for (let k = 0; k < 10 && c.parentElement; k++) {
+      c = c.parentElement;
+      if (all.filter(x => c.contains(x)).length > 1) return;
+      const a = c.matches('a[href]') ? c : c.querySelector('a[href]');
+      if (!a) continue;
+      const name = ((a.innerText || '').trim() || (c.innerText || '').trim()).split('\n')[0];
+      btn.setAttribute('data-lh-accept', String(i));
+      out.push({i: i, href: a.href, name: name});
+      return;
+    }
+  });
+  return out;
+}"""
+
+
+def _count_key(account_id: str) -> str:
+    return f"friendAccepts:{account_id}:{_now().date().isoformat()}"
+
+
+def accept_pass(worker, page, account_id: str, note=None) -> int:
+    note = note or (lambda m: None)
+    ctx = {"note": note, "should_stop": lambda: False}
+    chats = [r for r in _contacted() if (r.get("account_id") or "") == account_id]
+    done = int(db.get_setting(_count_key(account_id), "0") or 0)
+    if not chats or done >= ACCEPT_CAP:
+        return 0
+    if not worker._goto(page, REQUESTS_URL, ctx, "friend_requests"):
+        return 0
+    if worker._check_block(page, ctx):
+        pause(24)
+        return 0
+    page.wait_for_timeout(4000)
+    accepted = 0
+    for item in page.evaluate(_REQUESTS_JS) or []:
+        if accepted >= ACCEPT_PER_PASS or done + accepted >= ACCEPT_CAP:
+            break
+        chat = find_chat(chats, item.get("href") or "", item.get("name") or "")
+        if not chat:
+            continue
+        try:
+            page.locator(f'[data-lh-accept="{int(item["i"])}"]').first.click(timeout=5000)
+        except Exception:
+            friend_request._snap(page, "friend-accept-failed", ctx)
+            continue
+        page.wait_for_timeout(random.randint(3000, 6000))
+        accepted += 1
+        db.set_setting(f"friend:{chat['id']}", "friends")
+        db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.")
+        note(f"accepted the friend request of {chat.get('profile_name') or ''}")
+    if accepted:
+        db.set_setting(_count_key(account_id), str(done + accepted))
+    return accepted
+
+
+def accounts() -> list[str]:
+    return sorted({r.get("account_id") or "" for r in _contacted()})
+
+
+def run_loop(run_on_account, stopped, note, wait=time.sleep) -> None:
+    """Forever. run_on_account(account_id, fn(page)) uses the single browser queue."""
+    from facebook import FacebookWorker
+
+    wait(90)
+    next_send = next_accept = 0.0
+    while True:
+        try:
+            if not stopped() and not paused():
+                row = next_to_send() if enabled("send") else None
+                if row and time.monotonic() >= next_send:
+                    run_on_account(row.get("account_id") or "",
+                                   lambda page, row=row: send_one(FacebookWorker(), page, row, note))
+                    next_send = time.monotonic() + random.uniform(*SEND_GAP)
+                if enabled("accept") and time.monotonic() >= next_accept and accounts():
+                    next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS
+                    for acct in accounts():
+                        run_on_account(acct, lambda page, acct=acct: accept_pass(FacebookWorker(), page, acct, note))
+        except Exception as exc:  # noqa: BLE001
+            note(f"automatic friend requests failed: {exc}")
+        wait(30)

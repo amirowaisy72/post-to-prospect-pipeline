@@ -20,21 +20,33 @@ _FIND_JS = r"""() => {
   const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
   for (const e of document.querySelectorAll('[data-lh-fr]')) e.removeAttribute('data-lh-fr');
   const h1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !/^(notifications|chats|facebook)?$/.test(norm(h.innerText))).shift();
-  if (!h1) return '';
-  const name = norm(h1.innerText), first = name.split(' ')[0];
-  const top = h1.getBoundingClientRect().top;
-  const tab = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top).filter(y => y > top)[0];
-  const limit = Math.min(tab || 1e9, top + 450);
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top);
+  let first = '', top, limit, low;
+  if (h1) {
+    first = norm(h1.innerText).split(' ')[0];
+    top = h1.getBoundingClientRect().top;
+    limit = Math.min(tabs.filter(y => y > top)[0] || 1e9, top + 450);
+    low = top - 150;
+  } else {
+    // newer profiles have no h1: the header is what sits above the profile's tabs
+    if (!tabs.length) return '';
+    limit = Math.min(...tabs); top = limit - 120; low = limit - 450;
+  }
+  // without the h1, a button labelled with a name counts only when that name is written in the header
+  const inHeader = (who) => Array.from(document.querySelectorAll('span, div, h2, h3')).some(e => {
+    if (e.closest('[role="button"], button') || !seen(e) || norm(e.innerText) !== who) return false;
+    const y = e.getBoundingClientRect().top; return y >= low && y < limit;
+  });
   const kinds = [['sent', 'cancel request'], ['friends', 'friends'], ['add', 'add friend']];
   for (const [kind, word] of kinds) {
     let best = null, dist = 1e9;
     for (const b of document.querySelectorAll('[role="button"], button')) {
       if (!seen(b)) continue;
       const aria = norm(b.getAttribute('aria-label')), text = norm(b.innerText);
-      const mine = (l) => l === word || (l.indexOf(word + ' ') === 0 && l.slice(word.length).indexOf(first) !== -1);
+      const mine = (l) => l === word || (l.indexOf(word + ' ') === 0 && (first ? l.slice(word.length).indexOf(first) !== -1 : inHeader(l.slice(word.length + 1))));
       if (aria ? !mine(aria) : text !== word) continue;
       const y = b.getBoundingClientRect().top;
-      if (y < top - 150 || y >= limit) continue;
+      if (y < low || y >= limit) continue;
       if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
     }
     if (best) { best.setAttribute('data-lh-fr', kind); return kind; }
