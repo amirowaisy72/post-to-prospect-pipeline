@@ -458,6 +458,49 @@ export async function agentLogs(
   return call(agentUrl, "/agent/logs", undefined, 8000);
 }
 
+/** BitBrowser setup (Agent Control → BitBrowser card). The view
+ * reports the saved backend + API address + linked profiles, and
+ * whether the BitBrowser Local API is answering — including how
+ * many profiles BitBrowser itself knows about, so the user can
+ * copy the right profile id into the mapping. */
+export interface BitbrowserProfileFound {
+  id: string;
+  name: string;
+}
+
+export interface BitbrowserView {
+  backend: "chromium" | "bitbrowser";
+  apiUrl: string;
+  profiles: Record<string, string>;
+  available: boolean;
+  availableError: string | null;
+  profileCount: number;
+  profilesFound: BitbrowserProfileFound[];
+}
+
+export async function bitbrowserGet(agentUrl: string): Promise<ChatResult<BitbrowserView>> {
+  return call(agentUrl, "/agent/bitbrowser", undefined, 10000);
+}
+
+/** Save BitBrowser setup. `profiles` replaces the whole mapping;
+ * an empty profile id unlinks that account. A backend switch takes
+ * effect on the next browser launch, never mid-job. */
+export async function bitbrowserSave(
+  agentUrl: string,
+  body: { backend: "chromium" | "bitbrowser"; apiUrl: string; profiles: Record<string, string> },
+): Promise<ChatResult<BitbrowserView>> {
+  return call(
+    agentUrl,
+    "/agent/bitbrowser",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    15000,
+  );
+}
+
 // ---------------------------------------------------------------------
 // Round 2: limits banner, comment flow, join / follow, dashboard events
 // ---------------------------------------------------------------------

@@ -2211,6 +2211,19 @@ def _bitbrowser_view() -> dict:
 
     api_url = _bb.get_api_url()
     available = _bb.get_client(api_url).health()
+    # Profiles BitBrowser itself knows about, so the UI can show how
+    # many there are (and their names) and the user can copy the right
+    # id into the mapping below. A failed list is not a crash.
+    found: list[dict] = []
+    if available:
+        try:
+            found = [
+                {"id": str(p.get("id") or ""), "name": str(p.get("name") or "")}
+                for p in _bb.get_client(api_url).list_all_profiles()
+                if isinstance(p, dict) and p.get("id")
+            ]
+        except Exception:  # noqa: BLE001 - a failed list is not a crash
+            found = []
     return {
         "backend": _bb.get_backend(),
         "apiUrl": api_url,
@@ -2223,6 +2236,8 @@ def _bitbrowser_view() -> dict:
                   "BitBrowser open and signed in on this PC, with the "
                   "Local API on?")
         ),
+        "profileCount": len(found),
+        "profilesFound": found,
     }
 
 

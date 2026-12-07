@@ -4,10 +4,12 @@ import {
   Bot,
   Eye,
   EyeOff,
+  Globe,
   LogIn,
   Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Square,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -17,13 +19,24 @@ import { AgentHelpCard } from "@/components/agent-help-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import type {
   AgentSessionState,
   AgentStatus,
+  BitbrowserView,
   ChatResult,
   SessionCheckResult,
   SessionDiagnostic,
 } from "@/lib/chat-client";
+import { bitbrowserGet, bitbrowserSave } from "@/lib/chat-client";
 import { fmtAgo } from "@/lib/format";
 import {
   dailyChatLimit,
@@ -115,6 +128,15 @@ function AgentControl() {
   const [busy, setBusy] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // BitBrowser setup (loads once on mount — not on the 10 s poll,
+  // so a closed BitBrowser is not re-probed constantly).
+  const [bbView, setBbView] = useState<BitbrowserView | null>(null);
+  const [bbError, setBbError] = useState<string | null>(null);
+  const [bbBackend, setBbBackend] = useState<"chromium" | "bitbrowser">("chromium");
+  const [bbApiUrl, setBbApiUrl] = useState("http://127.0.0.1:54345");
+  const [bbProfileIds, setBbProfileIds] = useState<Record<string, string>>({});
+  const [bbNote, setBbNote] = useState<string | null>(null);
+
   const account = state.accounts.find((a) => a.id === state.activeAccountId) ?? null;
   const cap = account ? dailyChatLimit(account, new Date().toISOString()) : 0;
 
@@ -153,6 +175,68 @@ function AgentControl() {
     // Mount + 10 s poll, like the Inbox live poll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const applyBbView = (view: BitbrowserView) => {
+    setBbView(view);
+    setBbBackend(view.backend);
+    setBbApiUrl(view.apiUrl);
+    setBbProfileIds({ ...view.profiles });
+  };
+
+  const loadBitbrowser = async () => {
+    const r = await bitbrowserGet(state.settings.agentUrl);
+    if (r.ok) {
+      applyBbView(r.value);
+      setBbError(null);
+    } else {
+      setBbError(r.error);
+    }
+  };
+
+  useEffect(() => {
+    void loadBitbrowser();
+    // Once on mount only (see the state comment above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const onBbSave = () =>
+    run("bb-save", async () => {
+      const profiles: Record<string, string> = {};
+      for (const [accountId, profileId] of Object.entries(bbProfileIds)) {
+        const id = profileId.trim();
+        if (id) profiles[accountId] = id;
+      }
+      const r = await bitbrowserSave(state.settings.agentUrl, {
+        backend: bbBackend,
+        apiUrl: bbApiUrl.trim() || "http://127.0.0.1:54345",
+        profiles,
+      });
+      if (r.ok) {
+        applyBbView(r.value);
+        setBbNote(
+          r.value.backend === "bitbrowser"
+            ? "Saved — BitBrowser mode. It takes effect the next time the browser launches; a running session is not interrupted."
+            : "Saved — back to the agent's own Chrome.",
+        );
+      } else {
+        setBbNote(`Could not save: ${r.error}`);
+      }
+    });
+
+  const onBbTest = () =>
+    run("bb-test", async () => {
+      const r = await bitbrowserGet(state.settings.agentUrl);
+      if (r.ok) {
+        setBbView(r.value);
+        setBbNote(
+          r.value.available
+            ? `Connected — BitBrowser answered and knows ${r.value.profileCount} profile${r.value.profileCount === 1 ? "" : "s"}.`
+            : (r.value.availableError ?? "BitBrowser did not answer."),
+        );
+      } else {
+        setBbNote(`Test failed: ${r.error}`);
+      }
+    });
 
   const run = async (key: string, fn: () => Promise<void>) => {
     if (busy) return;
@@ -406,6 +490,132 @@ function AgentControl() {
               </li>
             </ul>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* BitBrowser */}
+      <Card className="shadow-card">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Globe /> {tr("BitBrowser")}
+          </CardTitle>
+          <CardDescription>
+            {tr(
+              "Run Facebook through BitBrowser profiles instead of the agent's own Chrome. Sign in to Facebook once in each BitBrowser profile window — the agent never asks for or stores a password. Switching browser takes effect the next time the browser launches.",
+            )}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {bbError && !bbView ? (
+            <EmptyState title={tr("BitBrowser settings unavailable")}>{bbError}</EmptyState>
+          ) : !bbView ? (
+            <EmptyState title={tr("Loading BitBrowser settings…")} />
+          ) : (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="bb-backend">{tr("Browser")}</Label>
+                  <Select
+                    value={bbBackend}
+                    onValueChange={(v) => setBbBackend(v as "chromium" | "bitbrowser")}
+                  >
+                    <SelectTrigger id="bb-backend">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="chromium">
+                        {tr("Chromium (agent's own Chrome)")}
+                      </SelectItem>
+                      <SelectItem value="bitbrowser">{tr("BitBrowser")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="bb-api-url">{tr("BitBrowser address")}</Label>
+                  <Input
+                    id="bb-api-url"
+                    value={bbApiUrl}
+                    onChange={(e) => setBbApiUrl(e.target.value)}
+                    placeholder="http://127.0.0.1:54345"
+                    className="font-mono text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-sm font-medium text-foreground">
+                  {tr("Facebook accounts → BitBrowser profiles")}
+                </p>
+                {state.accounts.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    {tr(
+                      "No accounts yet — add an account first, then link it to a BitBrowser profile here.",
+                    )}
+                  </p>
+                ) : (
+                  state.accounts.map((a) => (
+                    <div key={a.id} className="flex flex-wrap items-center gap-2">
+                      <span className="min-w-0 flex-1 text-sm text-foreground">
+                        {a.name}
+                        {a.facebookName ? (
+                          <span className="text-muted-foreground"> · {a.facebookName}</span>
+                        ) : (
+                          ""
+                        )}
+                      </span>
+                      <Input
+                        aria-label={`${tr("BitBrowser profile id for")} ${a.name}`}
+                        value={bbProfileIds[a.id] ?? ""}
+                        onChange={(e) =>
+                          setBbProfileIds((prev) => ({ ...prev, [a.id]: e.target.value }))
+                        }
+                        placeholder={tr("BitBrowser profile id")}
+                        className="w-64 max-w-full font-mono text-sm"
+                      />
+                    </div>
+                  ))
+                )}
+                <p className="text-xs text-muted-foreground">
+                  {tr(
+                    "Paste the profile id from BitBrowser (open the profile list and copy its id). Leave it empty to unlink an account.",
+                  )}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button onClick={onBbSave} disabled={busy !== null}>
+                  <Save /> {busy === "bb-save" ? "Saving…" : "Save BitBrowser settings"}
+                </Button>
+                <Button variant="outline" onClick={onBbTest} disabled={busy !== null}>
+                  <RefreshCw /> {busy === "bb-test" ? "Testing…" : "Test connection"}
+                </Button>
+                <Badge variant={bbView.available ? "success" : "destructive"}>
+                  {bbView.available
+                    ? `Connected · ${bbView.profileCount} profile${bbView.profileCount === 1 ? "" : "s"} found`
+                    : "Not connected"}
+                </Badge>
+              </div>
+
+              {bbView.profilesFound.length > 0 && (
+                <div>
+                  <p className="text-sm text-muted-foreground">
+                    {tr("Profiles BitBrowser knows about — copy an id above:")}
+                  </p>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {bbView.profilesFound.map((p) => (
+                      <Badge key={p.id} variant="neutral" className="font-mono">
+                        {p.name ? `${p.name} · ${p.id}` : p.id}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {!bbView.available && bbView.availableError && (
+                <p className="text-sm text-destructive">{bbView.availableError}</p>
+              )}
+              {bbNote && <p className="text-sm text-muted-foreground">{bbNote}</p>}
+            </>
+          )}
         </CardContent>
       </Card>
 

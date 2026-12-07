@@ -157,6 +157,17 @@ const agentUpFetch = (sessionState = "ok") =>
     if (String(url).endsWith("/chat/watch")) {
       return jsonResponse({ watching: true, threads: 1 });
     }
+    if (String(url).endsWith("/agent/bitbrowser")) {
+      return jsonResponse({
+        backend: "chromium",
+        apiUrl: "http://127.0.0.1:54345",
+        profiles: {},
+        available: true,
+        availableError: null,
+        profileCount: 1,
+        profilesFound: [{ id: "11111111-1111-1111-1111-111111111111", name: "acc-1" }],
+      });
+    }
     return jsonResponse({}, 404);
   });
 
@@ -287,5 +298,40 @@ describe("Agent Control page", () => {
     });
     expect(await screen.findByText(/Chrome window opened/)).toBeInTheDocument();
     expect(await screen.findByText(/click Relaunch browser/)).toBeInTheDocument();
+  });
+
+  it("shows the BitBrowser card and saves the profile mapping", async () => {
+    const fetchMock = agentUpFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await renderAt("/agent-control");
+
+    // The card loads the saved setup: Chromium by default, one
+    // BitBrowser profile found, and a row for the seeded account.
+    expect(await screen.findByText("BitBrowser")).toBeInTheDocument();
+    expect(await screen.findByText(/Connected · 1 profile found/)).toBeInTheDocument();
+    const profileInput = await screen.findByLabelText(/BitBrowser profile id for Master/);
+    expect(profileInput).toBeInTheDocument();
+
+    fireEvent.change(profileInput, {
+      target: { value: "11111111-1111-1111-1111-111111111111" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /Save BitBrowser settings/ }));
+
+    await waitFor(() => {
+      // The mount GET to /agent/bitbrowser is recorded first — the
+      // save is the POST to the same URL.
+      const save = fetchMock.mock.calls.find((call) => {
+        const [url, init] = call as unknown as [string, RequestInit | undefined];
+        return String(url).endsWith("/agent/bitbrowser") && init?.method === "POST";
+      });
+      expect(save).toBeDefined();
+      const init = (save as unknown as [string, RequestInit | undefined])[1];
+      expect(JSON.parse(String(init?.body ?? "{}"))).toEqual({
+        backend: "chromium",
+        apiUrl: "http://127.0.0.1:54345",
+        profiles: { "acc-1": "11111111-1111-1111-1111-111111111111" },
+      });
+    });
+    expect(await screen.findByText(/Saved — back to the agent's own Chrome/)).toBeInTheDocument();
   });
 });

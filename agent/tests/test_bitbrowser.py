@@ -466,6 +466,40 @@ class TestBitBrowserEndpoints:
         # plain reason — never a crash.
         assert body["available"] is False
         assert "BitBrowser is not answering" in (body["availableError"] or "")
+        assert body["profileCount"] == 0
+        assert body["profilesFound"] == []
+
+    def test_get_lists_found_profiles_when_available(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        opener = _FakeOpener({
+            "/health": b"",
+            "/browser/list": _success({
+                "list": [
+                    {"id": PROFILE_A, "name": "acc-1"},
+                    {"id": PROFILE_B, "name": "acc-2"},
+                ],
+            }),
+        })
+        monkeypatch.setattr(
+            bitbrowser, "get_client",
+            lambda api_url=None: BitBrowserClient(opener=opener),
+        )
+        client = TestClient(main.app)
+        resp = client.get("/agent/bitbrowser")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["available"] is True
+        assert body["availableError"] is None
+        assert body["profileCount"] == 2
+        assert body["profilesFound"] == [
+            {"id": PROFILE_A, "name": "acc-1"},
+            {"id": PROFILE_B, "name": "acc-2"},
+        ]
 
     def test_post_sets_backend_profiles_and_validates(self):
         pytest.importorskip("fastapi")
