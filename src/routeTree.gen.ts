@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AccountsRouteImport } from './routes/accounts'
 import { Route as ActivityRouteImport } from './routes/activity'
 import { Route as AgentControlRouteImport } from './routes/agent-control'
+import { Route as AgentsRouteImport } from './routes/agents'
 import { Route as AnalysisRouteImport } from './routes/analysis'
 import { Route as ConfigurationsRouteImport } from './routes/configurations'
 import { Route as DataSourcingRouteImport } from './routes/data-sourcing'
@@ -41,6 +42,11 @@ const ActivityRoute = ActivityRouteImport.update({
 const AgentControlRoute = AgentControlRouteImport.update({
   id: '/agent-control',
   path: '/agent-control',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AgentsRoute = AgentsRouteImport.update({
+  id: '/agents',
+  path: '/agents',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AnalysisRoute = AnalysisRouteImport.update({
@@ -95,6 +101,7 @@ export interface FileRoutesByFullPath {
   '/accounts': typeof AccountsRoute
   '/activity': typeof ActivityRoute
   '/agent-control': typeof AgentControlRoute
+  '/agents': typeof AgentsRoute
   '/analysis': typeof AnalysisRouteWithChildren
   '/configurations': typeof ConfigurationsRoute
   '/data-sourcing': typeof DataSourcingRouteWithChildren
@@ -110,6 +117,7 @@ export interface FileRoutesByTo {
   '/accounts': typeof AccountsRoute
   '/activity': typeof ActivityRoute
   '/agent-control': typeof AgentControlRoute
+  '/agents': typeof AgentsRoute
   '/analysis': typeof AnalysisRouteWithChildren
   '/configurations': typeof ConfigurationsRoute
   '/data-sourcing': typeof DataSourcingRouteWithChildren
@@ -126,6 +134,7 @@ export interface FileRoutesById {
   '/accounts': typeof AccountsRoute
   '/activity': typeof ActivityRoute
   '/agent-control': typeof AgentControlRoute
+  '/agents': typeof AgentsRoute
   '/analysis': typeof AnalysisRouteWithChildren
   '/configurations': typeof ConfigurationsRoute
   '/data-sourcing': typeof DataSourcingRouteWithChildren
@@ -143,6 +152,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/activity'
     | '/agent-control'
+    | '/agents'
     | '/analysis'
     | '/configurations'
     | '/data-sourcing'
@@ -158,6 +168,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/activity'
     | '/agent-control'
+    | '/agents'
     | '/analysis'
     | '/configurations'
     | '/data-sourcing'
@@ -173,6 +184,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/activity'
     | '/agent-control'
+    | '/agents'
     | '/analysis'
     | '/configurations'
     | '/data-sourcing'
@@ -189,6 +201,7 @@ export interface RootRouteChildren {
   AccountsRoute: typeof AccountsRoute
   ActivityRoute: typeof ActivityRoute
   AgentControlRoute: typeof AgentControlRoute
+  AgentsRoute: typeof AgentsRoute
   AnalysisRoute: typeof AnalysisRouteWithChildren
   ConfigurationsRoute: typeof ConfigurationsRoute
   DataSourcingRoute: typeof DataSourcingRouteWithChildren
@@ -225,6 +238,13 @@ declare module '@tanstack/react-router' {
       path: '/agent-control'
       fullPath: '/agent-control'
       preLoaderRoute: typeof AgentControlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/agents': {
+      id: '/agents'
+      path: '/agents'
+      fullPath: '/agents'
+      preLoaderRoute: typeof AgentsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/analysis': {
@@ -333,6 +353,7 @@ const rootRouteChildren: RootRouteChildren = {
   AccountsRoute: AccountsRoute,
   ActivityRoute: ActivityRoute,
   AgentControlRoute: AgentControlRoute,
+  AgentsRoute: AgentsRoute,
   AnalysisRoute: AnalysisRouteWithChildren,
   ConfigurationsRoute: ConfigurationsRoute,
   DataSourcingRoute: DataSourcingRouteWithChildren,

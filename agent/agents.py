@@ -1,0 +1,644 @@
+"""Multi-agent hub + sidecars for LeadHunter (BitBrowser only).
+
+One agent PROCESS per BitBrowser account: the agent on :8001 is the
+hub; for each mapped BitBrowser account beyond the hub's own, the hub
+spawns one sidecar — the same ``main.py`` (``uvicorn main:app``) on
+its own port (8002, 8003, ...), scoped to exactly one account via
+env vars. The app keeps talking to the hub only; the hub fans out
+to sidecars and aggregates their status for the Agents page.
+
+Env contract (read once per call, so tests can flip it):
+  LEADHUNTER_AGENT_ROLE     "hub" (default / unset) | "sidecar"
+  LEADHUNTER_AGENT_ACCOUNT  sidecar only: the one account id it serves
+  LEADHUNTER_AGENT_PORT     sidecar only: the port it listens on
+
+Why processes, not one process with N sessions: the job system,
+the chat watch state and the single browser thread are all
+process-global, and one hung page op would stall every account.
+A crash in one account cannot kill the others — which is exactly
+what the Agents status view needs.
+
+All processes share the one SQLite file (``agent/leadhunter.db``,
+WAL + busy_timeout — see ``db._connect``); every row already
+carries ``account_id``. This module never touches Playwright or
+the browser: it only spawns processes and talks HTTP to them
+(stdlib ``urllib`` only, no new dependency).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import bitbrowser as _bb
+import db as _db
+
+__all__ = [
+    "agents_view",
+    "facebook_name_for",
+    "hub_account_id",
+    "hub_watchdog",
+    "http_json",
+    "is_sidecar",
+    "mapped_accounts",
+    "multi_agent_active",
+    "own_account_id",
+    "own_port",
+    "port_for_account",
+    "probe",
+    "reconcile",
+    "reconcile_background",
+    "restart",
+    "role",
+    "sidecar_accounts",
+    "sidecar_port",
+    "spawn",
+    "start_hub_watchdog",
+    "stop",
+    "stop_all",
+]
+
+_AGENT_DIR = Path(__file__).resolve().parent
+_HUB_PORT = 8001
+_SIDECAR_FIRST_PORT = 8002
+# How long to wait for a freshly spawned sidecar to answer
+# /agent/self before spawning the next one (RAM-friendly stagger).
+_SPAWN_READY_TIMEOUT = 20.0
+_SPAWN_POLL_INTERVAL = 0.5
+# Probe timeouts (seconds) — the Agents page polls every 10 s, so
+# a probe round must stay well inside that.
+_PROBE_TIMEOUT = 3.0
+# A sidecar polls the hub this often; it exits itself when the hub
+# has been unreachable for longer than this.
+_WATCHDOG_INTERVAL = 30.0
+_WATCHDOG_MAX_SILENT = 90.0
+# SIGTERM grace before a sidecar is killed outright.
+_TERMINATE_GRACE = 5.0
+
+# In-memory registry on the hub: account_id -> entry. Rebuilt on
+# every hub start; the desired set always comes from the stored
+# BitBrowser mapping, so a restart re-adopts live sidecars instead
+# of respawning them.
+_REGISTRY: dict[str, dict] = {}
+_REGISTRY_LOCK = threading.Lock()
+_PROCS: dict[str, subprocess.Popen] = {}
+_RECONCILE_LOCK = threading.Lock()
+_RECONCILE_THREAD: threading.Thread | None = None
+
+
+# ----------------------------------------------------------------------
+# Role / env
+# ----------------------------------------------------------------------
+def role() -> str:
+    """'sidecar' when this process runs as one, else 'hub'."""
+    return "sidecar" if (os.environ.get("LEADHUNTER_AGENT_ROLE") or "").strip().lower() == "sidecar" else "hub"
+
+
+def is_sidecar() -> bool:
+    return role() == "sidecar"
+
+
+def own_account_id() -> str:
+    """The one account a sidecar serves ("" on the hub)."""
+    if not is_sidecar():
+        return ""
+    return (os.environ.get("LEADHUNTER_AGENT_ACCOUNT") or "").strip()
+
+
+def own_port() -> int:
+    """The port this process listens on (8001 on the hub)."""
+    try:
+        return int(os.environ.get("LEADHUNTER_AGENT_PORT") or _HUB_PORT)
+    except (TypeError, ValueError):
+        return _HUB_PORT
+
+
+# ----------------------------------------------------------------------
+# Mapping -> ports
+# ----------------------------------------------------------------------
+def mapped_accounts() -> list[str]:
+    """Mapped BitBrowser account ids, sorted (deterministic order
+    — the hub account and the sidecar ports both derive from it)."""
+    return sorted(_bb.get_profiles().keys())
+
+
+def multi_agent_active() -> bool:
+    """True only when BitBrowser mode has 2+ mapped accounts. Below
+    that the hub behaves exactly like today's single agent. On a
+    sidecar this is always False: its mapping is scoped to its own
+    account only (see bitbrowser.get_profiles), so the router and
+    the fan-out are inert there."""
+    return _bb.get_backend() == _bb.BACKEND_BITBROWSER and len(_bb.get_profiles()) >= 2
+
+
+def hub_account_id() -> str:
+    """The first mapped account (sorted): the hub serves it itself;
+    sidecars serve the rest. "" when nothing is mapped."""
+    accounts = mapped_accounts()
+    return accounts[0] if accounts else ""
+
+
+def sidecar_accounts() -> list[str]:
+    """Mapped accounts the hub does NOT serve itself."""
+    hub = hub_account_id()
+    return [a for a in mapped_accounts() if a != hub]
+
+
+def sidecar_port(index: int) -> int:
+    """8002 + index (index in sorted order of the non-hub mapped
+    accounts). Fixed allocation: if another program holds one of
+    these ports, that sidecar reports 'failed' with the bind
+    error."""
+    return _SIDECAR_FIRST_PORT + int(index)
+
+
+def port_for_account(account_id: str) -> int | None:
+    """The sidecar port serving an account, or None when the hub
+    serves it (its own account), it is unmapped, or multi-agent
+    is off. The router uses this — no registry lookup needed."""
+    account_id = (account_id or "").strip()
+    if not account_id or not multi_agent_active():
+        return None
+    if account_id == hub_account_id():
+        return None
+    try:
+        return sidecar_port(sidecar_accounts().index(account_id))
+    except ValueError:
+        return None
+
+
+def facebook_name_for(account_id: str) -> str:
+    """Display name of an account from the agent's accounts table,
+    "" when unknown. Best effort only — the app's own store is the
+    authoritative source of account names; the Agents page merges
+    those in by account id."""
+    try:
+        with _db._connect() as conn:
+            row = conn.execute(
+                "SELECT facebook_name FROM accounts WHERE id=?",
+                (account_id or "",),
+            ).fetchone()
+        return (row["facebook_name"] if row else "") or ""
+    except Exception:
+        return ""
+
+
+# ----------------------------------------------------------------------
+# Tiny HTTP helper (stdlib urllib only)
+# ----------------------------------------------------------------------
+def http_json(method: str, url: str, body: dict | None = None,
+               timeout: float = _PROBE_TIMEOUT) -> tuple[int, dict]:
+    """One JSON call; returns (status, parsed body). Raises on any
+    transport failure or unparseable answer — callers turn that
+    into a plain-language 'failed' entry, never a crash."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method=method,
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        raw = resp.read()
+        status = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read() if hasattr(exc, "read") else b""
+        status = int(exc.code or 0)
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    return status, parsed
+
+
+def _self_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/agent/self"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_log_name(account_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", (account_id or "account").strip()) or "account"
+
+
+def _log_path(account_id: str) -> Path:
+    return _AGENT_DIR / "logs" / f"agent-{_safe_log_name(account_id)}.log"
+
+
+# ----------------------------------------------------------------------
+# Registry entries
+# ----------------------------------------------------------------------
+def _new_entry(account_id: str, port: int, role_name: str) -> dict:
+    return {
+        "accountId": account_id,
+        "facebookName": facebook_name_for(account_id),
+        "profileId": _bb.get_profiles().get(account_id, ""),
+        "port": port,
+        "role": role_name,
+        "pid": None,
+        "status": "starting",
+        "activity": {"state": "idle", "detail": "", "watching": False},
+        "browser": "not-started",
+        "sendsToday": 0,
+        "lastError": None,
+        "startedAt": None,
+        "logFile": str(_log_path(account_id)) if role_name == "sidecar" else "",
+    }
+
+
+def _terminate_proc(proc: subprocess.Popen | None) -> None:
+    """SIGTERM, 5 s grace, then kill. Never raises."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=_TERMINATE_GRACE)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------
+# Spawn / adopt / stop
+# ----------------------------------------------------------------------
+def spawn(account_id: str, port: int) -> dict:
+    """Start one sidecar process for an account. The log file is
+    truncated on spawn (one file per agent). Waits up to ~20 s for
+    the new process to answer /agent/self before returning, so
+    sidecars start one at a time instead of all at once (RAM).
+    Never raises — a failed spawn is recorded on the entry."""
+    account_id = (account_id or "").strip()
+    with _REGISTRY_LOCK:
+        entry = _REGISTRY.get(account_id) or _new_entry(account_id, port, "sidecar")
+        entry.update({"port": port, "role": "sidecar", "status": "starting", "lastError": None})
+        _REGISTRY[account_id] = entry
+    log_path = _log_path(account_id)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_path, "w", encoding="utf-8")
+    except Exception as exc:
+        with _REGISTRY_LOCK:
+            entry["status"] = "failed"
+            entry["lastError"] = f"Could not open the agent log file: {exc}"
+        return dict(entry)
+    env = {
+        **os.environ,
+        "LEADHUNTER_AGENT_ROLE": "sidecar",
+        "LEADHUNTER_AGENT_ACCOUNT": account_id,
+        "LEADHUNTER_AGENT_PORT": str(port),
+    }
+    popen_kwargs: dict = {
+        "cwd": str(_AGENT_DIR),
+        "env": env,
+        "stdout": log_file,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    else:  # Windows: its own process group, so the hub can stop it
+        flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if flag:
+            popen_kwargs["creationflags"] = flag
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "main:app",
+             "--host", "127.0.0.1", "--port", str(port)],
+            **popen_kwargs,
+        )
+    except Exception as exc:
+        with _REGISTRY_LOCK:
+            entry["status"] = "failed"
+            entry["lastError"] = f"Could not start the agent process: {exc}"
+        try:
+            log_file.close()
+        except Exception:
+            pass
+        return dict(entry)
+    with _REGISTRY_LOCK:
+        _PROCS[account_id] = proc
+        entry["pid"] = proc.pid
+        entry["startedAt"] = _now_iso()
+    deadline = time.monotonic() + _SPAWN_READY_TIMEOUT
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            with _REGISTRY_LOCK:
+                entry["status"] = "failed"
+                entry["lastError"] = (
+                    f"The agent process stopped right after starting "
+                    f"(exit code {proc.returncode}). See the log: {log_path}"
+                )
+            return dict(entry)
+        try:
+            status, body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
+            if (status == 200 and body.get("role") == "sidecar"
+                    and body.get("accountId") == account_id):
+                with _REGISTRY_LOCK:
+                    entry["status"] = "running"
+                    entry["pid"] = int(body.get("pid") or proc.pid)
+                return dict(entry)
+        except Exception:
+            pass
+        time.sleep(_SPAWN_POLL_INTERVAL)
+    with _REGISTRY_LOCK:
+        entry["status"] = "failed"
+        entry["lastError"] = (
+            f"The agent did not answer on port {port} within "
+            f"{int(_SPAWN_READY_TIMEOUT)} s. See the log: {log_path}"
+        )
+    return dict(entry)
+
+
+def _adopt_if_live(account_id: str, port: int) -> dict | None:
+    """A sidecar already answers on the expected port with the
+    right role + account (e.g. the hub restarted): reuse it, do
+    not respawn. Returns its entry, or None when nothing usable
+    is there."""
+    try:
+        status, body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
+    except Exception:
+        return None
+    if status != 200 or body.get("role") != "sidecar":
+        return None
+    if body.get("accountId") != account_id:
+        return None
+    with _REGISTRY_LOCK:
+        entry = _REGISTRY.get(account_id) or _new_entry(account_id, port, "sidecar")
+        entry.update({
+            "port": port,
+            "role": "sidecar",
+            "status": "running",
+            "pid": int(body.get("pid") or 0) or None,
+            "lastError": None,
+        })
+        if not entry.get("startedAt"):
+            entry["startedAt"] = _now_iso()
+        _REGISTRY[account_id] = entry
+        return dict(entry)
+    return None
+
+
+def stop(account_id: str) -> dict:
+    """Stop one sidecar (terminate, 5 s grace, then kill) and mark
+    it stopped. Never raises. The hub itself cannot be stopped
+    this way."""
+    account_id = (account_id or "").strip()
+    with _REGISTRY_LOCK:
+        proc = _PROCS.pop(account_id, None)
+        entry = _REGISTRY.get(account_id)
+    _terminate_proc(proc)
+    with _REGISTRY_LOCK:
+        if entry is None:
+            entry = _new_entry(account_id, port_for_account(account_id) or 0, "sidecar")
+            _REGISTRY[account_id] = entry
+        entry["status"] = "stopped"
+        entry["pid"] = None
+        entry["activity"] = {"state": "idle", "detail": "", "watching": False}
+        entry["browser"] = "not-started"
+        return dict(entry)
+
+
+def stop_all() -> None:
+    """Stop every sidecar the hub knows about. Called on hub
+    shutdown and when the backend switches back to Chromium.
+    Never raises."""
+    with _REGISTRY_LOCK:
+        account_ids = [a for a, e in _REGISTRY.items() if e.get("role") == "sidecar"]
+        procs = {a: _PROCS.pop(a, None) for a in account_ids}
+    for account_id in account_ids:
+        _terminate_proc(procs.get(account_id))
+    with _REGISTRY_LOCK:
+        for account_id in account_ids:
+            entry = _REGISTRY.get(account_id)
+            if entry is not None:
+                entry["status"] = "stopped"
+                entry["pid"] = None
+                entry["activity"] = {"state": "idle", "detail": "", "watching": False}
+                entry["browser"] = "not-started"
+
+
+def restart(account_id: str) -> dict:
+    """Stop one sidecar and start it again. Never raises. The hub
+    itself cannot be restarted this way (restarting the hub
+    process would drop the HTTP call)."""
+    account_id = (account_id or "").strip()
+    port = port_for_account(account_id)
+    if port is None:
+        with _REGISTRY_LOCK:
+            entry = _REGISTRY.get(account_id)
+        if entry is not None:
+            return dict(entry)
+        entry = _new_entry(account_id, 0, "sidecar")
+        entry["status"] = "stopped"
+        entry["lastError"] = (
+            "No agent is running for this account (multi-agent is off "
+            "or the account is not mapped)."
+        )
+        return entry
+    stop(account_id)
+    return spawn(account_id, port)
+
+
+# ----------------------------------------------------------------------
+# Probe — what one agent is doing right now
+# ----------------------------------------------------------------------
+def probe(entry: dict) -> dict:
+    """Refresh one registry entry live: /agent/self (is it up?),
+    /agent/activity (what is it doing?), /agent/status (browser
+    state, sends today). Unreachable -> 'failed' with the reason.
+    A probe never raises."""
+    entry = dict(entry)
+    port = int(entry.get("port") or 0)
+    account_id = entry.get("accountId") or ""
+    if entry.get("status") == "stopped" or not port:
+        return entry
+    try:
+        status, self_body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
+        if status != 200:
+            raise RuntimeError(f"agent answered {status} on port {port}")
+        _, activity = http_json(
+            "GET", f"http://127.0.0.1:{port}/agent/activity", timeout=_PROBE_TIMEOUT)
+        _, agent_status = http_json(
+            "GET", f"http://127.0.0.1:{port}/agent/status?accountId={account_id}",
+            timeout=_PROBE_TIMEOUT)
+    except Exception as exc:
+        entry["status"] = "failed"
+        entry["lastError"] = f"Agent is not answering on port {port}: {exc}"
+        return entry
+    entry["status"] = "running"
+    entry["pid"] = int(self_body.get("pid") or entry.get("pid") or 0) or entry.get("pid")
+    entry["activity"] = {
+        "state": str(activity.get("state") or "idle"),
+        "detail": str(activity.get("detail") or ""),
+        "watching": bool(activity.get("watching")),
+    }
+    entry["browser"] = str(agent_status.get("browser") or "not-started")
+    try:
+        entry["sendsToday"] = int(agent_status.get("sendsToday") or 0)
+    except (TypeError, ValueError):
+        entry["sendsToday"] = 0
+    entry["lastError"] = None
+    return entry
+
+
+def agents_view() -> dict:
+    """The aggregated Agents view: the hub entry plus one entry
+    per sidecar, each probed live (in parallel, so 8 agents do
+    not take 8x the time). When multi-agent is off, the hub alone
+    is returned, so the page still works with one account."""
+    backend = _bb.get_backend()
+    active = multi_agent_active()
+    entries: list[dict] = []
+    hub_account = hub_account_id()
+    hub_entry = _new_entry(hub_account, own_port(), "hub")
+    hub_entry["facebookName"] = facebook_name_for(hub_account)
+    hub_entry["profileId"] = _bb.get_profiles().get(hub_account, "")
+    entries.append(hub_entry)
+    if active:
+        with _REGISTRY_LOCK:
+            for account_id in sidecar_accounts():
+                entry = _REGISTRY.get(account_id)
+                if entry is None:
+                    entry = _new_entry(
+                        account_id, port_for_account(account_id) or 0, "sidecar")
+                    _REGISTRY[account_id] = entry
+                entries.append(dict(entry))
+    if entries:
+        with ThreadPoolExecutor(max_workers=max(4, len(entries))) as pool:
+            probed = list(pool.map(probe, entries))
+        with _REGISTRY_LOCK:
+            for fresh in probed:
+                if fresh.get("role") == "sidecar":
+                    _REGISTRY[fresh["accountId"]] = dict(fresh)
+        entries = probed
+    return {"multiAgent": active, "backend": backend, "agents": entries}
+
+
+# ----------------------------------------------------------------------
+# Reconcile — make the running sidecars match the mapping
+# ----------------------------------------------------------------------
+def reconcile(reason: str = "") -> list[dict]:
+    """The single entry point. Computes the desired set (mapped
+    accounts minus the hub account), adopts already-running
+    sidecars, spawns the missing ones (staggered), and stops
+    sidecars whose account is no longer mapped. Never raises —
+    every failure is recorded on that account's entry and the
+    rest continue. Returns the fresh entries."""
+    if not _RECONCILE_LOCK.acquire(blocking=False):
+        with _REGISTRY_LOCK:
+            return [dict(e) for e in _REGISTRY.values()]
+    try:
+        if not multi_agent_active():
+            stop_all()
+            return [dict(e) for e in _REGISTRY.values()]
+        changed: list[dict] = []
+        desired = sidecar_accounts()
+        for index, account_id in enumerate(desired):
+            port = sidecar_port(index)
+            adopted = _adopt_if_live(account_id, port)
+            if adopted is not None:
+                changed.append(adopted)
+                continue
+            with _REGISTRY_LOCK:
+                existing = _REGISTRY.get(account_id)
+            if (existing is not None and existing.get("status") == "running"
+                    and existing.get("port") == port
+                    and _PROCS.get(account_id) is not None
+                    and _PROCS[account_id].poll() is None):
+                changed.append(dict(existing))
+                continue
+            changed.append(spawn(account_id, port))
+        with _REGISTRY_LOCK:
+            stale = [a for a in _REGISTRY
+                     if _REGISTRY[a].get("role") == "sidecar" and a not in desired]
+        for account_id in stale:
+            changed.append(stop(account_id))
+        return changed
+    except Exception as exc:  # noqa: BLE001 - reconcile never raises
+        try:
+            import main as _main  # local import: main imports this module
+
+            _main.agent_log(f"reconcile failed ({reason}): {exc}")
+        except Exception:
+            pass
+        return []
+    finally:
+        _RECONCILE_LOCK.release()
+
+
+def reconcile_background(reason: str = "") -> None:
+    """Start reconcile() on a daemon thread (it can take ~20 s
+    per sidecar). A reconcile already running is left alone."""
+    global _RECONCILE_THREAD
+    if _RECONCILE_THREAD is not None and _RECONCILE_THREAD.is_alive():
+        return
+    _RECONCILE_THREAD = threading.Thread(
+        target=reconcile, args=(reason,), daemon=True)
+    _RECONCILE_THREAD.start()
+
+
+# ----------------------------------------------------------------------
+# Sidecar hub watchdog — a killed hub must not leave orphan
+# sidecars holding BitBrowser profiles.
+# ----------------------------------------------------------------------
+def _hub_alive() -> bool:
+    try:
+        status, _ = http_json("GET", "http://127.0.0.1:8001/health", timeout=_PROBE_TIMEOUT)
+        return status == 200
+    except Exception:
+        return False
+
+
+def hub_watchdog(stop_event: threading.Event | None = None) -> None:
+    """Poll the hub every 30 s; exit this process when the hub
+    has been unreachable for more than 90 s. Runs on a daemon
+    thread started from the lifespan when role == sidecar."""
+    silent_since: float | None = None
+    while True:
+        if stop_event is not None and stop_event.wait(_WATCHDOG_INTERVAL):
+            return
+        else:
+            time.sleep(_WATCHDOG_INTERVAL)
+        if _hub_alive():
+            silent_since = None
+            continue
+        if silent_since is None:
+            silent_since = time.monotonic()
+        elif time.monotonic() - silent_since > _WATCHDOG_MAX_SILENT:
+            try:
+                import main as _main  # local import: main imports this module
+
+                _main.agent_log("hub is gone - this sidecar is stopping itself")
+            except Exception:
+                pass
+            os._exit(1)
+
+
+def start_hub_watchdog() -> threading.Thread:
+    """Start the watchdog thread (sidecars only)."""
+    thread = threading.Thread(target=hub_watchdog, daemon=True)
+    thread.start()
+    return thread
