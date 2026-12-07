@@ -46,3 +46,14 @@ agent/tests/__pycache__/
 build/
 build-downloads/
 installer/installer-output/
+
+# Never commit: caches, local data, screenshots, database copies
+__pycache__/
+*.pyc
+agent/data/
+agent/debug/
+agent/*.db.*
+agent/*.png
+agent/bench_result.txt
+installer/seed/leadhunter.db.b64
+installer/seed/leadhunter-v2.json
