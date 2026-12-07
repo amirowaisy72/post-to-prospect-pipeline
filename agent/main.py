@@ -9,7 +9,11 @@ appears, the work is silent, exactly like Client Hunting. First
 run: open Agent Control → "Sign in to Facebook" and sign in
 yourself once in the visible window; the session stays saved in
 the profile afterwards and the agent never asks for or stores a
-password. No other app's Chrome profile is ever used.
+password. No other app's Chrome profile is ever used. Optional
+second backend: BitBrowser profiles through BitBrowser's Local
+API (setting ``browser.backend`` = ``"bitbrowser"``, see
+``bitbrowser.py`` and ``GET/POST /agent/bitbrowser``) — same jobs
+and safety rules, only the browser comes from BitBrowser.
 
 Browser threading (the fix for the live "Cannot switch to a
 different thread" / "Sync API inside the asyncio loop" errors):
@@ -2181,12 +2185,16 @@ def agent_status_endpoint(accountId: str = ""):
     account_id = _browser_account(accountId)
     today = datetime.now(timezone.utc).date().isoformat()
     profile = profile_dir(account_id)
+    import bitbrowser as _bb
+
     return {
         "online": True,
         "profile": str(profile),
         "profileExists": profile.exists(),
         "headed": BROWSER.headed(account_id),
         "browser": BROWSER.browser_state(account_id),
+        "browserBackend": _bb.get_backend(),
+        "bitbrowserProfile": _bb.profile_id_for(account_id),
         "watching": chat.is_watching(),
         "watchedThreads": chat.watched_count(),
         "chatStartBusy": _chat_start_busy,
@@ -2194,6 +2202,72 @@ def agent_status_endpoint(accountId: str = ""):
         "sendsToday": chat.count_sent_today(account_id),
         "sendsTodayDate": today,
     }
+
+
+def _bitbrowser_view() -> dict:
+    """Current BitBrowser config + whether the Local API answers.
+    Never launches a browser and never raises."""
+    import bitbrowser as _bb
+
+    api_url = _bb.get_api_url()
+    available = _bb.get_client(api_url).health()
+    return {
+        "backend": _bb.get_backend(),
+        "apiUrl": api_url,
+        "profiles": _bb.get_profiles(),
+        "available": available,
+        "availableError": (
+            None
+            if available
+            else ("BitBrowser is not answering on " + api_url + ". Is "
+                  "BitBrowser open and signed in on this PC, with the "
+                  "Local API on?")
+        ),
+    }
+
+
+@app.get("/agent/bitbrowser")
+def agent_bitbrowser_get():
+    """BitBrowser config: backend, Local API address, linked
+    profiles, and whether BitBrowser is answering. Never launches
+    a browser."""
+    return _bitbrowser_view()
+
+
+@app.post("/agent/bitbrowser")
+async def agent_bitbrowser_set(request: Request):
+    """Set BitBrowser config. Body: {"backend": "chromium" |
+    "bitbrowser", "apiUrl": "http://127.0.0.1:54345", "profiles":
+    {"accountId": "bitbrowser-profile-id", ...}} — every field is
+    optional; "profiles" replaces the whole mapping, and a null or
+    empty profile id unlinks that account. A backend switch takes
+    effect on the next browser launch (a running session is closed
+    and rebuilt then, never mid-job)."""
+    import bitbrowser as _bb
+
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    try:
+        if body.get("backend") is not None:
+            _bb.set_backend(body.get("backend"))
+        if body.get("apiUrl") is not None:
+            _bb.set_api_url(body.get("apiUrl"))
+        if body.get("profiles") is not None:
+            raw = body.get("profiles")
+            if not isinstance(raw, dict):
+                raise ValueError("BitBrowser profiles must be an object mapping account names to profile ids.")
+            clean = {}
+            for account, profile_id in raw.items():
+                account = str(account or "").strip()
+                profile_id = profile_id if profile_id is None else str(profile_id or "").strip()
+                if not account:
+                    raise ValueError("BitBrowser profiles needs a non-empty account name for every entry.")
+                if profile_id:
+                    clean[account] = profile_id
+            _bb.set_profiles(clean)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return _bitbrowser_view()
 
 
 @app.post("/agent/session-check")
@@ -2228,10 +2302,12 @@ async def agent_session_check_endpoint(request: Request):
 
 @app.post("/agent/browser-relaunch")
 async def agent_browser_relaunch_endpoint(request: Request):
-    """Close the Chromium browser and launch it fresh from the same
-    profile (the signed-in session lives in the profile dir). This
-    restarts the BROWSER only — the agent process itself keeps
-    running; restarting that needs the run-agent.bat window."""
+    """Close the browser and launch it fresh from the same profile
+    (the signed-in session lives in the profile). This restarts the
+    BROWSER only — the agent process itself keeps running;
+    restarting that needs the run-agent.bat window. In BitBrowser
+    mode the linked BitBrowser profile is closed and opened again
+    through the Local API instead."""
     account = _browser_account(await _read_body_account(request))
     try:
         alive = await asyncio.to_thread(BROWSER.relaunch, account)
@@ -2292,12 +2368,22 @@ async def agent_signin_endpoint(request: Request):
     except Exception as exc:  # noqa: BLE001 - launch failure, plain message
         return JSONResponse(status_code=502, content={"detail": str(exc)})
     agent_log(f"sign-in window opened for account {account}")
+    import bitbrowser as _bb
+
+    if _bb.get_backend() == _bb.BACKEND_BITBROWSER:
+        detail = ("BitBrowser opened the linked profile — sign in to "
+                  "Facebook yourself in that window, then press Relaunch "
+                  "browser. The session stays in the BitBrowser profile.")
+        profile = _bb.profile_id_for(account) or "(no profile linked)"
+    else:
+        detail = ("Browser opened — sign in to Facebook yourself in "
+                  "that window, then press Relaunch browser.")
+        profile = str(profile_dir(account))
     return {
         "ok": True,
         "accountId": account,
-        "profile": str(profile_dir(account)),
-        "detail": "Browser opened — sign in to Facebook yourself in "
-        "that window, then press Relaunch browser.",
+        "profile": profile,
+        "detail": detail,
     }
 
 

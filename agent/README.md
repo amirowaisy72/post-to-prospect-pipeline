@@ -80,6 +80,39 @@ Stopping the agent (Ctrl+C in its window) shuts the browser down
 cleanly, so the next start never shows Chromium's "Restore pages?"
 popup.
 
+## BitBrowser mode (optional)
+
+By default the agent drives Facebook in its **own Chromium** (one
+profile per account under `agent/profiles/<account>`). It can
+instead drive accounts that live in **BitBrowser profiles** —
+useful when several Facebook accounts already live in BitBrowser.
+
+- **What you need:** BitBrowser installed and signed in on the same
+  PC, with its Local API on (BitBrowser Settings shows the address;
+  default `http://127.0.0.1:54345`). The agent talks to that
+  localhost address only. The agent **never needs your BitBrowser
+  email/password**.
+- **Turn it on:** `POST /agent/bitbrowser {"backend": "bitbrowser",
+  "profiles": {"acc-1": "<bitbrowser-profile-id>", ...}}` — one
+  profile id per account (the UUID BitBrowser shows for the
+  profile). `GET /agent/bitbrowser` shows the current config and
+  whether BitBrowser is answering. A backend switch takes effect on
+  the next browser launch.
+- **Sign-in is still by hand:** press "Sign in to Facebook" in Agent
+  Control — the linked BitBrowser profile opens in its own window
+  and you sign in there. The session stays in that BitBrowser
+  profile.
+- **Limits:** only **one** BitBrowser profile is open at a time (the
+  PC has 15.9 GB RAM) — work for another account closes the current
+  profile first and opens the next one, one after another. An
+  account with no linked profile fails with a plain message instead
+  of silently falling back to Chromium. Everything else is unchanged:
+  the same jobs, safety caps, review gates and human pacing.
+- **Status:** implemented (branch `feature/bitbrowser`, unit tests in
+  `tests/test_bitbrowser.py`); **not yet checked end-to-end on a real
+  PC with BitBrowser** — that check is still to do before relying on
+  it.
+
 ## How it works
 
 | Frontend action | Agent endpoint | What happens |
@@ -146,9 +179,21 @@ delivery — `sent`, `failed`, `pending-messenger` (sending),
   immediately and forgets the Gemini key and watch config.
 - `POST /agent/signin` `{"accountId"}` → `{"ok": true,
   "accountId", "profile", "detail"}` — opens the visible sign-in
-  window for the account (see "First-run Facebook sign-in").
+  window for the account (see "First-run Facebook sign-in"). In
+  BitBrowser mode the linked BitBrowser profile opens instead and
+  `profile` is its profile id.
+- `GET /agent/bitbrowser` → `{"backend": "chromium"|"bitbrowser",
+  "apiUrl", "profiles": {"accountId": "profile-id"}, "available",
+  "availableError"}` — BitBrowser config + whether BitBrowser is
+  answering. Never launches a browser.
+- `POST /agent/bitbrowser` `{"backend"?, "apiUrl"?,
+  "profiles"?}` → the same view after saving. Every field is
+  optional; `profiles` replaces the whole mapping and a null/empty
+  profile id unlinks that account. `apiUrl` must be a localhost
+  address. A backend switch takes effect on the next browser launch.
 - `GET /agent/status` `?accountId=` → `{"online", "profile",
-  "profileExists", "headed", "browser", "watching",
+  "profileExists", "headed", "browser", "browserBackend",
+  "bitbrowserProfile", "watching",
   "watchedThreads", "chatStartBusy", "lastSessionCheck",
   "sendsToday", "sendsTodayDate"}` — never launches a browser.
 - `POST /agent/session-check` `{"accountId"}` → `{"state", "at",
@@ -171,6 +216,16 @@ delivery — `sent`, `failed`, `pending-messenger` (sending),
   persistent Chromium context per account under
   `agent/profiles/<account>`; `open_for_signin` for the first-run
   visible window. Ported from Client Hunting's `app/auth.py`.
+  Optional second backend: BitBrowser profiles (see
+  `bitbrowser.py`) — same manager, same thread, the browser comes
+  from BitBrowser's Local API over CDP instead.
+- `bitbrowser.py` — BitBrowser Local API client (stdlib only) +
+  config in the agent settings: backend (`chromium` default /
+  `bitbrowser`), Local API address (default
+  `http://127.0.0.1:54345`), account -> BitBrowser profile id
+  mapping. Only one BitBrowser profile is open at a time. No
+  BitBrowser or Facebook credential is ever stored. Endpoints:
+  `GET/POST /agent/bitbrowser` (see main.py).
 - `facebook.py` — FacebookWorker (session check, Messenger:
   `open_chat_with_profile`, `read_messenger_threads`,
   `read_thread_messages`, `send_thread_message` — ported from the
@@ -188,6 +243,10 @@ delivery — `sent`, `failed`, `pending-messenger` (sending),
 - `tests/test_browser.py` — browser-thread pytest suite (single
   thread dispatch, profile dir, sign-in window, no other app's
   profile anywhere in agent code)
+- `tests/test_bitbrowser.py` — BitBrowser pytest suite (Local API
+  client with a fake opener, config/mapping, backend switch in the
+  browser manager with a fake CDP browser, one-profile-at-a-time,
+  GET/POST /agent/bitbrowser). No real BitBrowser is used.
 
 
 ## Priorities, Sync All and the dashboard (newer)

@@ -1,0 +1,378 @@
+"""BitBrowser backend for the LeadHunter chat agent.
+
+BitBrowser is an optional second browser backend: instead of the
+agent's own Chromium (one profile per account under
+``agent/profiles/<account>``, see ``browser.py``), the agent can
+drive Facebook accounts that live in BitBrowser profiles, through
+BitBrowser's Local API + Playwright CDP. Everything else stays the
+same — the same jobs, the same safety caps, the same human pacing,
+the same review gates. Only WHERE the browser comes from changes.
+
+How it works
+------------
+- BitBrowser runs on the OWNER'S PC (Windows), signed in, with its
+  Local API on (default ``http://127.0.0.1:54345`` — the address
+  BitBrowser shows in its own settings). The agent talks to that
+  localhost API only; it never talks to BitBrowser's cloud.
+- The agent NEVER needs BitBrowser's email/password. Sign-in to
+  Facebook still happens by hand, in the BitBrowser window.
+- One BitBrowser profile per Facebook account; the account ->
+  profile-id mapping lives in the agent settings (``db``).
+- Only ONE BitBrowser profile is open at a time (the owner's PC
+  has 15.9 GB RAM; a profile is a full browser). Work for another
+  account closes the current profile first and opens the next one
+  — sequential, never parallel. ``browser.py`` enforces this.
+
+Local API (verified against BitBrowser's docs, Dec 2026)
+--------------------------------------------------------
+- Every call is ``POST`` with a JSON body to the Local API base
+  URL; every response is a JSON envelope ``{"success": bool,
+  "data": ..., "msg": ...}``. No auth — the server binds to
+  localhost only.
+- ``POST /browser/update`` — create a profile (no ``id`` in the
+  body) or update one (with ``id``). Returns ``data.id`` (a UUID).
+  ``browserFingerPrint`` is required; an empty object means a
+  random fingerprint. ``proxyMethod`` 2 = custom proxy,
+  ``proxyType`` ``"noproxy"`` = no proxy.
+- ``POST /browser/open`` — ``{"id", "queue": true}``. Returns
+  ``data.ws`` — the CDP WebSocket URL (``ws://127.0.0.1:PORT/
+  devtools/browser/<uuid>``) that Playwright connects to with
+  ``chromium.connect_over_cdp(ws)``. An empty ``ws`` usually means
+  the profile is already open: close it first, then open again.
+- ``POST /browser/close`` — ``{"id"}``. Wait at least 5 s before
+  reopening the same profile.
+- ``POST /browser/list`` — ``{"page": 0-based, "pageSize": <=100}``
+  returns ``data.list`` (each item has ``id`` and ``name``).
+- ``POST /health`` — empty body means the Local API is up.
+
+This module uses only the standard library (``urllib``) so the
+agent gains no new dependency. Nothing here stores a credential:
+profile ids are not secrets (they only name a local profile).
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+__all__ = [
+    "BACKEND_BITBROWSER",
+    "BACKEND_CHROMIUM",
+    "DEFAULT_API_URL",
+    "MAX_OPEN_PROFILES",
+    "BitBrowserClient",
+    "BitBrowserError",
+    "clear_profile_id",
+    "get_api_url",
+    "get_backend",
+    "get_client",
+    "get_profiles",
+    "profile_id_for",
+    "set_api_url",
+    "set_backend",
+    "set_profile_id",
+    "set_profiles",
+]
+
+DEFAULT_API_URL = "http://127.0.0.1:54345"
+
+BACKEND_CHROMIUM = "chromium"
+BACKEND_BITBROWSER = "bitbrowser"
+
+# Only one BitBrowser profile is open at a time (PC RAM). The
+# browser manager closes the current profile before opening
+# another account's profile — sequential, never parallel.
+MAX_OPEN_PROFILES = 1
+
+# Local-API request timeout (seconds). The API is localhost, so
+# anything slower than this means BitBrowser is not answering.
+_REQUEST_TIMEOUT = 10.0
+
+# Settings keys (agent settings table, see db.py).
+_SETTING_BACKEND = "browser.backend"
+_SETTING_API_URL = "bitbrowser.apiUrl"
+_SETTING_PROFILES = "bitbrowser.profiles"
+
+
+class BitBrowserError(RuntimeError):
+    """A BitBrowser Local API call failed — message is plain text
+    for the owner (what happened + what to do about it)."""
+
+
+def _not_running_hint(api_url: str) -> str:
+    return (
+        "BitBrowser is not answering on " + api_url + ". Is BitBrowser "
+        "open and signed in on this PC, with the Local API on? "
+        "(BitBrowser Settings shows the Local API address.)"
+    )
+
+
+class BitBrowserClient:
+    """Thin client for the BitBrowser Local API.
+
+    ``opener`` is injected for tests: a callable taking a
+    ``urllib.request.Request`` (and a timeout) and returning an
+    object with ``.read()`` returning the response bytes. Defaults
+    to ``urllib.request.urlopen``.
+    """
+
+    def __init__(self, api_url: str = DEFAULT_API_URL,
+                 opener: Callable[..., Any] | None = None,
+                 timeout: float = _REQUEST_TIMEOUT) -> None:
+        self.api_url = (api_url or DEFAULT_API_URL).rstrip("/")
+        self._opener = opener or urllib.request.urlopen
+        self._timeout = timeout
+
+    # ------------------------------------------------------------------
+    def _post(self, path: str, payload: dict) -> Any:
+        """POST one envelope call; return its ``data`` (or None for
+        empty-body success, e.g. /health). Raises BitBrowserError
+        with a plain message on any failure."""
+        url = self.api_url + path
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            resp = self._opener(req, timeout=self._timeout)
+            body = resp.read()
+        except urllib.error.URLError as exc:
+            raise BitBrowserError(_not_running_hint(self.api_url)) from exc
+        except Exception as exc:  # noqa: BLE001 - plain message up
+            raise BitBrowserError(
+                f"Could not reach BitBrowser on {self.api_url}: {exc}"
+            ) from exc
+        if not body:
+            return None  # /health answers with an empty body on success
+        try:
+            envelope = json.loads(body.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - plain message up
+            raise BitBrowserError(
+                f"BitBrowser answered {path} with something that is not "
+                f"JSON: {exc}"
+            ) from exc
+        if not isinstance(envelope, dict) or not envelope.get("success"):
+            msg = ""
+            if isinstance(envelope, dict):
+                msg = str(envelope.get("msg") or "")
+            raise BitBrowserError(
+                f"BitBrowser refused {path}"
+                + (f": {msg}" if msg else
+                   " (no reason given — is the profile id right?)")
+            )
+        return envelope.get("data")
+
+    # ------------------------------------------------------------------
+    def health(self) -> bool:
+        """True when the Local API answers. Never raises — a dead
+        API is a normal state (BitBrowser closed), not an error."""
+        try:
+            self._post("/health", {})
+            return True
+        except BitBrowserError:
+            return False
+
+    def list_profiles(self, page: int = 0, page_size: int = 100) -> list:
+        """One page of profiles (``data.list``). ``page`` is
+        0-based; ``page_size`` is at most 100."""
+        data = self._post("/browser/list", {
+            "page": max(0, int(page)),
+            "pageSize": max(1, min(100, int(page_size))),
+        })
+        if isinstance(data, dict):
+            items = data.get("list") or []
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+        return list(items)
+
+    def list_all_profiles(self) -> list:
+        """Every profile, paging until a short page."""
+        out: list = []
+        page = 0
+        while True:
+            batch = self.list_profiles(page=page)
+            out.extend(batch)
+            if len(batch) < 100:
+                return out
+            page += 1
+
+    def create_profile(self, name: str, proxy_type: str = "noproxy") -> str:
+        """Create a BitBrowser profile (no proxy by default) and
+        return its new id (a UUID). The profile appears in
+        BitBrowser's own list and can be edited there by hand."""
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("A BitBrowser profile needs a name.")
+        data = self._post("/browser/update", {
+            "name": name,
+            "remark": "",
+            "proxyMethod": 2,  # custom proxy (here: none)
+            "proxyType": proxy_type,
+            "browserFingerPrint": {},  # empty = random fingerprint
+        })
+        profile_id = ""
+        if isinstance(data, dict):
+            profile_id = str(data.get("id") or "").strip()
+        if not profile_id:
+            raise BitBrowserError(
+                "BitBrowser said the profile was created but gave no id back."
+            )
+        return profile_id
+
+    def open_profile(self, profile_id: str, queue: bool = True) -> str:
+        """Open a profile; return its CDP WebSocket URL (``""`` when
+        BitBrowser gave none — usually the profile is already open:
+        close it first, then open again)."""
+        profile_id = (profile_id or "").strip()
+        if not profile_id:
+            raise ValueError("A BitBrowser profile id is needed to open it.")
+        data = self._post("/browser/open", {
+            "id": profile_id,
+            "queue": bool(queue),
+        })
+        ws = ""
+        if isinstance(data, dict):
+            ws = str(data.get("ws") or "").strip()
+        return ws
+
+    def close_profile(self, profile_id: str) -> bool:
+        """Close a profile. Returns True when BitBrowser confirmed
+        it; False when the API is unreachable or refused (best
+        effort — a profile that is already closed is not an error
+        here; the caller logs it). Never raises."""
+        profile_id = (profile_id or "").strip()
+        if not profile_id:
+            return False
+        try:
+            self._post("/browser/close", {"id": profile_id})
+            return True
+        except BitBrowserError:
+            return False
+
+
+# ----------------------------------------------------------------------
+# Config — agent settings table (db.py). Imported lazily so this
+# module stays importable without a database around.
+# ----------------------------------------------------------------------
+def _db():
+    import db
+
+    return db
+
+
+def get_backend() -> str:
+    """'chromium' (default) or 'bitbrowser'. Anything else stored
+    reads back as 'chromium' — a bad value can never strand the
+    agent on an unknown backend."""
+    value = _db().get_setting(_SETTING_BACKEND, BACKEND_CHROMIUM)
+    value = (value or "").strip().lower()
+    if value == BACKEND_BITBROWSER:
+        return BACKEND_BITBROWSER
+    return BACKEND_CHROMIUM
+
+
+def set_backend(value: str) -> None:
+    """Switch the browser backend. Takes effect on the next browser
+    launch — a running session is closed and rebuilt then, never
+    mid-job."""
+    value = (value or "").strip().lower()
+    if value not in (BACKEND_CHROMIUM, BACKEND_BITBROWSER):
+        raise ValueError(
+            "Browser backend must be 'chromium' or 'bitbrowser', "
+            f"not {value!r}."
+        )
+    _db().set_setting(_SETTING_BACKEND, value)
+
+
+def get_api_url() -> str:
+    """Local API base URL (default http://127.0.0.1:54345)."""
+    return (_db().get_setting(_SETTING_API_URL, DEFAULT_API_URL)
+            or DEFAULT_API_URL).strip()
+
+
+def set_api_url(url: str) -> None:
+    """Set the Local API base URL. Only a localhost address is
+    accepted — the agent talks to the BitBrowser on this PC only,
+    never to a remote browser."""
+    url = (url or "").strip().rstrip("/")
+    if not url.startswith(("http://127.0.0.1", "http://localhost",
+                           "https://127.0.0.1", "https://localhost")):
+        raise ValueError(
+            "The BitBrowser API address must be a localhost address "
+            f"(e.g. {DEFAULT_API_URL}), not {url!r}."
+        )
+    _db().set_setting(_SETTING_API_URL, url)
+
+
+def get_profiles() -> dict:
+    """Account -> BitBrowser profile id mapping ({} when unset).
+    A bad stored value reads back as {} — never crash on it."""
+    raw = _db().get_setting(_SETTING_PROFILES, "") or ""
+    try:
+        mapping = json.loads(raw) if raw.strip() else {}
+    except Exception:  # noqa: BLE001 - bad JSON reads back empty
+        return {}
+    if not isinstance(mapping, dict):
+        return {}
+    out = {}
+    for account, profile_id in mapping.items():
+        account = str(account or "").strip()
+        profile_id = str(profile_id or "").strip()
+        if account and profile_id:
+            out[account] = profile_id
+    return out
+
+
+def set_profiles(mapping: dict) -> None:
+    """Replace the whole account -> profile id mapping. Keys and
+    values must be non-empty strings; anything else raises."""
+    if not isinstance(mapping, dict):
+        raise ValueError("BitBrowser profiles must be an object mapping account names to profile ids.")
+    clean = {}
+    for account, profile_id in mapping.items():
+        account = str(account or "").strip()
+        profile_id = str(profile_id or "").strip()
+        if not account or not profile_id:
+            raise ValueError(
+                "BitBrowser profiles needs a non-empty account name and "
+                "profile id for every entry."
+            )
+        clean[account] = profile_id
+    _db().set_setting(_SETTING_PROFILES, json.dumps(clean))
+
+
+def profile_id_for(account: str) -> str:
+    """The BitBrowser profile id linked to an account ("" when
+    none is linked)."""
+    return get_profiles().get((account or "").strip(), "")
+
+
+def set_profile_id(account: str, profile_id: str) -> None:
+    """Link one account to a BitBrowser profile id. An empty
+    profile id unlinks the account."""
+    account = (account or "").strip()
+    if not account:
+        raise ValueError("An account name is needed to link a BitBrowser profile.")
+    mapping = get_profiles()
+    profile_id = (profile_id or "").strip()
+    if profile_id:
+        mapping[account] = profile_id
+    else:
+        mapping.pop(account, None)
+    _db().set_setting(_SETTING_PROFILES, json.dumps(mapping))
+
+
+def clear_profile_id(account: str) -> None:
+    """Unlink an account's BitBrowser profile."""
+    set_profile_id(account, "")
+
+
+def get_client(api_url: str | None = None) -> BitBrowserClient:
+    """A client for the configured Local API address."""
+    return BitBrowserClient(api_url or get_api_url())
