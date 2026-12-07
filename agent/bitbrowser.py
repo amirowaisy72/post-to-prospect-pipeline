@@ -58,6 +58,7 @@ profile ids are not secrets (they only name a local profile).
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -81,6 +82,7 @@ __all__ = [
     "set_backend",
     "set_profile_id",
     "set_profiles",
+    "sidecar_account",
 ]
 
 DEFAULT_API_URL = "http://127.0.0.1:54345"
@@ -342,9 +344,20 @@ def set_api_key(value: str | None) -> None:
         _SETTING_API_KEY, "" if value is None else str(value).strip())
 
 
+def sidecar_account() -> str:
+    """The one account this process serves when it runs as a
+    sidecar (env ``LEADHUNTER_AGENT_ACCOUNT``), "" on the hub.
+    Read fresh every call so tests can flip it with monkeypatch."""
+    return (os.environ.get("LEADHUNTER_AGENT_ACCOUNT") or "").strip()
+
+
 def get_profiles() -> dict:
     """Account -> BitBrowser profile id mapping ({} when unset).
-    A bad stored value reads back as {} — never crash on it."""
+    A bad stored value reads back as {} — never crash on it.
+    In a sidecar (``LEADHUNTER_AGENT_ACCOUNT`` set) the mapping is
+    scoped to that one account only: every BitBrowser open in this
+    process can then only ever be the sidecar's own profile, no
+    matter which code path asks."""
     raw = _db().get_setting(_SETTING_PROFILES, "") or ""
     try:
         mapping = json.loads(raw) if raw.strip() else {}
@@ -358,6 +371,9 @@ def get_profiles() -> dict:
         profile_id = str(profile_id or "").strip()
         if account and profile_id:
             out[account] = profile_id
+    own = sidecar_account()
+    if own:
+        return {own: out[own]} if own in out else {}
     return out
 
 

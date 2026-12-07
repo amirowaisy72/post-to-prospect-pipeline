@@ -7,6 +7,7 @@
  * localhost only — never in a URL.
  */
 import type { LiveChatThread } from "./leadhunter-service";
+import type { SyncAllState } from "./sourcing-client";
 import type { ChatScript } from "./types";
 
 export interface ChatAgentThread extends LiveChatThread {
@@ -726,3 +727,113 @@ export const telegramTest = (agentUrl: string, b: { token: string; chatId: strin
 
 export const telegramSend = (agentUrl: string, threadId: string) =>
   call<{ ok: boolean }>(agentUrl, "/telegram/send", jsonPost({ threadId }), 600000);
+
+// ---------------------------------------------------------------------
+// Multi-agent: Agents page (src/routes/agents.tsx)
+// One agent process per BitBrowser account — the hub on :8001 plus
+// one sidecar per mapped account. The app talks to the hub only.
+// ---------------------------------------------------------------------
+export interface AgentActivity {
+  state: string;
+  detail: string;
+  watching: boolean;
+}
+
+export interface AgentEntry {
+  accountId: string;
+  facebookName: string;
+  profileId: string;
+  port: number;
+  role: "hub" | "sidecar";
+  status: "running" | "starting" | "failed" | "stopped";
+  activity: AgentActivity;
+  browser: "alive" | "dead" | "not-started";
+  sendsToday: number;
+  lastError: string | null;
+  startedAt: string | null;
+  logFile: string;
+}
+
+export interface AgentsView {
+  multiAgent: boolean;
+  backend: "chromium" | "bitbrowser";
+  agents: AgentEntry[];
+}
+
+export interface SourcingRunAllAgent {
+  accountId: string;
+  status: "started" | "failed";
+  detail: string;
+}
+
+export interface SourcingRunAllStart {
+  runId: string;
+  startedAt: string;
+  agents: SourcingRunAllAgent[];
+}
+
+export interface SourcingRunAllProgress {
+  accountId: string;
+  syncAll: SyncAllState;
+}
+
+export interface SourcingRunAllView {
+  runId: string | null;
+  startedAt: string | null;
+  agents: SourcingRunAllAgent[];
+  progress: SourcingRunAllProgress[];
+  running: boolean;
+}
+
+/** Aggregated status of every agent (hub + sidecars). */
+export async function agentsGet(agentUrl: string): Promise<ChatResult<AgentsView>> {
+  return call(agentUrl, "/agent/agents", undefined, 15000);
+}
+
+/** Start all agents: spawn missing sidecars, stop unmapped ones.
+ * Reconcile runs in the background; the page polls for the result. */
+export async function agentsReconcile(agentUrl: string): Promise<ChatResult<AgentsView>> {
+  return call(agentUrl, "/agent/agents/reconcile", jsonPost({}), 30000);
+}
+
+/** Restart one sidecar (hub rows have no Restart button). */
+export async function agentRestart(
+  agentUrl: string,
+  accountId: string,
+): Promise<ChatResult<AgentEntry>> {
+  return call(agentUrl, `/agent/agents/${encodeURIComponent(accountId)}/restart`, jsonPost({}), 30000);
+}
+
+/** Stop one sidecar (hub rows have no Stop button). */
+export async function agentStop(
+  agentUrl: string,
+  accountId: string,
+): Promise<ChatResult<AgentEntry>> {
+  return call(agentUrl, `/agent/agents/${encodeURIComponent(accountId)}/stop`, jsonPost({}), 30000);
+}
+
+/** Run sourcing on every agent at once — the one shared activity. */
+export async function sourcingRunAll(
+  agentUrl: string,
+  limit: number,
+): Promise<ChatResult<SourcingRunAllStart>> {
+  return call(agentUrl, "/agent/sourcing/run-all", jsonPost({ limit }), 30000);
+}
+
+/** Aggregated progress of the shared sourcing run. */
+export async function sourcingRunAllStatus(agentUrl: string): Promise<ChatResult<SourcingRunAllView>> {
+  return call(agentUrl, "/agent/sourcing/run-all", undefined, 15000);
+}
+
+/** Stop the shared sourcing run on every agent. */
+export async function sourcingRunAllStop(agentUrl: string): Promise<ChatResult<SourcingRunAllView>> {
+  return call(agentUrl, "/agent/sourcing/run-all/stop", jsonPost({}), 30000);
+}
+
+/** Last ~50 lines of one sidecar's log file. */
+export async function agentLogsFor(
+  agentUrl: string,
+  accountId: string,
+): Promise<ChatResult<{ lines: string[] }>> {
+  return call(agentUrl, `/agent/agents/${encodeURIComponent(accountId)}/logs`, undefined, 8000);
+}

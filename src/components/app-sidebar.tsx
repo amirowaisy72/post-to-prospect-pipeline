@@ -6,6 +6,7 @@ import {
   Database,
   Inbox,
   LayoutDashboard,
+  Server,
   Settings,
   Users,
   UserSearch,
@@ -35,6 +36,7 @@ const workflow = [
   { title: "AI Analysis", url: "/analysis", icon: BrainCircuit },
   { title: "Inbox", url: "/inbox", icon: Inbox },
   { title: "Agent Control", url: "/agent-control", icon: Bot },
+  { title: "Agents", url: "/agents", icon: Server },
   { title: "Leads", url: "/leads", icon: UserSearch },
 ] as const;
 

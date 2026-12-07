@@ -279,6 +279,19 @@ CREATE TABLE IF NOT EXISTS settings (
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    # Multi-agent: the hub and every sidecar share this one file, so
+    # readers must never block writers (WAL) and a writer must wait
+    # for a brief lock instead of raising "database is locked"
+    # (busy_timeout). WAL persists in the file once set;
+    # busy_timeout is per-connection. Harmless for one process too.
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+    except sqlite3.Error:
+        pass
     return conn
 
 

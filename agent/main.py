@@ -42,6 +42,7 @@ import asyncio
 import os
 import threading
 import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -49,6 +50,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import ai_roles
+import agents as _agents
 import local_llm
 import audit
 import send_gate
@@ -78,6 +80,12 @@ VERSION = "0.1.0"
 _AGENT_DIR = Path(__file__).resolve().parent
 
 db.init_db(_AGENT_DIR / "leadhunter.db")
+
+
+class _WrongAgentError(ValueError):
+    """A job (or watch) was asked of the wrong agent process: the
+    account belongs to another agent. Multi-agent guard (§4) —
+    answered as a plain 409, never a crash."""
 
 
 def _startup_maintenance() -> None:
@@ -124,6 +132,13 @@ async def _lifespan(_app: FastAPI):
     context and stops Playwright, so the next launch never shows
     Chromium's "Restore pages?" popup and no zombie Chromium holds
     the profile.
+
+    Multi-agent: a sidecar starts its hub watchdog (it exits
+    itself when the hub disappears) and restores only its own
+    account's queued sends; the hub starts reconcile() in the
+    background (sidecars spawn one by one) and stops them all on
+    exit. The audit worker runs on the hub only — one judge, not
+    one per process.
     """
     try:
         _browser_mod.PAUSE_CHECK = assist.active
@@ -131,12 +146,26 @@ async def _lifespan(_app: FastAPI):
         if chat.stopped_by_owner():
             chat.request_stop()
             agent_log("chatting is stopped (you pressed Stop all chatting) - press Resume chatting in the Inbox")
-        if chat.restore_queue():  # queued first messages survive a restart / power cut
+        if _agents.multi_agent_active():
+            restored = chat.restore_queue(
+                _agents.own_account_id() if _agents.is_sidecar()
+                else _agents.hub_account_id()
+            )
+        else:
+            restored = chat.restore_queue()  # queued first messages survive a restart / power cut
+        if restored:
             _ensure_start_queue_thread()
-        audit.start(db)  # people still waiting for their audit (local AI only)
+        if not _agents.is_sidecar():
+            audit.start(db)  # people still waiting for their audit (local AI only)
+            if _agents.multi_agent_active():
+                _agents.reconcile_background("hub start")
+        else:
+            _agents.start_hub_watchdog()
     except Exception as exc:  # noqa: BLE001
         agent_log(f"restoring the send queue failed: {exc}")
     yield
+    if not _agents.is_sidecar():
+        _agents.stop_all()
     BROWSER.shutdown()
 
 
@@ -148,6 +177,151 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(_WrongAgentError)
+async def _wrong_agent_handler(_request: Request, exc: _WrongAgentError):
+    """A job for another agent's account: plain 409, never a 500."""
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+# ----------------------------------------------------------------------
+# Multi-agent account router (hub only, BitBrowser mode)
+# ----------------------------------------------------------------------
+# The app talks to the hub only (settings.agentUrl). In multi-agent
+# mode a chat/watch/status/signin request for a sidecar-owned
+# account must run on that sidecar — if the hub ran it, it would
+# open that account's BitBrowser profile from the hub process
+# while the sidecar also owns it (two drivers, one profile). The
+# router forwards those requests (method, path, query, JSON body)
+# to the owning sidecar and returns its status + body verbatim.
+# Requests with no accountId, or for the hub's own account, are
+# handled locally as today. Hub-owned endpoints (/health,
+# /sync-all, /agent/bitbrowser, /agent/agents*, /agent/sourcing/*,
+# /dashboard/*, /sources reads, /audit/*, /sheet/*, /telegram/*,
+# /ai/*) are never forwarded — they are simply not in the list.
+_ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
+    ("POST", "/chat/start"),
+    ("POST", "/chat/start-batch"),
+    ("POST", "/chat/watch"),
+    ("GET", "/chat/threads"),
+    ("GET", "/chat/messages"),
+    ("POST", "/chat/first-message"),
+    ("POST", "/chat/instructions"),
+    ("POST", "/chat/complete"),
+    ("POST", "/chat/stop"),
+    ("POST", "/chat/resume"),
+    ("POST", "/chat/cancel"),
+    ("POST", "/chat/retry"),
+    ("POST", "/chat/draft/approve"),
+    ("POST", "/chat/draft/discard"),
+    ("POST", "/chat/forget"),
+    ("POST", "/chat/friend-request"),
+    ("GET", "/chat/friend-settings"),
+    ("POST", "/chat/friend-settings"),
+    ("GET", "/chat/limits"),
+    ("POST", "/comment/start-batch"),
+    ("POST", "/comment/approve"),
+    ("POST", "/comment/reject"),
+    ("POST", "/comment/eligibility"),
+    ("POST", "/members/scan"),
+    ("GET", "/members/settings"),
+    ("POST", "/members/settings"),
+    ("POST", "/scrape"),
+    ("POST", "/sync"),
+    ("POST", "/collect-sources"),
+    ("POST", "/sources/{id}/join"),
+    ("POST", "/sources/{id}/check-status"),
+    ("GET", "/agent/status"),
+    ("POST", "/agent/session-check"),
+    ("POST", "/agent/browser-relaunch"),
+    ("POST", "/agent/reload"),
+    ("POST", "/agent/signin"),
+    ("POST", "/agent/unwatch"),
+    ("GET", "/agent/activity"),
+    ("GET", "/agent/logs"),
+    ("GET", "/jobs/{id}"),
+)
+
+
+def _route_matches(path: str, pattern: str) -> bool:
+    """Segment-wise match; a {name} segment matches any one segment."""
+    parts = [p for p in path.split("/") if p]
+    want = [p for p in pattern.split("/") if p]
+    if len(parts) != len(want):
+        return False
+    return all(w == p or (w.startswith("{") and w.endswith("}"))
+               for w, p in zip(want, parts))
+
+
+def _forward_to_sidecar(port: int, method: str, path: str, query: str,
+                        body: bytes) -> tuple[int, bytes, str]:
+    """Blocking urllib forward (runs in a thread — never on the
+    asyncio loop). Returns (status, raw body, content type)."""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    url = f"http://127.0.0.1:{port}{path}" + (f"?{query}" if query else "")
+    headers = {"Content-Type": "application/json"} if body else {}
+    req = urllib.request.Request(url, data=body or None, headers=headers,
+                                 method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=300)
+        return (int(getattr(resp, "status", 200) or 200), resp.read(),
+                resp.headers.get("Content-Type") or "application/json")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read() if hasattr(exc, "read") else b""
+        return (int(exc.code or 502), raw,
+                exc.headers.get("Content-Type") if exc.headers else "application/json")
+    except Exception as exc:  # noqa: BLE001 - plain 502, never a crash
+        return (502, _json.dumps(
+            {"detail": f"That account's agent is not answering: {exc}"}
+        ).encode("utf-8"), "application/json")
+
+
+@app.middleware("http")
+async def _account_router(request: Request, call_next):
+    """Forward account-scoped requests to the owning sidecar (§5).
+    Inert when multi-agent is off (the common case) and on
+    sidecars (their mapping is scoped to one account)."""
+    from starlette.responses import Response as _StarletteResponse
+
+    if not _agents.multi_agent_active():
+        return await call_next(request)
+    path = request.url.path
+    method = request.method.upper()
+    if not any(m == method and _route_matches(path, pat)
+               for m, pat in _ROUTER_ALLOWLIST):
+        return await call_next(request)
+    account_id = (request.query_params.get("accountId") or "").strip()
+    body = b""
+    if not account_id and method in ("POST", "PUT", "PATCH"):
+        try:
+            body = await request.body()
+            if body:
+                import json as _json
+
+                parsed = _json.loads(body.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    account_id = str(parsed.get("accountId") or "").strip()
+        except Exception:
+            account_id = ""
+    if not account_id:
+        return await call_next(request)
+    port = _agents.port_for_account(account_id)
+    if port is None:
+        return await call_next(request)
+    if not body and method in ("POST", "PUT", "PATCH"):
+        try:
+            body = await request.body()
+        except Exception:
+            body = b""
+    status, raw, content_type = await asyncio.to_thread(
+        _forward_to_sidecar, port, method, path,
+        str(request.url.query), body)
+    return _StarletteResponse(content=raw, status_code=status,
+                              media_type=content_type)
 
 _lock = threading.Lock()
 _running_job_id: str | None = None
@@ -364,10 +538,29 @@ def _run_job_thread(job_id, kind, payload):
 def _start_job(kind, payload, job_row):
     """Create the job row and start its thread (or queue it when another
     job runs). Returns (job_id, False); the second value is kept for the
-    old "busy" 409 path and is always False now."""
+    old "busy" 409 path and is always False now.
+
+    Multi-agent guard: a sidecar only ever runs jobs for its own
+    account, and the hub never runs jobs for a sidecar-owned
+    account — a job for the wrong agent is refused with a plain
+    409 (the account router forwards those requests first, so this
+    should never trigger; it is belt-and-braces)."""
     global _running_job_id
     from datetime import datetime, timezone
 
+    job_account = (job_row.get("account_id") or "").strip()
+    if job_account and _agents.is_sidecar():
+        if job_account != _agents.own_account_id():
+            raise _WrongAgentError(
+                f"This job is for account {job_account}, which belongs "
+                "to another agent."
+            )
+    elif job_account and _agents.multi_agent_active():
+        if job_account != _agents.hub_account_id():
+            raise _WrongAgentError(
+                f"This job is for account {job_account}, which is run "
+                "by its own agent — use the Agents page."
+            )
     with _lock:
         job_id = db.create_job(
             kind,
@@ -436,6 +629,16 @@ def _chat_watch_loop():
         if not chat.is_watching() or chat.stop_requested():
             return
         try:
+            # Multi-agent guard: a sidecar watches only its own
+            # account — a watch list for another account can only
+            # arrive here by mistake (the router forwards /chat/watch
+            # to the owning sidecar first).
+            if _agents.is_sidecar() and chat.watch_account_id() not in (
+                "", _agents.own_account_id()):
+                agent_log(
+                    "watch list is for another agent's account - stopping this watch")
+                chat.clear_watch()
+                return
             account = _browser_account(chat.watch_account_id())
 
             def _pass(page):
@@ -1067,7 +1270,10 @@ def _ensure_join_recheck():
 @app.post("/sync-all")
 async def sync_all_start(request: Request):
     """Scrape every joined source one by one. Body: {accountId, limit}.
-    409 while a Sync All already runs."""
+    409 while a Sync All already runs. In multi-agent mode a run for
+    a sidecar-owned account is forwarded to that sidecar (its own
+    /sync-all), so the Data Sourcing page keeps working per
+    account; the Agents page's run-all is the shared path."""
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
         body = {}
@@ -1076,6 +1282,22 @@ async def sync_all_start(request: Request):
         limit = max(1, min(int(body.get("limit") or 20), 100))
     except (TypeError, ValueError):
         limit = 20
+    if _agents.multi_agent_active():
+        port = _agents.port_for_account(account_id)
+        if port is not None:
+            status, view = await asyncio.to_thread(
+                _agents.http_json, "POST",
+                f"http://127.0.0.1:{port}/sync-all",
+                {"accountId": account_id, "limit": limit}, 15.0)
+            return JSONResponse(status_code=status, content=view)
+    status, content = _start_sync_all(account_id, limit)
+    return JSONResponse(status_code=status, content=content)
+
+
+def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
+    """Shared core of POST /sync-all (and the shared run-all's hub
+    leg): build the joined-source list for one account and start
+    the worker thread. Returns (status code, content)."""
     with db._connect() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM sources ORDER BY rowid").fetchall()]
     sources = [
@@ -1096,10 +1318,10 @@ async def sync_all_start(request: Request):
         and (not account_id or not r.get("joined_by_account_id") or r.get("joined_by_account_id") == account_id)
     ]
     if not sources:
-        return JSONResponse(status_code=400, content={"detail": "no joined sources to sync"})
+        return 400, {"detail": "no joined sources to sync"}
     with _sync_all_lock:
         if _sync_all["running"]:
-            return JSONResponse(status_code=409, content={"detail": "Sync All is already running"})
+            return 409, {"detail": "Sync All is already running"}
         _sync_all.update(
             running=True,
             stopRequested=False,
@@ -1110,7 +1332,7 @@ async def sync_all_start(request: Request):
             sources=sources,
         )
     threading.Thread(target=_sync_all_worker, args=(limit,), daemon=True).start()
-    return JSONResponse(status_code=202, content=_sync_all_view())
+    return 202, _sync_all_view()
 
 
 @app.get("/sync-all")
@@ -1154,8 +1376,23 @@ async def stop(request: Request):
 
 @app.get("/jobs")
 def list_jobs_endpoint():
+    # Multi-agent: the jobs table is shared, so a "running" job may
+    # belong to a sidecar — this process must never mark another
+    # agent's live job "failed" just because it is not its own
+    # running job. Only jobs for accounts this process serves are
+    # marked stale here (when multi-agent is off, every job, as
+    # today). Jobs with no account are left alone in multi-agent
+    # mode: they may belong to another process's recheck loop, and
+    # a stale "running" display beats failing a live job.
+    if _agents.multi_agent_active():
+        served = {_agents.own_account_id()} if _agents.is_sidecar() else {_agents.hub_account_id()}
+    else:
+        served = None  # every job is this process's business
     with _lock:
         for stale in db.list_jobs():
+            job_account = (stale.get("account_id") or "").strip()
+            if served is not None and (not job_account or job_account not in served):
+                continue
             if (
                 stale["status"] in ("running", "stop-requested")
                 and stale["id"] != _running_job_id
@@ -2274,6 +2511,8 @@ async def agent_bitbrowser_set(request: Request):
 
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
+    backend_before = _bb.get_backend()
+    profiles_before = _bb.get_profiles()
     try:
         if body.get("backend") is not None:
             _bb.set_backend(body.get("backend"))
@@ -2296,7 +2535,262 @@ async def agent_bitbrowser_set(request: Request):
             _bb.set_profiles(clean)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+    # A backend switch or a mapping change reshapes the agent set:
+    # back to Chromium stops every sidecar; BitBrowser with 2+
+    # mapped accounts reconciles (spawns the missing sidecars) in
+    # the background — never inside this request.
+    if _bb.get_backend() != backend_before or _bb.get_profiles() != profiles_before:
+        if _bb.get_backend() == _bb.BACKEND_CHROMIUM:
+            threading.Thread(target=_agents.stop_all, daemon=True).start()
+        elif _agents.multi_agent_active():
+            _agents.reconcile_background("bitbrowser settings changed")
     return _bitbrowser_view()
+
+
+@app.get("/agent/self")
+def agent_self_endpoint():
+    """Who this process is: hub or sidecar, which account it serves,
+    which port it listens on, its pid. The hub uses it to adopt
+    already-running sidecars instead of respawning them."""
+    if _agents.is_sidecar():
+        account_id = _agents.own_account_id()
+    elif _agents.multi_agent_active():
+        account_id = _agents.hub_account_id()
+    else:
+        account_id = ""
+    return {
+        "role": _agents.role(),
+        "accountId": account_id,
+        "port": _agents.own_port(),
+        "pid": os.getpid(),
+    }
+
+
+# ----------------------------------------------------------------------
+# Multi-agent hub endpoints (Agents page + shared sourcing)
+# ----------------------------------------------------------------------
+# The shared sourcing run record: which agents a run-all started,
+# and whether each one started or failed. The live progress comes
+# from each agent's own GET /sync-all (see below).
+_sourcing_run_all: dict = {"runId": None, "startedAt": None, "agents": []}
+_sourcing_run_all_lock = threading.Lock()
+
+
+def _require_hub():
+    """Sidecars do not serve the hub endpoints — the app asks the
+    hub only. Returns a 404 response, or None when this is the hub."""
+    if _agents.is_sidecar():
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "This agent is a sidecar — ask the hub (port 8001)."},
+        )
+    return None
+
+
+@app.get("/agent/agents")
+def agents_list_endpoint():
+    """Aggregated Agents view: one entry per agent (hub + sidecars)
+    — account, profile, port, status (running / starting / failed /
+    stopped), what it is doing now, browser state, sends today, last
+    error. Each agent is probed live; a dead probe reads 'failed'
+    with the reason. When multi-agent is off, the hub alone."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    return _agents.agents_view()
+
+
+@app.post("/agent/agents/reconcile")
+def agents_reconcile_endpoint():
+    """Start all agents: spawn the missing sidecars, stop the
+    unmapped ones. Reconcile can take ~20 s per sidecar, so it runs
+    in the background and this call returns the current view at
+    once — the Agents page polls every 10 s and watches the
+    statuses turn to 'running'."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    _agents.reconcile_background("agents page")
+    return _agents.agents_view()
+
+
+@app.post("/agent/agents/{account_id}/restart")
+def agents_restart_endpoint(account_id: str):
+    """Restart one sidecar (stop, then start it again). The hub
+    itself cannot be restarted this way — restarting the hub
+    process would drop the HTTP call."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if (account_id or "").strip() == _agents.hub_account_id():
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "The hub itself cannot be restarted from here — restart run-agent.bat."},
+        )
+    return _agents.restart(account_id)
+
+
+@app.post("/agent/agents/{account_id}/stop")
+def agents_stop_endpoint(account_id: str):
+    """Stop one sidecar. It stays 'stopped' until Start all agents
+    (or a restart) brings it back."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if (account_id or "").strip() == _agents.hub_account_id():
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "The hub itself cannot be stopped from here."},
+        )
+    return _agents.stop(account_id)
+
+
+@app.get("/agent/agents/{account_id}/logs")
+def agents_logs_endpoint(account_id: str):
+    """Last ~50 lines of one sidecar's log file. The hub's own logs
+    come from GET /agent/logs as today."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    account_id = (account_id or "").strip()
+    if account_id == _agents.hub_account_id() or not _agents.multi_agent_active():
+        with _LOG_LOCK:
+            return {"lines": list(_LOG_LINES)}
+    log_path = _agents._log_path(account_id)
+    if not log_path.exists():
+        return {"lines": []}
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception as exc:  # noqa: BLE001 - unreadable log, not a crash
+        return JSONResponse(status_code=502, content={"detail": f"Could not read the agent log: {exc}"})
+    return {"lines": lines[-50:]}
+
+
+@app.post("/agent/sourcing/run-all")
+async def sourcing_run_all_start(request: Request):
+    """Shared sourcing — the ONE common activity. Runs sourcing on
+    every agent at once, from this one place: the hub's own account
+    runs here, each sidecar runs on its own port. Body {limit}
+    (default 20, same bounds as /sync-all). Every agent is
+    fire-and-forget (202 each); a failure is recorded per agent
+    and never aborts the others. Chatting and AI analysis are NOT
+    fanned out — they stay per-account. When multi-agent is off,
+    this behaves exactly like today's POST /sync-all."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    body = await request.json() if request.headers.get("content-length") else {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        limit = max(1, min(int(body.get("limit") or 20), 100))
+    except (TypeError, ValueError):
+        limit = 20
+    run_id = uuid.uuid4().hex
+    started_at = datetime.now(timezone.utc).isoformat()
+    if not _agents.multi_agent_active():
+        status, content = _start_sync_all("", limit)
+        results = [{
+            "accountId": _agents.hub_account_id(),
+            "status": "started" if status == 202 else "failed",
+            "detail": "" if status == 202 else (content.get("detail") or ""),
+        }]
+        with _sourcing_run_all_lock:
+            _sourcing_run_all.update(runId=run_id, startedAt=started_at, agents=results)
+        return JSONResponse(status_code=status, content={
+            "runId": run_id, "startedAt": started_at, "agents": results})
+    results = []
+    hub_account = _agents.hub_account_id()
+    status, content = _start_sync_all(hub_account, limit)
+    results.append({
+        "accountId": hub_account,
+        "status": "started" if status == 202 else "failed",
+        "detail": "" if status == 202 else (content.get("detail") or ""),
+    })
+    for account_id in _agents.sidecar_accounts():
+        port = _agents.port_for_account(account_id)
+        if port is None:
+            results.append({"accountId": account_id, "status": "failed",
+                            "detail": "No agent is running for this account."})
+            continue
+        try:
+            fstatus, _view = await asyncio.to_thread(
+                _agents.http_json, "POST",
+                f"http://127.0.0.1:{port}/sync-all",
+                {"accountId": account_id, "limit": limit}, 15.0)
+        except Exception as exc:  # noqa: BLE001 - per-agent failure, not a crash
+            results.append({"accountId": account_id, "status": "failed",
+                            "detail": f"That account's agent is not answering: {exc}"})
+            continue
+        if fstatus == 202:
+            results.append({"accountId": account_id, "status": "started", "detail": ""})
+        else:
+            results.append({"accountId": account_id, "status": "failed",
+                            "detail": str((_view or {}).get("detail") or f"Agent answered {fstatus}")})
+    with _sourcing_run_all_lock:
+        _sourcing_run_all.update(runId=run_id, startedAt=started_at, agents=results)
+    return {"runId": run_id, "startedAt": started_at, "agents": results}
+
+
+@app.get("/agent/sourcing/run-all")
+def sourcing_run_all_status():
+    """Aggregated run-all progress: per agent, its own /sync-all
+    view (running, completed/total, per-source status). 'running'
+    is true while any agent's sync-all runs."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    with _sourcing_run_all_lock:
+        run = {k: v for k, v in _sourcing_run_all.items()}
+        run["agents"] = [dict(a) for a in _sourcing_run_all["agents"]]
+    progress = []
+    running = False
+    if not _agents.multi_agent_active():
+        view = _sync_all_view()
+        progress.append({"accountId": _agents.hub_account_id(), "syncAll": view})
+        running = bool(view.get("running"))
+    else:
+        view = _sync_all_view()
+        progress.append({"accountId": _agents.hub_account_id(), "syncAll": view})
+        running = bool(view.get("running"))
+        for account_id in _agents.sidecar_accounts():
+            port = _agents.port_for_account(account_id)
+            entry_view: dict = {"running": False, "completed": 0, "total": 0,
+                                "sources": [], "index": 0}
+            if port is not None:
+                try:
+                    _s, fetched = _agents.http_json(
+                        "GET", f"http://127.0.0.1:{port}/sync-all", timeout=3.0)
+                    if isinstance(fetched, dict) and fetched:
+                        entry_view = fetched
+                except Exception:
+                    pass
+            progress.append({"accountId": account_id, "syncAll": entry_view})
+            running = running or bool(entry_view.get("running"))
+    run["progress"] = progress
+    run["running"] = running
+    return run
+
+
+@app.post("/agent/sourcing/run-all/stop")
+async def sourcing_run_all_stop():
+    """Stop the shared sourcing run on every agent (hub + sidecars)."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    _sync_all_stop()
+    if _agents.multi_agent_active():
+        for account_id in _agents.sidecar_accounts():
+            port = _agents.port_for_account(account_id)
+            if port is None:
+                continue
+            try:
+                await asyncio.to_thread(
+                    _agents.http_json, "POST",
+                    f"http://127.0.0.1:{port}/sync-all/stop", {}, 5.0)
+            except Exception:
+                pass
+    return sourcing_run_all_status()
 
 
 @app.post("/agent/session-check")

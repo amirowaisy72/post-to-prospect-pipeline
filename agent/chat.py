@@ -809,16 +809,27 @@ def queue_done(thread_id: str) -> None:
         pass
 
 
-def restore_queue() -> int:
+def restore_queue(account_id: str | None = None) -> int:
     """After a restart / power cut: put the saved queued sends back.
     Every restored item is checked for an already-sent copy first
-    (checkSent), so nothing is ever typed twice."""
+    (checkSent), so nothing is ever typed twice. ``account_id``
+    (multi-agent only) restores just that account's sends: each
+    agent process restores its own queue, so the hub never
+    re-enqueues a sidecar account's sends and drives its profile
+    itself. None restores everything, as before."""
     n = 0
     if stopped_by_owner():
         return 0  # nothing is sent while chatting is stopped
     for row in db.queue_list():
         payload = dict(row["payload"])
         thread_id = payload.get("threadId") or row["thread_id"]
+        if account_id is not None:
+            owner = (payload.get("accountId") or "").strip()
+            if not owner:
+                t0 = db.get_chat_thread(thread_id)
+                owner = (t0 or {}).get("account_id") or ""
+            if owner != account_id:
+                continue
         t = db.get_chat_thread(thread_id)
         if thread_forgotten(thread_id) or (t and t.get("status") in ("active", "done", "completed")):
             queue_done(thread_id)
