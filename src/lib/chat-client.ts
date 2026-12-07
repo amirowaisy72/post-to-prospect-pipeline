@@ -471,11 +471,17 @@ export interface BitbrowserProfileFound {
 export interface BitbrowserView {
   backend: "chromium" | "bitbrowser";
   apiUrl: string;
+  /** True when a Local API token is stored (the token itself is
+   * never sent to the UI). */
+  apiKeyConfigured: boolean;
   profiles: Record<string, string>;
   available: boolean;
   availableError: string | null;
   profileCount: number;
   profilesFound: BitbrowserProfileFound[];
+  /** Why the profile list could not be read, when it failed —
+   * null when the list loaded fine (even when it is empty). */
+  listError: string | null;
 }
 
 export async function bitbrowserGet(agentUrl: string): Promise<ChatResult<BitbrowserView>> {
@@ -483,11 +489,19 @@ export async function bitbrowserGet(agentUrl: string): Promise<ChatResult<Bitbro
 }
 
 /** Save BitBrowser setup. `profiles` replaces the whole mapping;
- * an empty profile id unlinks that account. A backend switch takes
- * effect on the next browser launch, never mid-job. */
+ * an empty profile id unlinks that account. `apiKey` is optional:
+ * a non-empty value replaces the stored Local API token, an empty
+ * string clears it, and leaving it out keeps the stored token.
+ * A backend switch takes effect on the next browser launch, never
+ * mid-job. */
 export async function bitbrowserSave(
   agentUrl: string,
-  body: { backend: "chromium" | "bitbrowser"; apiUrl: string; profiles: Record<string, string> },
+  body: {
+    backend: "chromium" | "bitbrowser";
+    apiUrl: string;
+    profiles: Record<string, string>;
+    apiKey?: string;
+  },
 ): Promise<ChatResult<BitbrowserView>> {
   return call(
     agentUrl,

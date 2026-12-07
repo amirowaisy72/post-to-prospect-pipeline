@@ -47,6 +47,7 @@ def temp_db(tmp_path):
     db.init_db(tmp_path / "test_bitbrowser.db")
     yield
     bitbrowser.set_backend(BACKEND_CHROMIUM)
+    bitbrowser.set_api_key("")
     bitbrowser.set_profiles({})
 
 
@@ -69,6 +70,7 @@ class _FakeOpener:
     def __init__(self, routes):
         self.routes = routes
         self.calls = []
+        self.headers = []
 
     def __call__(self, req, timeout=None):
         from urllib.parse import urlparse
@@ -76,6 +78,7 @@ class _FakeOpener:
         path = urlparse(req.full_url).path
         payload = json.loads(req.data.decode("utf-8")) if req.data else {}
         self.calls.append((path, payload))
+        self.headers.append(dict(req.header_items()))
         route = self.routes.get(path, {"success": True, "data": {}})
         if isinstance(route, Exception):
             raise route
@@ -108,6 +111,31 @@ def test_list_profiles_returns_data_list():
     assert BitBrowserClient(opener=opener).list_profiles() == [
         {"id": PROFILE_A, "name": "acc-1"}]
     assert opener.calls[0] == ("/browser/list", {"page": 0, "pageSize": 100})
+
+
+def test_client_sends_api_key_header_when_configured():
+    opener = _FakeOpener({"/health": b""})
+    assert BitBrowserClient(api_key="tok-123", opener=opener).health() is True
+    sent = {k.lower(): v for k, v in opener.headers[0].items()}
+    assert sent.get("x-api-key") == "tok-123"
+
+
+def test_client_omits_api_key_header_when_not_configured():
+    opener = _FakeOpener({"/health": b""})
+    assert BitBrowserClient(opener=opener).health() is True
+    sent = {k.lower(): v for k, v in opener.headers[0].items()}
+    assert "x-api-key" not in sent
+
+
+def test_api_key_setting_round_trip():
+    assert bitbrowser.get_api_key() == ""
+    bitbrowser.set_api_key("  tok-123  ")
+    assert bitbrowser.get_api_key() == "tok-123"
+    # An empty value clears the stored token.
+    bitbrowser.set_api_key("")
+    assert bitbrowser.get_api_key() == ""
+    bitbrowser.set_api_key(None)
+    assert bitbrowser.get_api_key() == ""
 
 
 def test_list_all_profiles_pages_until_short_page():
@@ -501,6 +529,36 @@ class TestBitBrowserEndpoints:
             {"id": PROFILE_B, "name": "acc-2"},
         ]
 
+    def test_get_returns_list_error_when_list_fails(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        # The API answers (health OK) but refuses the profile list —
+        # e.g. BitBrowser's Local API token is missing. The view
+        # must say so plainly instead of silently reporting 0.
+        opener = _FakeOpener({
+            "/health": b"",
+            "/browser/list": {"success": False, "data": None,
+                              "msg": "unauthorized"},
+        })
+        monkeypatch.setattr(
+            bitbrowser, "get_client",
+            lambda api_url=None: BitBrowserClient(opener=opener),
+        )
+        client = TestClient(main.app)
+        resp = client.get("/agent/bitbrowser")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["available"] is True
+        assert body["profileCount"] == 0
+        assert body["profilesFound"] == []
+        assert body["listError"] is not None
+        assert "unauthorized" in body["listError"]
+        assert body["apiKeyConfigured"] is False
+
     def test_post_sets_backend_profiles_and_validates(self):
         pytest.importorskip("fastapi")
         pytest.importorskip("httpx")
@@ -532,3 +590,29 @@ class TestBitBrowserEndpoints:
         ).status_code == 400
         assert client.post("/agent/bitbrowser",
                            json={"profiles": ["acc-1"]}).status_code == 400
+
+    def test_post_sets_and_clears_api_key(self):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        client = TestClient(main.app)
+        # A non-empty apiKey replaces the stored token; the token
+        # itself is never returned, only whether one is configured.
+        resp = client.post("/agent/bitbrowser", json={"apiKey": "tok-123"})
+        assert resp.status_code == 200
+        assert resp.json()["apiKeyConfigured"] is True
+        assert bitbrowser.get_api_key() == "tok-123"
+        assert "tok-123" not in resp.text
+        # Absent leaves it unchanged.
+        resp = client.post("/agent/bitbrowser", json={"backend": "chromium"})
+        assert resp.status_code == 200
+        assert resp.json()["apiKeyConfigured"] is True
+        assert bitbrowser.get_api_key() == "tok-123"
+        # An explicitly empty apiKey clears it.
+        resp = client.post("/agent/bitbrowser", json={"apiKey": ""})
+        assert resp.status_code == 200
+        assert resp.json()["apiKeyConfigured"] is False
+        assert bitbrowser.get_api_key() == ""

@@ -134,6 +134,10 @@ function AgentControl() {
   const [bbError, setBbError] = useState<string | null>(null);
   const [bbBackend, setBbBackend] = useState<"chromium" | "bitbrowser">("chromium");
   const [bbApiUrl, setBbApiUrl] = useState("http://127.0.0.1:54345");
+  // The Local API token is never returned by the agent, so this
+  // field always starts empty: a saved token shows as a hint
+  // (see the placeholder), and typing here replaces it on save.
+  const [bbApiKey, setBbApiKey] = useState("");
   const [bbProfileIds, setBbProfileIds] = useState<Record<string, string>>({});
   const [bbNote, setBbNote] = useState<string | null>(null);
 
@@ -210,9 +214,13 @@ function AgentControl() {
         backend: bbBackend,
         apiUrl: bbApiUrl.trim() || "http://127.0.0.1:54345",
         profiles,
+        // Only send the token when the user typed one — an empty
+        // field leaves the stored token unchanged.
+        ...(bbApiKey.trim() ? { apiKey: bbApiKey.trim() } : {}),
       });
       if (r.ok) {
         applyBbView(r.value);
+        setBbApiKey("");
         setBbNote(
           r.value.backend === "bitbrowser"
             ? "Saved — BitBrowser mode. It takes effect the next time the browser launches; a running session is not interrupted."
@@ -230,7 +238,10 @@ function AgentControl() {
         setBbView(r.value);
         setBbNote(
           r.value.available
-            ? `Connected — BitBrowser answered and knows ${r.value.profileCount} profile${r.value.profileCount === 1 ? "" : "s"}.`
+            ? `Connected — BitBrowser answered and knows ${r.value.profileCount} profile${r.value.profileCount === 1 ? "" : "s"}.` +
+                (r.value.profileCount === 0 && r.value.listError
+                  ? ` But the profile list could not be read: ${r.value.listError}`
+                  : "")
             : (r.value.availableError ?? "BitBrowser did not answer."),
         );
       } else {
@@ -542,6 +553,28 @@ function AgentControl() {
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <Label htmlFor="bb-api-key">{tr("Local API token")}</Label>
+                <Input
+                  id="bb-api-key"
+                  type="password"
+                  value={bbApiKey}
+                  onChange={(e) => setBbApiKey(e.target.value)}
+                  placeholder={
+                    bbView.apiKeyConfigured
+                      ? tr("Token saved — leave empty to keep it")
+                      : tr("Paste the Local API token here")
+                  }
+                  className="font-mono text-sm"
+                  autoComplete="off"
+                />
+                <p className="text-xs text-muted-foreground">
+                  {tr(
+                    "Only needed if BitBrowser asks for it: in BitBrowser go to Settings → Browser Settings → Local API, turn on Enable Authentication Control, copy the token and paste it here. The token is stored only on this PC in the agent settings and is never sent anywhere else.",
+                  )}
+                </p>
+              </div>
+
               <div className="space-y-2">
                 <p className="text-sm font-medium text-foreground">
                   {tr("Facebook accounts → BitBrowser profiles")}
@@ -612,6 +645,12 @@ function AgentControl() {
               )}
               {!bbView.available && bbView.availableError && (
                 <p className="text-sm text-destructive">{bbView.availableError}</p>
+              )}
+              {bbView.available && bbView.profileCount === 0 && bbView.listError && (
+                <p className="text-sm text-destructive">
+                  {tr("BitBrowser answered, but its profile list could not be read:")}{" "}
+                  {bbView.listError}
+                </p>
               )}
               {bbNote && <p className="text-sm text-muted-foreground">{bbNote}</p>}
             </>

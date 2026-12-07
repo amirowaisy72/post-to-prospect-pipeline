@@ -106,8 +106,10 @@ const jsonResponse = (body: unknown, status = 200) =>
     headers: { "Content-Type": "application/json" },
   });
 
-/** Agent up; session-check outcome is the caller's choice. */
-const agentUpFetch = (sessionState = "ok") =>
+/** Agent up; session-check outcome is the caller's choice.
+ * `bitbrowserView` overrides fields of the mocked
+ * /agent/bitbrowser response. */
+const agentUpFetch = (sessionState = "ok", bitbrowserView: Record<string, unknown> = {}) =>
   vi.fn(async (url: string) => {
     if (String(url).endsWith("/health")) {
       return jsonResponse({ chat: { watching: true, threads: 1 } });
@@ -161,11 +163,14 @@ const agentUpFetch = (sessionState = "ok") =>
       return jsonResponse({
         backend: "chromium",
         apiUrl: "http://127.0.0.1:54345",
+        apiKeyConfigured: false,
         profiles: {},
         available: true,
         availableError: null,
         profileCount: 1,
         profilesFound: [{ id: "11111111-1111-1111-1111-111111111111", name: "acc-1" }],
+        listError: null,
+        ...bitbrowserView,
       });
     }
     return jsonResponse({}, 404);
@@ -333,5 +338,43 @@ describe("Agent Control page", () => {
       });
     });
     expect(await screen.findByText(/Saved — back to the agent's own Chrome/)).toBeInTheDocument();
+  });
+
+  it("sends the Local API token with the settings when one is typed", async () => {
+    const fetchMock = agentUpFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await renderAt("/agent-control");
+
+    const tokenInput = await screen.findByLabelText(/Local API token/);
+    expect(tokenInput).toBeInTheDocument();
+    fireEvent.change(tokenInput, { target: { value: "tok-123" } });
+    fireEvent.click(await screen.findByRole("button", { name: /Save BitBrowser settings/ }));
+
+    await waitFor(() => {
+      const save = fetchMock.mock.calls.find((call) => {
+        const [url, init] = call as unknown as [string, RequestInit | undefined];
+        return String(url).endsWith("/agent/bitbrowser") && init?.method === "POST";
+      });
+      expect(save).toBeDefined();
+      const init = (save as unknown as [string, RequestInit | undefined])[1];
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      expect(body.apiKey).toBe("tok-123");
+    });
+  });
+
+  it("shows the list error plainly when BitBrowser answers but its profile list fails", async () => {
+    const fetchMock = agentUpFetch("ok", {
+      profileCount: 0,
+      profilesFound: [],
+      listError: "BitBrowser refused /browser/list: unauthorized",
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await renderAt("/agent-control");
+
+    expect(await screen.findByText(/Connected · 0 profiles found/)).toBeInTheDocument();
+    expect(await screen.findByText(/profile list could not be read/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/BitBrowser refused \/browser\/list: unauthorized/),
+    ).toBeInTheDocument();
   });
 });

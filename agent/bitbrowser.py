@@ -44,6 +44,11 @@ Local API (verified against BitBrowser's docs, Dec 2026)
 - ``POST /browser/list`` — ``{"page": 0-based, "pageSize": <=100}``
   returns ``data.list`` (each item has ``id`` and ``name``).
 - ``POST /health`` — empty body means the Local API is up.
+- BitBrowser 7.1.5+ can turn on "Enable Authentication Control"
+  (Settings -> Browser Settings -> Local API): then every call
+  must carry the token as an ``x-api-key`` header or the API
+  refuses it. The token lives in the agent settings
+  (``bitbrowser.apiKey``) and is sent only to this localhost API.
 
 This module uses only the standard library (``urllib``) so the
 agent gains no new dependency. Nothing here stores a credential:
@@ -65,11 +70,13 @@ __all__ = [
     "BitBrowserClient",
     "BitBrowserError",
     "clear_profile_id",
+    "get_api_key",
     "get_api_url",
     "get_backend",
     "get_client",
     "get_profiles",
     "profile_id_for",
+    "set_api_key",
     "set_api_url",
     "set_backend",
     "set_profile_id",
@@ -93,6 +100,7 @@ _REQUEST_TIMEOUT = 10.0
 # Settings keys (agent settings table, see db.py).
 _SETTING_BACKEND = "browser.backend"
 _SETTING_API_URL = "bitbrowser.apiUrl"
+_SETTING_API_KEY = "bitbrowser.apiKey"
 _SETTING_PROFILES = "bitbrowser.profiles"
 
 
@@ -120,10 +128,15 @@ class BitBrowserClient:
 
     def __init__(self, api_url: str = DEFAULT_API_URL,
                  opener: Callable[..., Any] | None = None,
-                 timeout: float = _REQUEST_TIMEOUT) -> None:
+                 timeout: float = _REQUEST_TIMEOUT,
+                 api_key: str | None = None) -> None:
         self.api_url = (api_url or DEFAULT_API_URL).rstrip("/")
         self._opener = opener or urllib.request.urlopen
         self._timeout = timeout
+        # Local API token, when BitBrowser's "Enable Authentication
+        # Control" is on (BitBrowser 7.1.5+): every call carries it
+        # as an x-api-key header. Never logged or returned anywhere.
+        self.api_key = (api_key or "").strip()
 
     # ------------------------------------------------------------------
     def _post(self, path: str, payload: dict) -> Any:
@@ -131,10 +144,13 @@ class BitBrowserClient:
         empty-body success, e.g. /health). Raises BitBrowserError
         with a plain message on any failure."""
         url = self.api_url + path
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -310,6 +326,22 @@ def set_api_url(url: str) -> None:
     _db().set_setting(_SETTING_API_URL, url)
 
 
+def get_api_key() -> str:
+    """The stored Local API token ("" when none is set). The token
+    itself is never logged or returned to the UI — only whether
+    one is configured (see _bitbrowser_view in main.py)."""
+    return (_db().get_setting(_SETTING_API_KEY, "") or "").strip()
+
+
+def set_api_key(value: str | None) -> None:
+    """Store the Local API token; an empty value (or None) clears
+    it. Needed only when BitBrowser's "Enable Authentication
+    Control" is on (BitBrowser 7.1.5+, Settings -> Browser
+    Settings -> Local API)."""
+    _db().set_setting(
+        _SETTING_API_KEY, "" if value is None else str(value).strip())
+
+
 def get_profiles() -> dict:
     """Account -> BitBrowser profile id mapping ({} when unset).
     A bad stored value reads back as {} — never crash on it."""
@@ -374,5 +406,7 @@ def clear_profile_id(account: str) -> None:
 
 
 def get_client(api_url: str | None = None) -> BitBrowserClient:
-    """A client for the configured Local API address."""
-    return BitBrowserClient(api_url or get_api_url())
+    """A client for the configured Local API address, carrying the
+    stored Local API token when one is set."""
+    return BitBrowserClient(api_url or get_api_url(),
+                            api_key=get_api_key())

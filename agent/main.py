@@ -2213,8 +2213,12 @@ def _bitbrowser_view() -> dict:
     available = _bb.get_client(api_url).health()
     # Profiles BitBrowser itself knows about, so the UI can show how
     # many there are (and their names) and the user can copy the right
-    # id into the mapping below. A failed list is not a crash.
+    # id into the mapping below. A failed list is not a crash — but
+    # the reason is returned as listError, so the UI can tell a
+    # refused list (e.g. BitBrowser's Local API token is missing)
+    # apart from a genuinely empty one.
     found: list[dict] = []
+    list_error: str | None = None
     if available:
         try:
             found = [
@@ -2222,11 +2226,13 @@ def _bitbrowser_view() -> dict:
                 for p in _bb.get_client(api_url).list_all_profiles()
                 if isinstance(p, dict) and p.get("id")
             ]
-        except Exception:  # noqa: BLE001 - a failed list is not a crash
+        except Exception as exc:  # noqa: BLE001 - a failed list is not a crash
             found = []
+            list_error = str(exc)
     return {
         "backend": _bb.get_backend(),
         "apiUrl": api_url,
+        "apiKeyConfigured": bool(_bb.get_api_key()),
         "profiles": _bb.get_profiles(),
         "available": available,
         "availableError": (
@@ -2238,6 +2244,7 @@ def _bitbrowser_view() -> dict:
         ),
         "profileCount": len(found),
         "profilesFound": found,
+        "listError": list_error,
     }
 
 
@@ -2252,12 +2259,17 @@ def agent_bitbrowser_get():
 @app.post("/agent/bitbrowser")
 async def agent_bitbrowser_set(request: Request):
     """Set BitBrowser config. Body: {"backend": "chromium" |
-    "bitbrowser", "apiUrl": "http://127.0.0.1:54345", "profiles":
-    {"accountId": "bitbrowser-profile-id", ...}} — every field is
-    optional; "profiles" replaces the whole mapping, and a null or
-    empty profile id unlinks that account. A backend switch takes
-    effect on the next browser launch (a running session is closed
-    and rebuilt then, never mid-job)."""
+    "bitbrowser", "apiUrl": "http://127.0.0.1:54345", "apiKey":
+    "<local api token>", "profiles": {"accountId":
+    "bitbrowser-profile-id", ...}} — every field is optional;
+    "profiles" replaces the whole mapping, and a null or empty
+    profile id unlinks that account. "apiKey": a non-empty string
+    replaces the stored Local API token, an empty string clears
+    it, and an absent field leaves it unchanged. The token is
+    never returned by GET /agent/bitbrowser — only whether one
+    is configured. A backend switch takes effect on the next
+    browser launch (a running session is closed and rebuilt
+    then, never mid-job)."""
     import bitbrowser as _bb
 
     body = await request.json() if request.headers.get("content-length") else {}
@@ -2267,6 +2279,8 @@ async def agent_bitbrowser_set(request: Request):
             _bb.set_backend(body.get("backend"))
         if body.get("apiUrl") is not None:
             _bb.set_api_url(body.get("apiUrl"))
+        if body.get("apiKey") is not None:
+            _bb.set_api_key(body.get("apiKey"))
         if body.get("profiles") is not None:
             raw = body.get("profiles")
             if not isinstance(raw, dict):
