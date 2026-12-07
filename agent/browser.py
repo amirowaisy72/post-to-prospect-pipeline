@@ -31,6 +31,17 @@ account first, so the visible window always appears (the old app
 reused a headless context as-is, which would have hidden the
 sign-in window). The session lives in the profile dir, so closing
 the context loses nothing.
+
+BitBrowser backend (optional, see ``bitbrowser.py``): when the
+agent setting ``browser.backend`` is ``"bitbrowser"``, sessions
+come from BitBrowser profiles instead — the manager opens the
+account's linked BitBrowser profile through BitBrowser's Local
+API and connects to it with ``chromium.connect_over_cdp(ws)``.
+Only ONE BitBrowser profile is open at a time (the owner's PC
+has 15.9 GB RAM): opening another account's profile closes the
+current one first. Sign-in is still by hand, in the BitBrowser
+window. A backend switch never happens mid-job — a session whose
+backend no longer matches is closed and rebuilt on next use.
 """
 
 from __future__ import annotations
@@ -194,6 +205,19 @@ def _is_profile_in_use_error(exc: BaseException) -> bool:
             or ("profile" in msg and "in use" in msg))
 
 
+def _browser_backend() -> str:
+    """'chromium' or 'bitbrowser' — from the agent settings (see
+    ``bitbrowser.py``). Any failure reading the setting reads back
+    as 'chromium', so a broken setting can never strand the agent
+    without a browser."""
+    try:
+        import bitbrowser as _bb
+
+        return _bb.get_backend()
+    except Exception:
+        return "chromium"
+
+
 class PriorityExecutor:
     """ONE worker thread running submitted callables by priority
     (lower first, FIFO inside a priority). Same submit / shutdown
@@ -292,14 +316,18 @@ class BrowserManager:
     they submit work to the executor and block for the result.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, bitbrowser_client: Any = None) -> None:
         self._executor = PriorityExecutor("leadhunter-browser")
         self._lock = threading.Lock()
         # Browser-thread-only state (never touched outside the executor):
-        #   account_name -> {"context", "page", "headed", "alive"}
+        #   account_name -> {"context", "page", "headed", "alive",
+        #                    "backend", ...}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._playwright: Any = None
         self._closed = False
+        # Optional injected BitBrowser client (tests pass a fake;
+        # production builds one lazily from the agent settings).
+        self._bitbrowser_client = bitbrowser_client
 
     # ------------------------------------------------------------------
     # Internal helpers — these run ONLY on the browser thread.
@@ -341,22 +369,38 @@ class BrowserManager:
     def _ensure_session(self, account_name: str, headed: bool) -> dict[str, Any]:
         """Return the live session dict for an account, creating it if needed.
 
-        Creates a persistent Chromium context rooted at the account's
-        profile dir. An already-running context is reused as-is (its
-        headed/headless mode cannot change after launch). A dead
-        browser connection is detected first and rebuilt — never
-        silently reused.
+        Chromium backend (default): creates a persistent Chromium
+        context rooted at the account's profile dir. An
+        already-running context is reused as-is (its headed/headless
+        mode cannot change after launch). A dead browser connection
+        is detected first and rebuilt — never silently reused.
+
+        BitBrowser backend (setting ``browser.backend``): the
+        session comes from the account's linked BitBrowser profile
+        instead (see ``_ensure_bitbrowser_session``). A session
+        whose backend no longer matches the setting is closed and
+        rebuilt — a backend switch never happens mid-job, and the
+        agent never silently falls back to the other backend.
         """
+        backend = _browser_backend()
         session = self._sessions.get(account_name)
         if session is not None:
-            try:
-                page = session.get("page")
-                if page is not None and self._browser_is_alive(page):
-                    return session
-            except Exception:
-                pass  # fall through and rebuild the session below
-            _log("Browser page is dead — relaunching")
-            self._close_session_locked(account_name)
+            if session.get("backend", "chromium") != backend:
+                _log("Browser backend changed — closing the old session")
+                self._close_session_locked(account_name)
+                session = None
+            else:
+                try:
+                    page = session.get("page")
+                    if page is not None and self._browser_is_alive(page):
+                        return session
+                except Exception:
+                    pass  # fall through and rebuild the session below
+                _log("Browser page is dead — relaunching")
+                self._close_session_locked(account_name)
+
+        if backend == "bitbrowser":
+            return self._ensure_bitbrowser_session(account_name)
 
         playwright = self._get_playwright()
         pdir = profile_dir(account_name)
@@ -382,14 +426,90 @@ class BrowserManager:
         _restore_cookies(account_name, context)
         page = context.pages[0] if context.pages else context.new_page()
         session = {"context": context, "page": page, "headed": headed,
-                   "alive": True, "cookies_saved_at": 0.0}
+                   "alive": True, "cookies_saved_at": 0.0,
+                   "backend": "chromium"}
+        self._sessions[account_name] = session
+        return session
+
+    def _ensure_bitbrowser_session(self, account_name: str) -> dict[str, Any]:
+        """Return the live session dict for an account from its
+        linked BitBrowser profile.
+
+        Opens the profile through BitBrowser's Local API and
+        connects to it with ``chromium.connect_over_cdp(ws)`` — the
+        agent never launches its own Chromium in this mode. The
+        profile's window is always visible (BitBrowser profiles
+        open headed), so ``headed`` is ignored here. The profile's
+        cookies live in BitBrowser itself: nothing is saved to or
+        restored from ``agent/profiles`` in this mode.
+        """
+        import bitbrowser as _bb
+
+        # Only one BitBrowser profile stays open at a time (PC RAM):
+        # opening another account's profile closes the current one
+        # first — sequential, never parallel.
+        for other, sess in list(self._sessions.items()):
+            if other != account_name and sess.get("backend") == "bitbrowser":
+                _log(f"Closing the BitBrowser profile for {other} — "
+                     f"only one profile stays open at a time")
+                self._close_session_locked(other)
+
+        profile_id = _bb.profile_id_for(account_name)
+        if not profile_id:
+            raise RuntimeError(
+                "BitBrowser is on, but no BitBrowser profile is linked "
+                f"to account '{account_name}'. Link one first (Agent "
+                "Control → BitBrowser, or POST /agent/bitbrowser) — the "
+                "agent will not fall back to its own Chrome profile."
+            )
+        client = self._bitbrowser_client or _bb.get_client()
+        _log(f"BitBrowser: opening profile for {account_name}")
+        ws = client.open_profile(profile_id)
+        if not ws:
+            # BitBrowser returns an empty address when the profile is
+            # already open: close it and open it once more.
+            _log("BitBrowser gave no debugger address — closing the "
+                 "profile and opening it again")
+            client.close_profile(profile_id)
+            time.sleep(5)  # BitBrowser: wait at least 5 s before reopening
+            ws = client.open_profile(profile_id)
+        if not ws:
+            raise RuntimeError(
+                "BitBrowser opened the profile but gave no debugger "
+                "address. Close the profile in BitBrowser and try again."
+            )
+        playwright = self._get_playwright()
+        try:
+            bb_browser = playwright.chromium.connect_over_cdp(ws)
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not connect to the BitBrowser profile: "
+                f"{exc}"
+            ) from exc
+        contexts = list(getattr(bb_browser, "contexts", []) or [])
+        if not contexts:
+            raise RuntimeError(
+                "The BitBrowser profile has no browser context to use."
+            )
+        context = contexts[0]
+        pages = list(getattr(context, "pages", []) or [])
+        page = pages[0] if pages else context.new_page()
+        session = {"context": context, "page": page, "headed": True,
+                   "alive": True, "cookies_saved_at": 0.0,
+                   "backend": "bitbrowser", "profile_id": profile_id,
+                   "bitbrowser": bb_browser}
         self._sessions[account_name] = session
         return session
 
     def _save_cookies_throttled(self, account_name: str) -> None:
-        """Browser thread: keep the saved login fresh (every ~10 s at most)."""
+        """Browser thread: keep the saved login fresh (every ~10 s at most).
+
+        Chromium backend only — a BitBrowser profile keeps its own
+        cookies, so there is nothing to save for it."""
         session = self._sessions.get(account_name)
         if not session or session.get("context") is None:
+            return
+        if session.get("backend") == "bitbrowser":
             return
         now = time.time()
         if now - session.get("cookies_saved_at", 0.0) < _COOKIE_SAVE_EVERY:
@@ -456,6 +576,29 @@ class BrowserManager:
         """Close one account's context. Browser thread only."""
         session = self._sessions.pop(account_name, None)
         if session is None:
+            return
+        if session.get("backend") == "bitbrowser":
+            # The profile's cookies live in BitBrowser itself (nothing
+            # to save). Close the profile through the Local API, then
+            # drop the CDP connection. Either step failing is not
+            # fatal — the profile may already be closed.
+            profile_id = session.get("profile_id") or ""
+            try:
+                import bitbrowser as _bb
+
+                client = self._bitbrowser_client or _bb.get_client()
+                if profile_id and not client.close_profile(profile_id):
+                    _log(f"Could not close the BitBrowser profile for "
+                         f"{account_name} (it may already be closed)")
+            except Exception as exc:  # noqa: BLE001 - best effort
+                _log(f"Could not close the BitBrowser profile for "
+                     f"{account_name}: {exc}")
+            bb_browser = session.get("bitbrowser")
+            if bb_browser is not None:
+                try:
+                    bb_browser.close()
+                except Exception:
+                    pass
             return
         if session.get("context") is not None:
             _save_cookies(account_name, session["context"])
@@ -531,7 +674,9 @@ class BrowserManager:
         running headless session for the account is closed first, so
         the visible window always appears (a reused headless context
         cannot turn visible); the session lives in the profile dir,
-        so closing the context loses nothing.
+        so closing the context loses nothing. In BitBrowser mode the
+        window is the linked BitBrowser profile's own window and the
+        session lives in that profile.
         """
         if self._closed:
             raise RuntimeError("BrowserManager is shut down")

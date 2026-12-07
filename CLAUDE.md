@@ -37,6 +37,12 @@ Measured (`agent/bench.py`): per-person judge 1.5b=3.6s, 3b=5.9s, 8b=14.5s (shor
 - Phase 3: learn from feedback: shortlist/reject decisions + training answers become examples/rules per query; measure every change with the gold set (never guess quality).
 - Always measure before/after on the gold set and report numbers. Add tests (agent/tests, pytest) for logic changes.
 
+## BitBrowser backend (optional, added 7 Dec 2026, branch `feature/bitbrowser`)
+- The agent can drive Facebook accounts from BitBrowser profiles instead of its own Chromium: `agent/bitbrowser.py` (Local API client, stdlib only) + backend switch in `agent/browser.py` + `GET/POST /agent/bitbrowser`.
+- Config lives in the agent settings: `browser.backend` (`chromium` default / `bitbrowser`), `bitbrowser.apiUrl` (default `http://127.0.0.1:54345`), `bitbrowser.profiles` (account -> BitBrowser profile id). No BitBrowser/Facebook credential is ever stored; sign-in is still by hand in the BitBrowser window.
+- Only ONE BitBrowser profile is open at a time (PC RAM 15.9 GB) — work for another account closes the current profile first. An unmapped account fails plainly, never silently falls back to Chromium. Safety caps, review gates and judge logic are untouched.
+- NOT yet checked end-to-end on a real PC with BitBrowser (unit tests only, `agent/tests/test_bitbrowser.py`) — that check is still to do before relying on it. Do not push the branch until the owner says so.
+
 ## Practical notes
 - Run Python tests: `cd agent && python -m pytest tests -q`.
 - Ollama runs on CPU: long evals (20+ min) are OK to run, but tell the owner the PC may be slow meanwhile.
