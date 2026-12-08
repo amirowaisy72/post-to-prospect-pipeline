@@ -76,6 +76,8 @@ def _defaults() -> dict:
         "topic": "",
         "nextPostAt": None,
         "nextStoryAt": None,
+        "manualPost": False,
+        "manualStory": False,
         "pausedUntil": None,
         "state": "off",            # off | waiting | scheduled | publishing | paused | error
         "lastError": "",
@@ -96,6 +98,8 @@ def get_config(account_id: str) -> dict:
             if k in raw:
                 cfg[k] = raw[k]
     cfg["enabled"] = bool(cfg["enabled"])
+    cfg["manualPost"] = bool(cfg.get("manualPost"))
+    cfg["manualStory"] = bool(cfg.get("manualStory"))
     cfg["topic"] = str(cfg["topic"] or "")
     cfg["lastError"] = str(cfg["lastError"] or "")
     try:
@@ -149,6 +153,8 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         "state": state,
         "nextPostAt": cfg["nextPostAt"],
         "nextStoryAt": cfg["nextStoryAt"],
+        "manualPost": bool(cfg.get("manualPost")),
+        "manualStory": bool(cfg.get("manualStory")),
         "nextDueAt": min(due) if due else None,
         "pausedUntil": cfg["pausedUntil"],
         "lastError": cfg["lastError"],
@@ -227,7 +233,12 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
     tomorrow when today's cap is used / the day is over), keeping
     the post/story gap at a random 2-6 hours. Mutates + returns cfg."""
     for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
+        manual_field = "manualPost" if kind == "post" else "manualStory"
         due = _parse(cfg.get(field))
+        if cfg.get(manual_field) and due is not None and due.date() >= now.date():
+            continue
+        if cfg.get(manual_field) and (due is None or due.date() < now.date()):
+            cfg[manual_field] = False
         if due is not None and due.date() >= now.date():
             continue
         if _done_today(account_id, kind, now):
@@ -241,7 +252,7 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
     # Enforce the 2-6h gap between the day's two actions: push the
     # later one out (into tomorrow's window if needed).
     post_due, story_due = _parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])
-    if post_due and story_due:
+    if post_due and story_due and not (cfg.get("manualPost") or cfg.get("manualStory")):
         gap = abs((story_due - post_due).total_seconds()) / 3600
         if gap < GAP_HOURS[0]:
             later_is_story = story_due >= post_due
@@ -254,10 +265,16 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
 
 def set_enabled(account_id: str, enabled: bool, topic: str,
                 now: datetime | None = None,
-                rng: random.Random | None = None) -> dict:
-    """Save the switch + topic. Enabling schedules the first action
-    20-90 minutes out (clamped to daytime) and the other kind a
-    random 2-6 hours after it. Raises ValueError on a bad topic."""
+                rng: random.Random | None = None,
+                next_post_at: str | None = None,
+                next_story_at: str | None = None) -> dict:
+    """Save switch + topic + optional manual next times.
+
+    ``next_post_at`` / ``next_story_at``: None preserves the saved
+    schedule, an empty string clears that manual time back to auto,
+    and an ISO datetime sets exactly when that next activity starts.
+    Without manual times, enabling schedules the first action
+    20-90 minutes out and the other kind 2-6 hours after it."""
     rng = rng or random.Random()
     now = _now_local(now)
     topic = re.sub(r"\s+", " ", (topic or "")).strip()
@@ -265,6 +282,24 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
         raise ValueError(f"Topic is too long (max {TOPIC_MAX} characters).")
     if enabled and not topic:
         raise ValueError("Write a topic first, then switch stable mode on.")
+    manual: dict[str, datetime | None] = {}
+    for kind, value in (("post", next_post_at), ("story", next_story_at)):
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            manual[kind] = None
+            continue
+        parsed = _parse(text)
+        if parsed is None:
+            raise ValueError(f"Next {kind} time is not a valid date/time.")
+        if parsed < now - timedelta(minutes=1):
+            raise ValueError(f"Next {kind} time must be in the future.")
+        if parsed.date() == now.date() and _done_today(account_id, kind, now):
+            raise ValueError(
+                f"Today's {kind} is already done — choose tomorrow or later."
+            )
+        manual[kind] = parsed
     cfg = get_config(account_id)
     was_enabled = cfg["enabled"]
     cfg["topic"] = topic
@@ -273,6 +308,20 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
         cfg["state"] = "off"
         cfg["nextPostAt"] = None
         cfg["nextStoryAt"] = None
+        cfg["manualPost"] = False
+        cfg["manualStory"] = False
+    elif manual:
+        for kind, parsed in manual.items():
+            field = "nextPostAt" if kind == "post" else "nextStoryAt"
+            flag = "manualPost" if kind == "post" else "manualStory"
+            cfg[field] = _iso(parsed) if parsed else None
+            cfg[flag] = parsed is not None
+        if not was_enabled:
+            cfg["pausedUntil"] = None
+            cfg["fails"] = 0
+            cfg["lastError"] = ""
+        cfg = schedule_next(cfg, account_id, now, rng)
+        cfg["state"] = "scheduled"
     elif not was_enabled or not cfg.get("nextPostAt"):
         # Fresh start: first action soon-ish, never at once.
         first = clamp_daytime(
@@ -734,6 +783,7 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
         # Next one tomorrow, random daytime.
         cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(
             random_daytime(now + timedelta(days=1), rng))
+        cfg["manualPost" if kind == "post" else "manualStory"] = False
         save_config(account_id, cfg)
         note(f"stable mode: {kind} published for {account_id}")
         return "published"
@@ -766,6 +816,7 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
     # failed attempt never reached Facebook).
     retry = clamp_daytime(now + timedelta(minutes=BACKOFF_MINUTES), rng)
     cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(retry)
+    cfg["manualPost" if kind == "post" else "manualStory"] = False
     save_config(account_id, cfg)
     note(f"stable mode: {kind} failed for {account_id}: {detail}")
     return "failed"

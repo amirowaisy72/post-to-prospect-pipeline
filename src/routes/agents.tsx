@@ -52,6 +52,14 @@ function statusLabel(status: AgentEntry["status"]) {
   }
 }
 
+function toLocalInput(iso: string | null | undefined) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 16);
+}
+
 function browserLabel(browser: AgentEntry["browser"]) {
   switch (browser) {
     case "alive":
@@ -77,6 +85,8 @@ function Agents() {
   const [stableByAccount, setStableByAccount] = useState<Record<string, StableModeView>>({});
   const [topicDrafts, setTopicDrafts] = useState<Record<string, string>>({});
   const [enabledDrafts, setEnabledDrafts] = useState<Record<string, boolean>>({});
+  const [postDrafts, setPostDrafts] = useState<Record<string, string>>({});
+  const [storyDrafts, setStoryDrafts] = useState<Record<string, string>>({});
   const dirtyStable = useRef<Record<string, boolean>>({});
   const fallbackAccountRef = useRef("");
   fallbackAccountRef.current = state.defaultAccountId || state.activeAccountId || "";
@@ -88,6 +98,14 @@ function Agents() {
     if (!dirtyStable.current[accountId]) {
       setTopicDrafts((prev) => ({ ...prev, [accountId]: stable.topic }));
       setEnabledDrafts((prev) => ({ ...prev, [accountId]: stable.enabled }));
+      setPostDrafts((prev) => ({
+        ...prev,
+        [accountId]: stable.manualPost ? toLocalInput(stable.nextPostAt) : "",
+      }));
+      setStoryDrafts((prev) => ({
+        ...prev,
+        [accountId]: stable.manualStory ? toLocalInput(stable.nextStoryAt) : "",
+      }));
     }
   };
 
@@ -192,6 +210,12 @@ function Agents() {
         accountId,
         enabled: enabledDrafts[accountId] ?? stableByAccount[accountId]?.enabled ?? false,
         topic: topicDrafts[accountId] ?? stableByAccount[accountId]?.topic ?? "",
+        nextPostAt: postDrafts[accountId]
+          ? new Date(postDrafts[accountId]).toISOString()
+          : "",
+        nextStoryAt: storyDrafts[accountId]
+          ? new Date(storyDrafts[accountId]).toISOString()
+          : "",
       });
       if (r.ok) {
         dirtyStable.current[accountId] = false;
@@ -348,8 +372,46 @@ function Agents() {
                                 {busy === `stable-${effectiveId}` ? tr("Saving…") : tr("Save")}
                               </Button>
                             </div>
+                            <div className="grid gap-2 sm:grid-cols-2">
+                              <div className="space-y-1">
+                                <Label htmlFor={`stable-post-${effectiveId}`}>
+                                  {tr("Next post time (optional)")}
+                                </Label>
+                                <Input
+                                  id={`stable-post-${effectiveId}`}
+                                  type="datetime-local"
+                                  value={postDrafts[effectiveId] ?? ""}
+                                  disabled={busy !== null}
+                                  onChange={(e) => {
+                                    dirtyStable.current[effectiveId] = true;
+                                    setPostDrafts((prev) => ({
+                                      ...prev,
+                                      [effectiveId]: e.target.value,
+                                    }));
+                                  }}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <Label htmlFor={`stable-story-${effectiveId}`}>
+                                  {tr("Next story time (optional)")}
+                                </Label>
+                                <Input
+                                  id={`stable-story-${effectiveId}`}
+                                  type="datetime-local"
+                                  value={storyDrafts[effectiveId] ?? ""}
+                                  disabled={busy !== null}
+                                  onChange={(e) => {
+                                    dirtyStable.current[effectiveId] = true;
+                                    setStoryDrafts((prev) => ({
+                                      ...prev,
+                                      [effectiveId]: e.target.value,
+                                    }));
+                                  }}
+                                />
+                              </div>
+                            </div>
                             <p className="text-sm text-muted-foreground">
-                              {tr("The agent itself posts about this topic and updates stories — one post and one story a day, with an image.")}
+                              {tr("Leave a time empty for automatic scheduling. The agent itself posts about this topic and updates stories — one post and one story a day, with an image.")}
                             </p>
                             {stable && (
                               <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">

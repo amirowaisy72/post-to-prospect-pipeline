@@ -50,6 +50,7 @@ from urllib.parse import urlparse
 
 import ai_roles
 import agents as _agents
+import central
 import local_llm
 import audit
 import send_gate
@@ -958,8 +959,7 @@ async def scrape(request: Request):
     return JSONResponse(status_code=202, content={"jobId": job_id})
 
 
-@app.post("/collect-sources")
-async def collect_sources(request: Request):
+def _start_collect(body: dict) -> tuple[int, dict]:
     """Keyword search + collect (same rules as client-hunting).
 
     Body: {keyword, type ("group" | "page" | "both"), maxNew,
@@ -970,17 +970,13 @@ async def collect_sources(request: Request):
     at a time — 409 while another job runs. No URL input anywhere:
     the keyword is the search, exactly like the Add Source dialog.
     """
-    body = await request.json() if request.headers.get("content-length") else {}
-    if not isinstance(body, dict):
-        body = {}
+    body = body if isinstance(body, dict) else {}
     keyword = (body.get("keyword") or "").strip()
     if not keyword:
-        return JSONResponse(status_code=400, content={"detail": "keyword is required"})
+        return 400, {"detail": "keyword is required"}
     type_ = (body.get("type") or "group").strip().lower()
     if type_ not in ("group", "page", "both"):
-        return JSONResponse(
-            status_code=400, content={"detail": "type must be group, page or both"}
-        )
+        return 400, {"detail": "type must be group, page or both"}
     try:
         max_new = int(body.get("maxNew") or 10)
     except (TypeError, ValueError):
@@ -1014,10 +1010,16 @@ async def collect_sources(request: Request):
         },
     )
     if busy:
-        return JSONResponse(
-            status_code=409, content={"detail": "another job is already running"}
-        )
-    return JSONResponse(status_code=202, content={"jobId": job_id})
+        return 409, {"detail": "another job is already running"}
+    return 202, {"jobId": job_id}
+
+
+
+@app.post("/collect-sources")
+async def collect_sources(request: Request):
+    body = await request.json() if request.headers.get("content-length") else {}
+    status, content = _start_collect(body if isinstance(body, dict) else {})
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.post("/sources/{source_id}/delete")
@@ -2732,6 +2734,194 @@ def agents_logs_endpoint(account_id: str):
     return {"lines": lines[-50:]}
 
 
+
+
+# ----------------------------------------------------------------------
+# Central all-account controls (Working as all dashboard)
+# ----------------------------------------------------------------------
+
+def _central_account_ids(body: dict) -> list[str]:
+    raw = body.get("accountIds")
+    if isinstance(raw, list) and raw:
+        return [str(a).strip() for a in raw if str(a).strip()]
+    mapped = _agents.mapped_accounts()
+    if mapped:
+        return mapped
+    account_id = str(body.get("accountId") or "").strip()
+    return [account_id] if account_id else []
+
+
+def _central_parallel(ids: list[str]) -> set[str]:
+    if not _agents.multi_agent_active():
+        return set()
+    return set(ids) & set(_agents.sidecar_accounts())
+
+
+def _wait_local_job(_account_id: str, content: dict) -> tuple[bool, str]:
+    job_id = content.get("jobId")
+    if not job_id:
+        return True, "Started."
+    while True:
+        row = db.get_job(job_id) or {}
+        status = str(row.get("status") or "")
+        if status in ("done", "incomplete"):
+            return True, "Done."
+        if status in ("failed", "stopped"):
+            return False, str(row.get("error") or row.get("message") or status)
+        time.sleep(1.0)
+
+
+def _wait_local_sync(_account_id: str, _content: dict) -> tuple[bool, str]:
+    while True:
+        view = _sync_all_view()
+        if not view.get("running"):
+            failed = [s for s in view.get("sources", []) if s.get("status") == "failed"]
+            if failed:
+                return False, f"{len(failed)} source(s) failed to scrape."
+            return True, "Done."
+        time.sleep(1.0)
+
+
+def _central_start(kind: str, body: dict):
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    ids = _central_account_ids(body)
+    if not ids:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Choose at least one account."},
+        )
+    try:
+        if kind == "sourcing":
+            if not str(body.get("keyword") or "").strip():
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Category / topic is required."},
+                )
+
+            def starter(account_id: str):
+                payload = {**body, "accountId": account_id}
+                port = _agents.port_for_account(account_id) if _agents.multi_agent_active() else None
+                if port is not None:
+                    return _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/collect-sources", payload, 15.0
+                    )
+                return _start_collect(payload)
+
+            run = central.start(
+                kind, ids, starter, waiter=_wait_local_job,
+                parallel_ids=_central_parallel(ids),
+            )
+        elif kind == "scraping":
+            try:
+                limit = max(1, min(int(body.get("limit") or 20), 100))
+            except (TypeError, ValueError):
+                limit = 20
+
+            def starter(account_id: str):
+                port = _agents.port_for_account(account_id) if _agents.multi_agent_active() else None
+                if port is not None:
+                    return _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/sync-all",
+                        {"accountId": account_id, "limit": limit}, 15.0,
+                    )
+                return _start_sync_all(account_id, limit)
+
+            run = central.start(
+                kind, ids, starter, waiter=_wait_local_sync,
+                parallel_ids=_central_parallel(ids),
+            )
+        elif kind == "hunting":
+            criteria = str(body.get("criteria") or "").strip()
+            if len(criteria) < 5:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Write who you are looking for (at least 5 characters)."},
+                )
+            import analysis_engine as _analysis
+
+            def starter(account_id: str):
+                # Hunting uses each account's own scraped sources.
+                with db._connect() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT s.id FROM sources s
+                        WHERE s.joined_by_account_id=?
+                          AND (
+                            EXISTS (SELECT 1 FROM posts p WHERE p.source_id=s.id)
+                            OR EXISTS (SELECT 1 FROM source_members sp WHERE sp.source_id=s.id)
+                          )
+                        ORDER BY s.rowid
+                        """,
+                        (account_id,),
+                    ).fetchall()
+                source_ids = [r["id"] for r in rows]
+                if not source_ids:
+                    return 400, {
+                        "detail": "No scraped posts yet for this account — scrape first."
+                    }
+                # Wait for any analysis already running in this hub;
+                # central hunting itself is sequential per account.
+                while _analysis._ACTIVE:
+                    time.sleep(2.0)
+                training = _analysis.get_training(db, account_id, criteria)
+                params = {
+                    "provider": body.get("provider") or "ollama",
+                    "model": body.get("model") or "",
+                    "geminiKey": body.get("geminiKey") or "",
+                    "ollamaUrl": body.get("ollamaUrl") or "",
+                    "verifyModel": body.get("verifyModel") or "",
+                    "excludeUrls": body.get("excludeUrls") or [],
+                    "accountId": account_id,
+                    "sourceIds": source_ids,
+                    "criteria": criteria,
+                    "quantity": max(1, int(body.get("quantity") or 20)),
+                    "rescan": bool(body.get("rescan", False)),
+                }
+                if body.get("stopAt"):
+                    params["stopAt"] = body["stopAt"]
+                if training:
+                    params["training"] = training
+                run_id, err = _analysis.start_run(db, params)
+                if err:
+                    return 409, {"detail": err}
+                return 202, {"id": run_id}
+
+            def waiter(_account_id: str, content: dict) -> tuple[bool, str]:
+                run_id = content.get("id")
+                while run_id in _analysis._ACTIVE:
+                    time.sleep(2.0)
+                view = _analysis.run_view(db, run_id) or {}
+                status = str(view.get("status") or "")
+                if status in ("done", "stopped"):
+                    return True, f"Done — {view.get('matchCount', 0)} match(es)."
+                return False, str(view.get("error") or status or "Analysis failed.")
+
+            run = central.start(kind, ids, starter, waiter=waiter)
+        else:
+            return JSONResponse(status_code=404, content={"detail": "Unknown central activity."})
+    except RuntimeError as exc:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    return JSONResponse(status_code=202, content=run)
+
+
+@app.get("/agent/central")
+def central_status_endpoint():
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    return central.view()
+
+
+@app.post("/agent/central/{kind}")
+async def central_start_endpoint(kind: str, request: Request):
+    body = await request.json() if request.headers.get("content-length") else {}
+    return _central_start(kind, body if isinstance(body, dict) else {})
+
+
 @app.post("/agent/self/stop")
 def agent_self_stop_endpoint():
     """A sidecar stops itself when the hub asks (adopted sidecars
@@ -2787,7 +2977,9 @@ def stable_mode_get(accountId: str = ""):
 @app.post("/agent/stable-mode")
 async def stable_mode_set(request: Request):
     """Save stable mode for one account. Body: {accountId, enabled,
-    topic}. A topic is required (and length-capped) when enabling."""
+    topic, nextPostAt?, nextStoryAt?}. Manual next times are ISO
+    datetimes; empty string clears back to auto. A topic is
+    required (and length-capped) when enabling."""
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     account_id = str(body.get("accountId") or "").strip()
@@ -2800,7 +2992,9 @@ async def stable_mode_set(request: Request):
     try:
         view = stable_mode.set_enabled(
             account_id, bool(body.get("enabled")),
-            str(body.get("topic") or ""))
+            str(body.get("topic") or ""),
+            next_post_at=body.get("nextPostAt"),
+            next_story_at=body.get("nextStoryAt"))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
     _ensure_stable_thread()

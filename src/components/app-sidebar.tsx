@@ -9,6 +9,7 @@ import {
   Server,
   Settings,
   Users,
+  UsersRound,
   UserSearch,
 } from "lucide-react";
 
@@ -37,6 +38,7 @@ const workflow = [
   { title: "Inbox", url: "/inbox", icon: Inbox },
   { title: "Agent Control", url: "/agent-control", icon: Bot },
   { title: "Agents", url: "/agents", icon: Server },
+  { title: "All accounts", url: "/all-accounts", icon: UsersRound },
   { title: "Leads", url: "/leads", icon: UserSearch },
 ] as const;
 

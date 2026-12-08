@@ -810,6 +810,8 @@ export interface StableModeView {
   state: string;
   nextPostAt: string | null;
   nextStoryAt: string | null;
+  manualPost?: boolean;
+  manualStory?: boolean;
   nextDueAt: string | null;
   pausedUntil: string | null;
   lastError: string;
@@ -832,7 +834,13 @@ export async function stableModeGet(
 
 export async function stableModeSave(
   agentUrl: string,
-  body: { accountId: string; enabled: boolean; topic: string },
+  body: {
+    accountId: string;
+    enabled: boolean;
+    topic: string;
+    nextPostAt?: string;
+    nextStoryAt?: string;
+  },
 ): Promise<ChatResult<StableModeView>> {
   return call(agentUrl, "/agent/stable-mode", jsonPost(body), 15000);
 }
@@ -850,4 +858,40 @@ export async function deleteAccountAgent(
     jsonPost({}),
     120000,
   );
+}
+
+// ---------------------------------------------------------------------
+// Central all-account controls (Working as all dashboard)
+// ---------------------------------------------------------------------
+export type CentralKind = "sourcing" | "scraping" | "hunting";
+
+export interface CentralAccountStatus {
+  accountId: string;
+  status: "queued" | "starting" | "running" | "started" | "done" | "failed";
+  detail: string;
+  jobId: string | null;
+  runId: string | null;
+}
+
+export interface CentralRun {
+  id: string;
+  kind: CentralKind;
+  running: boolean;
+  startedAt: string;
+  finishedAt: string | null;
+  accounts: CentralAccountStatus[];
+}
+
+export type CentralView = Partial<Record<CentralKind, CentralRun>>;
+
+export async function centralGet(agentUrl: string): Promise<ChatResult<CentralView>> {
+  return call(agentUrl, "/agent/central", undefined, 10000);
+}
+
+export async function centralStart(
+  agentUrl: string,
+  kind: CentralKind,
+  body: Record<string, unknown>,
+): Promise<ChatResult<CentralRun>> {
+  return call(agentUrl, `/agent/central/${kind}`, jsonPost(body), 30000);
 }
