@@ -50,41 +50,6 @@ const AGENTS_VIEW = {
   ],
 };
 
-const RUN_ALL_VIEW = {
-  runId: null,
-  startedAt: null,
-  agents: [],
-  progress: [
-    {
-      accountId: "acc-1",
-      syncAll: {
-        running: false,
-        stopRequested: false,
-        startedAt: null,
-        finishedAt: null,
-        total: 0,
-        index: 0,
-        completed: 0,
-        sources: [],
-      },
-    },
-    {
-      accountId: "acc-2",
-      syncAll: {
-        running: false,
-        stopRequested: false,
-        startedAt: null,
-        finishedAt: null,
-        total: 0,
-        index: 0,
-        completed: 0,
-        sources: [],
-      },
-    },
-  ],
-  running: false,
-};
-
 function seedState(): AppState {
   const base = createSeedState();
   return {
@@ -158,19 +123,6 @@ const agentUpFetch = (agentsView: Record<string, unknown> = {}) =>
     if (String(url).endsWith("/agent/agents/acc-2/stop")) {
       return jsonResponse({ ...AGENTS_VIEW.agents[1], status: "stopped" });
     }
-    if (String(url).endsWith("/agent/sourcing/run-all") && method === "POST") {
-      return jsonResponse({
-        runId: "run-1",
-        startedAt: "2026-12-07T04:00:00.000Z",
-        agents: [
-          { accountId: "acc-1", status: "started", detail: "" },
-          { accountId: "acc-2", status: "started", detail: "" },
-        ],
-      });
-    }
-    if (String(url).endsWith("/agent/sourcing/run-all")) {
-      return jsonResponse(RUN_ALL_VIEW);
-    }
     return jsonResponse({}, 404);
   });
 
@@ -198,7 +150,6 @@ describe("Agents page", () => {
     expect(await screen.findByText(/8002/)).toBeInTheDocument();
     expect(await screen.findByText("scraping posts")).toBeInTheDocument();
     // Hub row has no Restart/Stop; the sidecar row has both.
-    // ("Stop all" is the shared-sourcing button, not a row button.)
     expect((await screen.findAllByRole("button", { name: "Restart" })).length).toBe(1);
     expect((await screen.findAllByRole("button", { name: "Stop" })).length).toBe(1);
   });
@@ -217,24 +168,6 @@ describe("Agents page", () => {
       await screen.findByText(/Only one BitBrowser account is linked/),
     ).toBeInTheDocument();
     expect(await screen.findByText("Master · Amir Owaisy")).toBeInTheDocument();
-  });
-
-  it("runs sourcing on all accounts with the limit from the input", async () => {
-    const fetchMock = agentUpFetch();
-    vi.stubGlobal("fetch", fetchMock);
-    await renderAt("/agents");
-    fireEvent.click(await screen.findByRole("button", { name: /Run sourcing on all accounts/ }));
-
-    await waitFor(() => {
-      const runAll = fetchMock.mock.calls.find((call) => {
-        const [url, init] = call as unknown as [string, RequestInit | undefined];
-        return String(url).endsWith("/agent/sourcing/run-all") && init?.method === "POST";
-      });
-      expect(runAll).toBeDefined();
-      const init = (runAll as unknown as [string, RequestInit | undefined])[1];
-      expect(JSON.parse(String(init?.body ?? "{}"))).toEqual({ limit: 20 });
-    });
-    expect(await screen.findByText(/Sourcing started on every agent/)).toBeInTheDocument();
   });
 
   it("restarts a sidecar from its row", async () => {

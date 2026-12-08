@@ -7,7 +7,6 @@
  * localhost only — never in a URL.
  */
 import type { LiveChatThread } from "./leadhunter-service";
-import type { SyncAllState } from "./sourcing-client";
 import type { ChatScript } from "./types";
 
 export interface ChatAgentThread extends LiveChatThread {
@@ -760,31 +759,6 @@ export interface AgentsView {
   agents: AgentEntry[];
 }
 
-export interface SourcingRunAllAgent {
-  accountId: string;
-  status: "started" | "failed";
-  detail: string;
-}
-
-export interface SourcingRunAllStart {
-  runId: string;
-  startedAt: string;
-  agents: SourcingRunAllAgent[];
-}
-
-export interface SourcingRunAllProgress {
-  accountId: string;
-  syncAll: SyncAllState;
-}
-
-export interface SourcingRunAllView {
-  runId: string | null;
-  startedAt: string | null;
-  agents: SourcingRunAllAgent[];
-  progress: SourcingRunAllProgress[];
-  running: boolean;
-}
-
 /** Aggregated status of every agent (hub + sidecars). */
 export async function agentsGet(agentUrl: string): Promise<ChatResult<AgentsView>> {
   return call(agentUrl, "/agent/agents", undefined, 15000);
@@ -810,24 +784,6 @@ export async function agentStop(
   accountId: string,
 ): Promise<ChatResult<AgentEntry>> {
   return call(agentUrl, `/agent/agents/${encodeURIComponent(accountId)}/stop`, jsonPost({}), 30000);
-}
-
-/** Run sourcing on every agent at once — the one shared activity. */
-export async function sourcingRunAll(
-  agentUrl: string,
-  limit: number,
-): Promise<ChatResult<SourcingRunAllStart>> {
-  return call(agentUrl, "/agent/sourcing/run-all", jsonPost({ limit }), 30000);
-}
-
-/** Aggregated progress of the shared sourcing run. */
-export async function sourcingRunAllStatus(agentUrl: string): Promise<ChatResult<SourcingRunAllView>> {
-  return call(agentUrl, "/agent/sourcing/run-all", undefined, 15000);
-}
-
-/** Stop the shared sourcing run on every agent. */
-export async function sourcingRunAllStop(agentUrl: string): Promise<ChatResult<SourcingRunAllView>> {
-  return call(agentUrl, "/agent/sourcing/run-all/stop", jsonPost({}), 30000);
 }
 
 /** Last ~50 lines of one sidecar's log file. */

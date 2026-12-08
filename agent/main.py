@@ -42,7 +42,6 @@ import asyncio
 import os
 import threading
 import time
-import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -1273,7 +1272,9 @@ async def sync_all_start(request: Request):
     409 while a Sync All already runs. In multi-agent mode a run for
     a sidecar-owned account is forwarded to that sidecar (its own
     /sync-all), so the Data Sourcing page keeps working per
-    account; the Agents page's run-all is the shared path."""
+    account; in multi-agent mode a run for a sidecar-owned account
+    is forwarded to that sidecar (its own /sync-all), so the Data
+    Sourcing page keeps working per account."""
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
         body = {}
@@ -1295,9 +1296,9 @@ async def sync_all_start(request: Request):
 
 
 def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
-    """Shared core of POST /sync-all (and the shared run-all's hub
-    leg): build the joined-source list for one account and start
-    the worker thread. Returns (status code, content)."""
+    """Shared core of POST /sync-all: build the joined-source list
+    for one account and start the worker thread. Returns
+    (status code, content)."""
     with db._connect() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM sources ORDER BY rowid").fetchall()]
     sources = [
@@ -2567,13 +2568,8 @@ def agent_self_endpoint():
 
 
 # ----------------------------------------------------------------------
-# Multi-agent hub endpoints (Agents page + shared sourcing)
+# Multi-agent hub endpoints (Agents page)
 # ----------------------------------------------------------------------
-# The shared sourcing run record: which agents a run-all started,
-# and whether each one started or failed. The live progress comes
-# from each agent's own GET /sync-all (see below).
-_sourcing_run_all: dict = {"runId": None, "startedAt": None, "agents": []}
-_sourcing_run_all_lock = threading.Lock()
 
 
 def _require_hub():
@@ -2664,133 +2660,6 @@ def agents_logs_endpoint(account_id: str):
     except Exception as exc:  # noqa: BLE001 - unreadable log, not a crash
         return JSONResponse(status_code=502, content={"detail": f"Could not read the agent log: {exc}"})
     return {"lines": lines[-50:]}
-
-
-@app.post("/agent/sourcing/run-all")
-async def sourcing_run_all_start(request: Request):
-    """Shared sourcing — the ONE common activity. Runs sourcing on
-    every agent at once, from this one place: the hub's own account
-    runs here, each sidecar runs on its own port. Body {limit}
-    (default 20, same bounds as /sync-all). Every agent is
-    fire-and-forget (202 each); a failure is recorded per agent
-    and never aborts the others. Chatting and AI analysis are NOT
-    fanned out — they stay per-account. When multi-agent is off,
-    this behaves exactly like today's POST /sync-all."""
-    not_hub = _require_hub()
-    if not_hub is not None:
-        return not_hub
-    body = await request.json() if request.headers.get("content-length") else {}
-    if not isinstance(body, dict):
-        body = {}
-    try:
-        limit = max(1, min(int(body.get("limit") or 20), 100))
-    except (TypeError, ValueError):
-        limit = 20
-    run_id = uuid.uuid4().hex
-    started_at = datetime.now(timezone.utc).isoformat()
-    if not _agents.multi_agent_active():
-        status, content = _start_sync_all("", limit)
-        results = [{
-            "accountId": _agents.hub_account_id(),
-            "status": "started" if status == 202 else "failed",
-            "detail": "" if status == 202 else (content.get("detail") or ""),
-        }]
-        with _sourcing_run_all_lock:
-            _sourcing_run_all.update(runId=run_id, startedAt=started_at, agents=results)
-        return JSONResponse(status_code=status, content={
-            "runId": run_id, "startedAt": started_at, "agents": results})
-    results = []
-    hub_account = _agents.hub_account_id()
-    status, content = _start_sync_all(hub_account, limit)
-    results.append({
-        "accountId": hub_account,
-        "status": "started" if status == 202 else "failed",
-        "detail": "" if status == 202 else (content.get("detail") or ""),
-    })
-    for account_id in _agents.sidecar_accounts():
-        port = _agents.port_for_account(account_id)
-        if port is None:
-            results.append({"accountId": account_id, "status": "failed",
-                            "detail": "No agent is running for this account."})
-            continue
-        try:
-            fstatus, _view = await asyncio.to_thread(
-                _agents.http_json, "POST",
-                f"http://127.0.0.1:{port}/sync-all",
-                {"accountId": account_id, "limit": limit}, 15.0)
-        except Exception as exc:  # noqa: BLE001 - per-agent failure, not a crash
-            results.append({"accountId": account_id, "status": "failed",
-                            "detail": f"That account's agent is not answering: {exc}"})
-            continue
-        if fstatus == 202:
-            results.append({"accountId": account_id, "status": "started", "detail": ""})
-        else:
-            results.append({"accountId": account_id, "status": "failed",
-                            "detail": str((_view or {}).get("detail") or f"Agent answered {fstatus}")})
-    with _sourcing_run_all_lock:
-        _sourcing_run_all.update(runId=run_id, startedAt=started_at, agents=results)
-    return {"runId": run_id, "startedAt": started_at, "agents": results}
-
-
-@app.get("/agent/sourcing/run-all")
-def sourcing_run_all_status():
-    """Aggregated run-all progress: per agent, its own /sync-all
-    view (running, completed/total, per-source status). 'running'
-    is true while any agent's sync-all runs."""
-    not_hub = _require_hub()
-    if not_hub is not None:
-        return not_hub
-    with _sourcing_run_all_lock:
-        run = {k: v for k, v in _sourcing_run_all.items()}
-        run["agents"] = [dict(a) for a in _sourcing_run_all["agents"]]
-    progress = []
-    running = False
-    if not _agents.multi_agent_active():
-        view = _sync_all_view()
-        progress.append({"accountId": _agents.hub_account_id(), "syncAll": view})
-        running = bool(view.get("running"))
-    else:
-        view = _sync_all_view()
-        progress.append({"accountId": _agents.hub_account_id(), "syncAll": view})
-        running = bool(view.get("running"))
-        for account_id in _agents.sidecar_accounts():
-            port = _agents.port_for_account(account_id)
-            entry_view: dict = {"running": False, "completed": 0, "total": 0,
-                                "sources": [], "index": 0}
-            if port is not None:
-                try:
-                    _s, fetched = _agents.http_json(
-                        "GET", f"http://127.0.0.1:{port}/sync-all", timeout=3.0)
-                    if isinstance(fetched, dict) and fetched:
-                        entry_view = fetched
-                except Exception:
-                    pass
-            progress.append({"accountId": account_id, "syncAll": entry_view})
-            running = running or bool(entry_view.get("running"))
-    run["progress"] = progress
-    run["running"] = running
-    return run
-
-
-@app.post("/agent/sourcing/run-all/stop")
-async def sourcing_run_all_stop():
-    """Stop the shared sourcing run on every agent (hub + sidecars)."""
-    not_hub = _require_hub()
-    if not_hub is not None:
-        return not_hub
-    _sync_all_stop()
-    if _agents.multi_agent_active():
-        for account_id in _agents.sidecar_accounts():
-            port = _agents.port_for_account(account_id)
-            if port is None:
-                continue
-            try:
-                await asyncio.to_thread(
-                    _agents.http_json, "POST",
-                    f"http://127.0.0.1:{port}/sync-all/stop", {}, 5.0)
-            except Exception:
-                pass
-    return sourcing_run_all_status()
 
 
 @app.post("/agent/session-check")

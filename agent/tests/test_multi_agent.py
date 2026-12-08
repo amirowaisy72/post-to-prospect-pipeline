@@ -521,29 +521,6 @@ class TestMainEndpoints:
         assert rows[hub_job]["status"] == "failed"  # not running here
         assert rows[sidecar_job]["status"] == "running"  # untouched
 
-    def test_run_all_behaves_like_sync_all_when_inactive(self):
-        """/agent/sourcing/run-all with multi-agent off is today's
-        POST /sync-all: no sources -> the same 400."""
-        r = self.client.post("/agent/sourcing/run-all", json={"limit": 20})
-        assert r.status_code == 400
-        assert "no joined sources" in r.json()["agents"][0]["detail"]
-
-    def test_run_all_starts_hub_leg(self):
-        """With a joined source and multi-agent off, run-all starts
-        the hub's sync-all and reports it started."""
-        db.upsert_source("src1", "Group", "group",
-                         "https://www.facebook.com/groups/123", 10, "joined", "BT1")
-        r = self.client.post("/agent/sourcing/run-all", json={"limit": 5})
-        assert r.status_code == 202
-        body = r.json()
-        assert body["agents"] == [{"accountId": "", "status": "started",
-                                   "detail": ""}]
-        assert body["runId"]
-        view = self.client.get("/agent/sourcing/run-all").json()
-        assert view["runId"] == body["runId"]
-        assert view["progress"][0]["syncAll"]["total"] == 1
-
-
 # ----------------------------------------------------------------------
 # Lifespan restore: each process restores only its own queue
 # ----------------------------------------------------------------------
