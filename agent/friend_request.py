@@ -1,12 +1,16 @@
-"""Send ONE friend request, only when the owner presses the button for that person.
+"""Send ONE friend request to one person (owner button or the automatic
+friend-first step for a hunted client).
 
 Safety: a daily cap per account, only the profile's own "Add friend" button
 (never the "people you may know" cards), nothing is retried by itself, and a
-checkpoint / block stops it.
+checkpoint / block stops it. Outcomes are explicit states so callers can
+skip instead of guessing: sent | already (pending) | friends | blocked |
+unavailable | failed.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import chat_open
@@ -55,6 +59,31 @@ _FIND_JS = r"""() => {
 }"""
 
 
+# Plain profile-level states Facebook itself shows. Exact phrases only, so a
+# post mentioning "unavailable" can never mark the person unavailable.
+_STATE_JS = r"""() => {
+  const t = ((document.body && document.body.innerText) || '').toLowerCase();
+  const unavailable = ["this content isn't available", "this content isn’t available",
+    "this profile isn't available", "this profile isn’t available",
+    "this page isn't available", "profile unavailable", "page unavailable"];
+  const blocked = ["you're temporarily blocked", "you’re temporarily blocked",
+    "you are temporarily blocked", "we restrict certain activity",
+    "can't send friend requests", "can’t send friend requests",
+    "cannot send friend requests"];
+  if (unavailable.some(p => t.includes(p))) return 'unavailable';
+  if (blocked.some(p => t.includes(p))) return 'blocked';
+  return '';
+}"""
+
+
+def page_state(page) -> str:
+    """'' | 'blocked' | 'unavailable' from what the profile page itself says."""
+    try:
+        return page.evaluate(_STATE_JS) or ""
+    except Exception:
+        return ""
+
+
 def _day_key(account_id: str) -> str:
     return f"friendCount:{account_id}:{datetime.now(timezone.utc).date().isoformat()}"
 
@@ -67,8 +96,17 @@ def sent_today(account_id: str) -> int:
 
 
 def status_of(thread_id: str) -> str:
-    """"" | "sent" | "friends"."""
+    """"" | "sent" (pending) | "friends" | "blocked" | "unavailable"."""
     return db.get_setting(f"friend:{thread_id}", "")
+
+
+def detail_of(thread_id: str) -> dict:
+    """The last recorded outcome {state, detail, account_id, at} or {}."""
+    try:
+        raw = json.loads(db.get_setting(f"friend_detail:{thread_id}", "") or "{}")
+    except ValueError:
+        raw = {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def _look(page) -> str:
@@ -89,13 +127,19 @@ def _snap(page, tag, ctx) -> None:
 
 
 def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
-    """(state, detail): sent | already | friends | failed. Never raises."""
+    """(state, detail): sent | already | friends | blocked | unavailable |
+    failed. Never raises."""
     try:
         url = chat_open.real_profile_url(profile_url) or profile_url
         if not worker._goto(page, url, ctx, "friend_request"):
             return "failed", "The profile page did not load."
         if worker._check_block(page, ctx):
-            return "failed", "Facebook shows a security check or a block. Nothing was sent."
+            return "blocked", "Facebook shows a security check or a block. Nothing was sent."
+        shown = page_state(page)
+        if shown == "unavailable":
+            return "unavailable", "This profile is unavailable on Facebook. Nothing was sent."
+        if shown == "blocked":
+            return "blocked", "Facebook says friend requests are blocked right now. Nothing was sent."
         found = ""
         for _ in range(40):  # a slow PC needs a while to draw the profile
             found = _look(page)
@@ -119,8 +163,8 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             page.wait_for_timeout(500)
             if _look(page) == "sent":
                 return "sent", "Friend request sent."
-        if worker._check_block(page, ctx):
-            return "failed", "Facebook blocked the request."
+        if worker._check_block(page, ctx) or page_state(page) == "blocked":
+            return "blocked", "Facebook blocked the request."
         _snap(page, "friend-unconfirmed", ctx)
         return "failed", "Pressed \"Add friend\" but Facebook did not confirm it. Check the profile before trying again."
     except Exception as exc:  # noqa: BLE001
@@ -134,6 +178,13 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
 def record(thread_id: str, account_id: str, state: str, detail: str) -> None:
     if state == "sent":
         db.set_setting(_day_key(account_id), str(sent_today(account_id) + 1))
-    if state in ("sent", "already", "friends"):
-        db.set_setting(f"friend:{thread_id}", "friends" if state == "friends" else "sent")
-    db.add_chat_event(thread_id, "friend" if state != "failed" else "error", detail[:300])
+    if state in ("sent", "already", "friends", "blocked", "unavailable"):
+        db.set_setting(
+            f"friend:{thread_id}",
+            {"friends": "friends", "blocked": "blocked", "unavailable": "unavailable"}.get(state, "sent"),
+        )
+    db.set_setting(f"friend_detail:{thread_id}", json.dumps({
+        "state": state, "detail": (detail or "")[:300], "account_id": account_id or "",
+        "at": datetime.now(timezone.utc).isoformat(),
+    }))
+    db.add_chat_event(thread_id, "friend" if state not in ("failed", "blocked", "unavailable") else "error", detail[:300])

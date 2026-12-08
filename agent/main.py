@@ -63,6 +63,8 @@ import followups
 import assist
 import friend_auto
 import friend_request
+import outreach_orchestrator
+import shots
 import browser as _browser_mod
 import help_requests
 import stable_mode
@@ -163,6 +165,17 @@ async def _lifespan(_app: FastAPI):
         else:
             _agents.start_hub_watchdog()
         _ensure_stable_thread()
+        _ensure_outreach_thread()
+        _ensure_friend_thread()
+        if not _agents.is_sidecar():
+            # Durable central runs: a run left "running" by a hub
+            # restart is shown as interrupted (never stuck), and
+            # starting again reuses still-running jobs.
+            for _kind, _run in central.recover().items():
+                if _run.get("state") == "interrupted":
+                    agent_log(
+                        f"central {_kind} was interrupted by the "
+                        "restart - start it again from Working as all")
     except Exception as exc:  # noqa: BLE001
         agent_log(f"restoring the send queue failed: {exc}")
     yield
@@ -232,6 +245,8 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/scrape"),
     ("POST", "/sync"),
     ("POST", "/collect-sources"),
+    ("POST", "/stop"),
+    ("POST", "/agent/jobs/pause"),
     ("POST", "/sources/{id}/join"),
     ("POST", "/sources/{id}/check-status"),
     ("GET", "/agent/status"),
@@ -243,6 +258,7 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/agent/signin"),
     ("POST", "/agent/unwatch"),
     ("GET", "/agent/activity"),
+    ("GET", "/health"),
     ("GET", "/agent/logs"),
     ("GET", "/jobs/{id}"),
 )
@@ -330,6 +346,137 @@ async def _account_router(request: Request, call_next):
 _lock = threading.Lock()
 _running_job_id: str | None = None
 _stop_flags: dict[str, bool] = {}
+_stop_requested_at: dict[str, float] = {}
+_stop_db_checked_at: dict[str, float] = {}
+# Jobs paused by central all-accounts Pause: the job waits at its
+# next safe point (should_stop check) until resumed or stopped.
+_paused_jobs: set[str] = set()
+STOP_WARN_SECONDS = 30.0
+
+
+def _job_should_stop(job_id: str) -> bool:
+    """should_stop for sourcing jobs: while the job is paused, wait
+    here (the engine calls this between steps) until Resume or
+    Stop. The DB status is also authoritative (checked at most
+    twice a second): a Stop pressed in Data Sourcing reaches the
+    hub, while the job may run in a sidecar process — the shared
+    stop-requested row is what guarantees that sidecar sees it
+    even if the HTTP forward is missed. This was the BT2 bug: the
+    hub set its own in-memory flag and the sidecar never stopped."""
+    while job_id in _paused_jobs and not _stop_flags.get(job_id):
+        if _db_stop_requested(job_id):
+            break
+        time.sleep(0.5)
+    if _stop_flags.get(job_id):
+        return True
+    return _db_stop_requested(job_id)
+
+
+def _db_stop_requested(job_id: str) -> bool:
+    now = time.monotonic()
+    if now - _stop_db_checked_at.get(job_id, 0.0) < 0.5:
+        return bool(_stop_flags.get(job_id))
+    _stop_db_checked_at[job_id] = now
+    try:
+        row = db.get_job(job_id) or {}
+    except Exception:
+        return bool(_stop_flags.get(job_id))
+    if row.get("status") in ("stop-requested", "stopped"):
+        _stop_flags[job_id] = True
+        _paused_jobs.discard(job_id)
+        return True
+    return bool(_stop_flags.get(job_id))
+
+
+def _set_job_paused(job_id: str, paused: bool) -> bool:
+    if not job_id or db.get_job(job_id) is None:
+        return False
+    if paused:
+        _paused_jobs.add(job_id)
+    else:
+        _paused_jobs.discard(job_id)
+    return True
+
+
+def _stop_watchdog(job_id: str) -> None:
+    """A stop that cannot interrupt a browser step immediately must
+    not sit silently in "Stopping…": after STOP_WARN_SECONDS the
+    job message (shown in Data Sourcing and Working as all) says
+    plainly that it timed out and how to recover."""
+    started = _stop_requested_at.get(job_id) or time.monotonic()
+    while True:
+        time.sleep(min(5.0, STOP_WARN_SECONDS))
+        row = db.get_job(job_id) or {}
+        if row.get("status") != "stop-requested":
+            return
+        elapsed = int(time.monotonic() - started)
+        if elapsed < STOP_WARN_SECONDS:
+            continue
+        db.update_job(
+            job_id,
+            message=(
+                f"Stop requested {elapsed}s ago — the current browser "
+                "step has not finished yet. It will stop at the next "
+                "safe point; if this stays for minutes, restart this "
+                "account's agent from the Agents page."
+            ),
+        )
+        if elapsed > 600:
+            return
+
+
+def _stop_job(job_id: str) -> tuple[int, dict]:
+    """Stop one job in THIS process (queued: removed + stopped;
+    running: stop flag + stop-requested). Shared by POST /stop and
+    central all-accounts Stop. A stale running row with no live
+    job thread in this process settles as stopped at once instead
+    of hanging in Stopping forever."""
+    row = db.get_job(job_id) if job_id else None
+    if row is None:
+        return 404, {"detail": "unknown job"}
+    _stop_flags[job_id] = True
+    _stop_requested_at.setdefault(job_id, time.monotonic())
+    _paused_jobs.discard(job_id)
+    status = row.get("status")
+    if status in ("done", "stopped", "failed", "incomplete"):
+        return 200, {"jobId": job_id, "status": status}
+    if status == "queued":
+        with _lock:
+            _job_queue[:] = [q for q in _job_queue if q[0] != job_id]
+        db.update_job(
+            job_id,
+            status="stopped",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            message="stopped before it started",
+        )
+        return 200, {"jobId": job_id, "status": "stopped"}
+    # running / stop-requested
+    age = None
+    try:
+        started = datetime.fromisoformat(str(row.get("started_at") or ""))
+        age = (datetime.now(timezone.utc) - started).total_seconds()
+    except Exception:
+        age = None
+    if _running_job_id != job_id and (status == "stop-requested"
+                                      or (age is not None and age > 15)):
+        # No live thread here owns it (agent restarted / stale row):
+        # recovery is to settle it, not wait forever.
+        db.update_job(
+            job_id,
+            status="stopped",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            message="Stopped (the job was no longer running).",
+        )
+        return 200, {"jobId": job_id, "status": "stopped"}
+    db.update_job(
+        job_id, status="stop-requested",
+        message="Stop requested — stopping at the next safe point "
+                "(usually a few seconds).")
+    threading.Thread(target=_stop_watchdog, args=(job_id,),
+                     daemon=True).start()
+    return 200, {"jobId": job_id, "status": "stop-requested"}
+
+
 # Jobs the owner started while another one runs: they wait here (status
 # "queued") and start one by one. Chat work never waits for them - the
 # running job steps aside for chat at its next safe point.
@@ -467,6 +614,16 @@ def _run_job_thread(job_id, kind, payload):
     """
     global _running_job_id
     try:
+        # Paused before it started: wait here, browser untouched,
+        # until Resume (or Stop, which the queue logic settles).
+        while job_id in _paused_jobs and not _stop_flags.get(job_id):
+            time.sleep(0.5)
+        if _stop_flags.get(job_id):
+            db.update_job(
+                job_id, status="stopped",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                message="stopped before it started")
+            return
         job = db.get_job(job_id) or {}
         account_id = _browser_account(job.get("account_id") or "")
 
@@ -476,7 +633,7 @@ def _run_job_thread(job_id, kind, payload):
             job_row.update(payload)
             # Between two posts the job lets queued Inbox work run first.
             job_row["yield_fn"] = BROWSER.yield_to_priority
-            should_stop = lambda: _stop_flags.get(job_id, False)  # noqa: E731
+            should_stop = lambda: _job_should_stop(job_id)  # noqa: E731
             note = agent_log
             if kind == "scrape":
                 sourcing_engine.run_scrape(
@@ -515,6 +672,7 @@ def _run_job_thread(job_id, kind, payload):
         except Exception:
             pass
     finally:
+        _paused_jobs.discard(job_id)
         next_job = None
         with _lock:
             if _running_job_id == job_id:
@@ -913,6 +1071,7 @@ def health():
     _ensure_join_recheck()
     _ensure_help_watcher()
     _ensure_friend_thread()
+    _ensure_outreach_thread()
     _ensure_stable_thread()
     if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
         _ensure_comment_thread()
@@ -1094,6 +1253,7 @@ _sync_all_lock = threading.Lock()
 _sync_all: dict = {
     "running": False,
     "stopRequested": False,
+    "paused": False,
     "startedAt": None,
     "finishedAt": None,
     "total": 0,
@@ -1117,6 +1277,8 @@ def _sync_all_worker(limit: int):
     owner starts meanwhile simply queue up."""
     try:
         for i, item in enumerate(list(_sync_all["sources"])):
+            while _sync_all.get("paused") and not _sync_all["stopRequested"]:
+                time.sleep(0.5)
             with _sync_all_lock:
                 if _sync_all["stopRequested"]:
                     for rest in _sync_all["sources"][i:]:
@@ -1333,6 +1495,7 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
         _sync_all.update(
             running=True,
             stopRequested=False,
+            paused=False,
             startedAt=datetime.now(timezone.utc).isoformat(),
             finishedAt=None,
             total=len(sources),
@@ -1354,32 +1517,88 @@ def sync_all_stop():
         if not _sync_all["running"]:
             return _sync_all_view() | {"running": False}
         _sync_all["stopRequested"] = True
+        _sync_all["paused"] = False
     return _sync_all_view()
+
+
+def _set_sync_all_paused(paused: bool) -> dict:
+    """Pause/resume Sync All AND its current scrape job, so Pause
+    holds work already running, not only the next source."""
+    with _sync_all_lock:
+        _sync_all["paused"] = paused
+        job_ids = [src.get("jobId") for src in _sync_all.get("sources", [])
+                   if src.get("status") == "running" and src.get("jobId")]
+    for job_id in job_ids:
+        _set_job_paused(job_id, paused)
+    return _sync_all_view()
+
+
+@app.post("/sync-all/pause")
+async def sync_all_pause(request: Request):
+    """Pause/resume this process's Sync All (central Pause calls
+    this on the owning process). Body: {paused: bool}."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    return _set_sync_all_paused(bool(body.get("paused", True)))
+
+
+@app.post("/agent/jobs/pause")
+async def agent_jobs_pause(request: Request):
+    """Pause/resume one job in this process (central Pause calls
+    this on the owning hub/sidecar). Body: {jobId, paused}."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    job_id = str(body.get("jobId") or "")
+    paused = bool(body.get("paused", True))
+    if not _set_job_paused(job_id, paused):
+        return JSONResponse(status_code=404, content={"detail": "unknown job"})
+    return {"jobId": job_id, "paused": paused}
 
 
 @app.post("/stop")
 async def stop(request: Request):
+    """Stop one job on the process that owns its account. Data
+    Sourcing talks to the hub; a BT2 job runs in BT2's sidecar, so
+    the hub forwards there (and the shared DB stop-requested row
+    is a second guarantee). Central Working-as-all status is
+    synced so both views agree."""
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
         body = {}
-    job_id = body.get("jobId")
+    job_id = str(body.get("jobId") or "")
     row = db.get_job(job_id) if job_id else None
     if row is None:
         return JSONResponse(status_code=404, content={"detail": "unknown job"})
-    _stop_flags[job_id] = True
-    if row.get("status") == "running":
-        db.update_job(job_id, status="stop-requested")
-    elif row.get("status") == "queued":
-        with _lock:
-            _job_queue[:] = [q for q in _job_queue if q[0] != job_id]
-        db.update_job(
-            job_id,
-            status="stopped",
-            finished_at=datetime.now(timezone.utc).isoformat(),
-            message="stopped before it started",
-        )
-        return {"jobId": job_id, "status": "stopped"}
-    return {"jobId": job_id, "status": "stop-requested"}
+    account_id = str(row.get("account_id") or body.get("accountId") or "")
+    port = _central_port(account_id) if account_id else None
+    if port is not None:
+        try:
+            status, content = await asyncio.to_thread(
+                _agents.http_json, "POST", f"http://127.0.0.1:{port}/stop",
+                {"jobId": job_id, "accountId": account_id}, 10.0)
+        except Exception as exc:  # noqa: BLE001
+            # Sidecar unreachable: still record the stop durably so
+            # the job stops at its next checkpoint / on recovery,
+            # and say plainly that confirmation timed out.
+            db.update_job(
+                job_id, status="stop-requested",
+                message="Stop requested, but this account's agent did "
+                        f"not confirm ({exc}). It will stop at the next "
+                        "safe point; if this stays, restart this "
+                        "account's agent from the Agents page.")
+            status, content = 200, {"jobId": job_id,
+                                    "status": "stop-requested",
+                                    "detail": "agent did not confirm"}
+    else:
+        status, content = _stop_job(job_id)
+    if status < 400 and not _agents.is_sidecar():
+        kind = {"collect": "sourcing", "scrape": "scraping",
+                "sync": "scraping"}.get(str(row.get("kind") or ""))
+        if kind and account_id:
+            central.mark_account_stopped(
+                kind, account_id, job_id,
+                stopped=content.get("status") == "stopped")
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.get("/jobs")
@@ -1443,6 +1662,462 @@ def _origin_fields(body: dict) -> dict:
     return out
 
 
+
+# ----------------------------------------------------------------------
+# Hunted-client outreach integration (1.8.9): friend first, one
+# AI-chosen strategy, durable pending contact, reply priority and
+# the WhatsApp-success Telegram report. The pieces live in
+# outreach_orchestrator / comment_flow / chat / telegram_report;
+# this is the wiring between them and the owner endpoints.
+# ----------------------------------------------------------------------
+def _serves_account(account_id: str) -> bool:
+    """Multi-agent ownership: a sidecar serves only its account, the
+    hub only its own; single-agent serves everything. Prevents two
+    processes dispatching/capturing for the same account."""
+    if _agents.is_sidecar():
+        return (account_id or "") == _agents.own_account_id()
+    if _agents.multi_agent_active():
+        return (account_id or "") == _agents.hub_account_id()
+    return True
+
+
+def _legacy_active_chat(thread_id: str) -> bool:
+    """A chat that already started before outreach registration
+    (legacy active / first message sent): never re-gated, never
+    friend-first retroactively, owner messages keep working."""
+    if outreach_orchestrator.status(thread_id):
+        return False
+    row = db.get_chat_thread(thread_id) or {}
+    return row.get("status") == "active" or bool(row.get("first_sent_at"))
+
+
+def _register_outreach(item: dict, route: str, payload: dict) -> dict | None:
+    """Register a hunted client + durably queue the intended contact.
+    None for a legacy already-active chat (caller keeps old flow)."""
+    thread_id = str(item.get("threadId") or "")
+    if _legacy_active_chat(thread_id):
+        return None
+    reg = outreach_orchestrator.register_client(
+        {**item, "intendedRoute": route, "pendingPayload": payload})
+    if reg.get("ok") and not reg.get("duplicate"):
+        outreach_orchestrator.queue_contact(thread_id, route, payload)
+    _ensure_friend_thread()
+    _ensure_outreach_thread()
+    return reg
+
+
+def _ensure_watch_for(account_id: str, thread: dict, config: dict | None = None) -> None:
+    if chat.add_watch_thread(account_id, thread):
+        _ensure_watch_thread()
+        _ensure_drafter_thread()
+        return
+    if config and not chat.is_watching() and _serves_account(account_id):
+        # Owner started this contact, so it is approved: start the
+        # watcher from the stored script/caps instead of leaving
+        # replies unwatched (e.g. comment endpoint, AI chose Messenger).
+        chat.set_watch({
+            "accountId": account_id,
+            "threads": [thread],
+            "script": config.get("script") or {},
+            "model": config.get("model") or "",
+            "ollamaUrl": config.get("ollamaUrl") or "",
+            "dailyCap": _int(config.get("dailyCap")) or 45,
+            "reviewReplies": config.get("review", True),
+        })
+        _ensure_watch_thread()
+        _ensure_drafter_thread()
+
+
+def _outreach_comment_enqueue(rec: dict) -> dict:
+    import comment_flow
+
+    pending = rec.get("pending_payload") or {}
+    tid = rec["thread_id"]
+    if pending.get("commentCap") is not None:
+        db.set_setting("commentCap", _int(pending.get("commentCap"),
+                                           comment_flow.DEFAULT_COMMENT_CAP))
+    item = {
+        "threadId": tid,
+        "accountId": rec.get("account_id") or pending.get("accountId") or "",
+        "profileUrl": rec.get("profile_url") or pending.get("profileUrl") or "",
+        "profileName": rec.get("profile_name") or pending.get("profileName") or "",
+        "commentUrl": rec.get("comment_url") or pending.get("commentUrl") or "",
+        "postUrl": rec.get("post_url") or pending.get("postUrl") or "",
+        "sourceType": rec.get("source_type") or pending.get("sourceType") or "comment",
+        "sourceText": rec.get("source_text") or pending.get("sourceText") or "",
+        "topic": rec.get("topic") or pending.get("topic") or "",
+        "endGoal": rec.get("end_goal") or pending.get("endGoal") or "",
+    }
+    # Chosen route is comment: a queued Messenger start for the same
+    # person must never also go out (no conflicting contact).
+    chat.drop_queued(tid)
+    res = comment_flow.enqueue([item], review=bool(pending.get("review", True)))
+    if res.get("queued"):
+        db.drop_unsent_agent_messages(tid)
+        _ensure_comment_thread()
+        return {"ok": True, **res}
+    rejected = res.get("rejected") or []
+    if rejected and "already in the comment flow" in str(rejected[0].get("reason") or ""):
+        _ensure_comment_thread()
+        return {"ok": True, "queued": 0, "detail": "already in the comment flow"}
+    return {"ok": False, **res,
+            "reason": str((rejected[0] or {}).get("reason") or "comment was not queued") if rejected else "comment was not queued"}
+
+
+def _outreach_messenger_start(rec: dict) -> dict:
+    pending = dict(rec.get("pending_payload") or {})
+    tid = rec["thread_id"]
+    account_id = rec.get("account_id") or pending.get("accountId") or ""
+    profile_url = rec.get("profile_url") or pending.get("profileUrl") or ""
+    profile_name = rec.get("profile_name") or pending.get("profileName") or ""
+    source_text = rec.get("source_text") or pending.get("sourceText") or ""
+    topic = rec.get("topic") or pending.get("topic") or ""
+    end_goal = rec.get("end_goal") or pending.get("endGoal") or ""
+    script = pending.get("script") if isinstance(pending.get("script"), dict) else {}
+    first = str(pending.get("firstMessage") or "").strip()
+    origin = {k: pending[k] for k in ("origin", "promptVersion", "panelText") if k in pending}
+    if not first:
+        # Chosen route differs from the endpoint used (owner pressed
+        # comment, AI chose Messenger): write the first message with
+        # the existing local first-message logic, origin-safe.
+        flagged = audit.flag_for(db, profile_url)
+        if flagged:
+            return {"ok": False, "reason": f"{audit.LABEL}: {flagged}"}
+        if audit.foreign_claim(db, profile_url, source_text):
+            return {"ok": False, "reason": "the quoted text was written by someone else, not by this person"}
+        url = str(pending.get("ollamaUrl") or "").strip()
+        analysis_model = str(pending.get("model") or "").strip()
+        model, _note = ai_roles.write_model(pending.get("writeModel") or "", analysis_model, url)
+        result = first_message.generate(
+            profile_name, rec.get("source_type") or pending.get("sourceType") or "comment",
+            source_text, script, str(pending.get("postText") or ""),
+            model=model, provider="ollama", ollama_url=url,
+            topic=topic, end_goal=end_goal)
+        first = str(result.get("text") or "").strip()
+        if not first:
+            return {"ok": False,
+                    "reason": str(result.get("error") or "the local model wrote no first message")}
+        if result.get("source") == "ai":
+            send_gate.remember(db, profile_url, profile_name, first, source_text,
+                               result.get("promptVersion") or "")
+            origin = {"origin": "ai", "promptVersion": result.get("promptVersion") or "",
+                      "panelText": first}
+    daily_cap = _int(pending.get("dailyCap"))
+    if daily_cap <= 0:
+        snap = chat._watch_snapshot()
+        daily_cap = int(snap.get("daily_cap") or 0) if snap.get("account_id") == account_id else 0
+    if daily_cap <= 0:
+        daily_cap = 45  # same fallback as /chat/retry
+    payload = {
+        "accountId": account_id,
+        "threadId": tid,
+        "messageId": pending.get("messageId") or f"outreach-{tid}",
+        "profileUrl": profile_url,
+        "profileName": profile_name,
+        "sourceType": rec.get("source_type") or pending.get("sourceType") or "comment",
+        "sourceText": source_text,
+        "firstMessage": first,
+        **origin,
+        "script": script,
+        "model": str(pending.get("model") or "").strip(),
+        "provider": "ollama",
+        "ollamaUrl": str(pending.get("ollamaUrl") or "").strip(),
+        "topic": topic,
+        "endGoal": end_goal,
+        "dailyCap": daily_cap,
+        "newChatCap": _int(pending.get("newChatCap")),
+    }
+    # Chosen route is Messenger: no comment action may also post.
+    action = db.get_comment_action(tid)
+    if action and action.get("state") in ("queued", "review", "approved"):
+        db.upsert_comment_action(tid, state="failed",
+                                 last_error="AI contact strategy is Messenger for this client")
+    queued = chat.enqueue_starts([payload])
+    if not queued:
+        already = any(r["thread_id"] == tid for r in db.queue_list())
+        if not already:
+            return {"ok": False, "reason": "Messenger start was not queued"}
+    _ensure_start_queue_thread()
+    _ensure_watch_for(account_id, {
+        "threadId": tid, "profileUrl": profile_url, "profileName": profile_name,
+        "sourceType": payload["sourceType"], "sourceText": source_text,
+        "topic": topic, "endGoal": end_goal}, config=payload)
+    return {"ok": True, "queued": queued or 1}
+
+
+_whatsapp_busy: set = set()
+_whatsapp_lock = threading.Lock()
+_WHATSAPP_SCROLL_JS = """(arg) => {
+  const els = [document.scrollingElement, ...document.querySelectorAll('div')].filter(Boolean);
+  let best = null;
+  for (const e of els) {
+    if (e.scrollHeight > e.clientHeight + 50 && (!best || e.scrollHeight > best.scrollHeight)) best = e;
+  }
+  if (!best) return null;
+  if (arg === 'top') best.scrollTop = 0;
+  else if (arg === 'down') best.scrollTop = Math.min(best.scrollHeight,
+    best.scrollTop + Math.max(300, best.clientHeight * 0.85));
+  return {top: best.scrollTop, height: best.scrollHeight, client: best.clientHeight};
+}"""
+_INACCESSIBLE = ("this content isn't available", "this content isn’t available",
+                 "this profile isn't available", "profile unavailable",
+                 "page unavailable", "log in to facebook", "checkpoint")
+
+
+def _page_inaccessible(page) -> str:
+    try:
+        body = (page.inner_text("body") or "").lower()
+    except Exception:
+        return ""
+    for phrase in _INACCESSIBLE:
+        if phrase in body:
+            return f"page not accessible ({phrase})"
+    return ""
+
+
+def _capture_whatsapp_screenshots(thread_id: str, force: bool = False) -> dict:
+    """Complete chat screenshots in sequence + friends-list and
+    home/profile screenshots where account-visible. Inaccessible
+    captures are recorded plainly. Reuses the browser page/shots
+    infrastructure at chat priority; stored paths are reused on a
+    retry so Telegram parts stay aligned."""
+    import json as _json
+
+    if not force:
+        try:
+            stored = _json.loads(db.get_setting(f"whatsapp_shots:{thread_id}", "") or "{}")
+        except ValueError:
+            stored = {}
+        if isinstance(stored, dict) and stored:
+            return stored
+    row = db.get_chat_thread(thread_id) or {}
+    account_id = row.get("account_id") or ""
+    profile_url = (row.get("profile_url") or "").strip()
+    thread_url = (row.get("messenger_thread_url") or "").strip()
+
+    def _shot(page, label):
+        name = shots.save(page, thread_id, label)
+        path = shots.path_of(name) if name else None
+        return str(path) if path else ""
+
+    def _cap(page):
+        worker = FacebookWorker()
+        ctx = {"note": agent_log, "should_stop": lambda: False,
+               "profile_name": row.get("profile_name") or ""}
+        out: dict = {}
+        # Complete chat, top to bottom, in sequence.
+        if not thread_url:
+            out["chat"] = [{"unavailable_reason": "no Messenger thread link stored for this chat"}]
+        elif not worker._goto(page, thread_url, ctx, "whatsapp_chat"):
+            out["chat"] = [{"unavailable_reason": "the Messenger chat page did not load"}]
+        elif _page_inaccessible(page):
+            out["chat"] = [{"unavailable_reason": _page_inaccessible(page)}]
+        else:
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            try:
+                page.evaluate(_WHATSAPP_SCROLL_JS, "top")
+            except Exception:
+                pass
+            seq = []
+            last_top = None
+            for i in range(1, 9):
+                try:
+                    page.wait_for_timeout(700)
+                except Exception:
+                    pass
+                path = _shot(page, f"whatsapp-chat-{i}")
+                if path:
+                    seq.append(path)
+                try:
+                    pos = page.evaluate(_WHATSAPP_SCROLL_JS, "down") or {}
+                except Exception:
+                    pos = {}
+                top = pos.get("top")
+                if top is None or top == last_top:
+                    break
+                last_top = top
+                if pos.get("height") and pos.get("client") and \
+                        top + pos["client"] >= pos["height"] - 5:
+                    # One last shot at the very bottom, then stop.
+                    try:
+                        page.wait_for_timeout(700)
+                    except Exception:
+                        pass
+                    path = _shot(page, f"whatsapp-chat-{len(seq) + 1}")
+                    if path:
+                        seq.append(path)
+                    break
+            out["chat"] = seq or [{"unavailable_reason": "chat screenshot could not be taken"}]
+        # Friends list + home/profile, where account-visible.
+        friends_url = ""
+        if profile_url and "facebook.com" in profile_url and "/groups/" not in profile_url:
+            friends_url = profile_url.rstrip("/") + "/friends"
+        for kind, url, label in (("friends_list", friends_url, "whatsapp-friends"),
+                                 ("home_profile", profile_url, "whatsapp-profile")):
+            if not url:
+                out[kind] = {"unavailable_reason": "no profile link stored for this client"}
+                continue
+            if not worker._goto(page, url, ctx, label):
+                out[kind] = {"unavailable_reason": "the page did not load"}
+                continue
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            reason = _page_inaccessible(page)
+            if reason:
+                out[kind] = {"unavailable_reason": reason}
+                continue
+            path = _shot(page, label)
+            out[kind] = path or {"unavailable_reason": "screenshot could not be taken"}
+        return out
+
+    try:
+        result = BROWSER.run_with_page(
+            _browser_account(account_id), False, _cap, priority=PRIORITY_CHAT)
+    except Exception as exc:  # noqa: BLE001 - recorded plainly, never blocks completion
+        reason = f"screenshot capture failed ({type(exc).__name__})"
+        result = {"chat": [{"unavailable_reason": reason}],
+                  "friends_list": {"unavailable_reason": reason},
+                  "home_profile": {"unavailable_reason": reason}}
+    try:
+        db.set_setting(f"whatsapp_shots:{thread_id}", _json.dumps(result))
+    except Exception:
+        pass
+    return result
+
+
+def _send_whatsapp_report(thread_id: str, force: bool = False,
+                          manual: bool = False) -> tuple[bool, str]:
+    """Capture (unless already fully sent) + idempotent WhatsApp
+    success report. Manual sends bypass the enabled switch and send
+    only missing parts unless force is explicit."""
+    import telegram_report
+
+    cfg = telegram_report.get_config()
+    if not manual and not (cfg["enabled"] and cfg["token"] and cfg["chatId"]):
+        return False, "Telegram report is off or not set up."
+    state = telegram_report.whatsapp_status_of(thread_id)
+    if state.get("state") == "sent" and not force and not state.get("missing_screenshots"):
+        db.set_setting(f"whatsapp_report_pending:{thread_id}", "")
+        return True, "already sent"
+    db.set_setting(f"whatsapp_report_last_attempt:{thread_id}", str(time.time()))
+    screenshots = _capture_whatsapp_screenshots(thread_id, force=force)
+    ok, msg = outreach_orchestrator.whatsapp_group_success(
+        thread_id, screenshots=screenshots, force=force)
+    if ok:
+        db.set_setting(f"whatsapp_report_pending:{thread_id}", "")
+    return ok, msg
+
+
+def _whatsapp_report_async(thread_id: str, force: bool = False,
+                           manual: bool = False) -> bool:
+    """Background WhatsApp report; never blocks chat completion."""
+    with _whatsapp_lock:
+        if thread_id in _whatsapp_busy:
+            return False
+        _whatsapp_busy.add(thread_id)
+
+    def _run():
+        try:
+            _send_whatsapp_report(thread_id, force=force, manual=manual)
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"WhatsApp Telegram report failed: {exc}")
+        finally:
+            with _whatsapp_lock:
+                _whatsapp_busy.discard(thread_id)
+
+    threading.Thread(target=_run, name="whatsapp-report", daemon=True).start()
+    return True
+
+
+def _outreach_pump_once(generate=None) -> dict:
+    """One integration pass: dispatch queued contacts whose friend
+    step succeeded (AI strategy inside dispatch), keep the friend /
+    comment / watch threads alive, and fire pending WhatsApp reports."""
+    summary = {"dispatched": 0, "waiting_friend": 0, "whatsapp": 0}
+    if chat.stopped_by_owner():
+        return summary
+    if outreach_orchestrator.pending_friend_clients():
+        _ensure_friend_thread()
+        summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
+    try:
+        if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
+            _ensure_comment_thread()
+    except Exception:
+        pass
+    if chat.is_watching():
+        _ensure_watch_thread()
+        _ensure_drafter_thread()
+    now = datetime.now(timezone.utc)
+    for rec in outreach_orchestrator.pending_dispatch_clients():
+        if not _serves_account(rec.get("account_id") or ""):
+            continue  # owning sidecar/hub dispatches its own clients
+        nxt = rec.get("next_attempt_at") or ""
+        if nxt:
+            try:
+                if datetime.fromisoformat(nxt) > now:
+                    continue
+            except ValueError:
+                pass
+        pending = rec.get("pending_payload") or {}
+        cap = _int(pending.get("dailyCap"))
+        remaining = (cap - chat.count_sent_today(rec.get("account_id") or "")) if cap > 0 else None
+        step = outreach_orchestrator.dispatch(
+            rec["thread_id"],
+            comment_enqueue=_outreach_comment_enqueue,
+            messenger_start=_outreach_messenger_start,
+            generate=generate,
+            model=str(pending.get("model") or ""),
+            ollama_url=str(pending.get("ollamaUrl") or ""),
+            messenger_cap_remaining=remaining)
+        if step.get("action") in outreach_orchestrator.STRATEGIES:
+            summary["dispatched"] += 1
+    for row in db.list_chat_threads():
+        if not _serves_account(row.get("account_id") or ""):
+            continue  # capture from the owning account's browser only
+        tid = row["id"]
+        if not db.get_setting(f"whatsapp_report_pending:{tid}", ""):
+            continue
+        if not outreach_orchestrator.whatsapp_join_indicated(row):
+            continue
+        try:
+            last = float(db.get_setting(f"whatsapp_report_last_attempt:{tid}", "0") or 0)
+        except ValueError:
+            last = 0
+        if last and time.time() - last < 600:
+            continue  # failed recently: retry later, no tight loop
+        if _whatsapp_report_async(tid):
+            summary["whatsapp"] += 1
+    return summary
+
+
+_outreach_thread = None
+_outreach_lock = threading.Lock()
+
+
+def _ensure_outreach_thread() -> None:
+    global _outreach_thread
+    with _outreach_lock:
+        if _outreach_thread is not None and _outreach_thread.is_alive():
+            return
+
+        def _loop():
+            while True:
+                try:
+                    _outreach_pump_once()
+                except Exception as exc:  # noqa: BLE001
+                    agent_log(f"outreach pump failed: {exc}")
+                threading.Event().wait(15)
+
+        _outreach_thread = threading.Thread(
+            target=_loop, name="outreach-pump", daemon=True)
+        _outreach_thread.start()
+
+
 @app.post("/chat/start")
 async def chat_start_endpoint(request: Request):
     """Send the first message to a newly approved candidate.
@@ -1473,13 +2148,6 @@ async def chat_start_endpoint(request: Request):
             status_code=400,
             content={"detail": "profileUrl is not a valid Facebook URL"},
         )
-    with _lock:
-        if _chat_start_busy:
-            return JSONResponse(
-                status_code=409, content={"detail": "a chat start is already running"}
-            )
-        _chat_start_busy = True
-        _chat_start_thread_id = thread_id
     try:
         daily_cap = int(body.get("dailyCap") or 0)
     except (TypeError, ValueError):
@@ -1497,17 +2165,50 @@ async def chat_start_endpoint(request: Request):
         "script": body.get("script") if isinstance(body.get("script"), dict) else {},
         # The first message is written by the LOCAL model only (never a cloud one).
         "model": (body.get("model") or "").strip(),
+        "writeModel": (body.get("writeModel") or "").strip(),
         "provider": "ollama",
         "ollamaUrl": (body.get("ollamaUrl") or "").strip(),
         "topic": (body.get("topic") or "").strip(),
         "endGoal": (body.get("endGoal") or "").strip(),
         "dailyCap": daily_cap,
         "newChatCap": _int(body.get("newChatCap")),
+        "commentUrl": (body.get("commentUrl") or "").strip(),
+        "postUrl": (body.get("postUrl") or "").strip(),
+        "postText": body.get("postText") or "",
+        "sourceJoined": body.get("sourceJoined", body.get("groupJoined")),
+        "review": body.get("review", True),
+        "commentCap": body.get("commentCap"),
     }
     if payload.get("origin"):
         send_gate.set_origin(db, payload["messageId"], payload["origin"], payload.get("promptVersion") or "",
                              payload["sourceText"])
     chat._CANCELLED.discard(thread_id)
+    if not _legacy_active_chat(thread_id):
+        # Hunted client: register cross-account, friend request
+        # first, AI chooses comment vs Messenger, intended payload
+        # durably queued until the friend step succeeds.
+        reg = _register_outreach({**body, **payload}, "messenger", payload)
+        rec = (reg or {}).get("record") or {}
+        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+            return JSONResponse(status_code=409, content={
+                "detail": f"no contact: {rec.get('stage') or 'duplicate'}",
+                "threadId": thread_id, "status": rec.get("stage") or "duplicate"})
+        if rec.get("contact_state") in ("started", "sent"):
+            return JSONResponse(status_code=409, content={
+                "detail": "contact already started for this client",
+                "threadId": thread_id, "status": "already-started"})
+        return JSONResponse(status_code=202, content={
+            "threadId": thread_id, "status": "queued",
+            "stage": rec.get("stage") or "friend_pending",
+            "strategy": rec.get("strategy") or None})
+    with _lock:
+        if _chat_start_busy:
+            return JSONResponse(
+                status_code=409, content={"detail": "a chat start is already running"}
+            )
+        _chat_start_busy = True
+        _chat_start_thread_id = thread_id
     thread = threading.Thread(target=_run_chat_start, args=(payload,), daemon=True)
     thread.start()
     return JSONResponse(
@@ -1573,21 +2274,42 @@ async def chat_start_batch_endpoint(request: Request):
                 "sourceText": it.get("sourceText") or "",
                 "firstMessage": first_message,
                 **_origin_fields(it),
-                "script": {},
-                "model": "",
+                "script": it.get("script") if isinstance(it.get("script"), dict) else {},
+                "model": (it.get("model") or "").strip(),
+                "writeModel": (it.get("writeModel") or "").strip(),
                 "provider": "ollama",
-                "ollamaUrl": "",
+                "ollamaUrl": (it.get("ollamaUrl") or "").strip(),
                 "topic": (it.get("topic") or "").strip(),
                 "endGoal": (it.get("endGoal") or "").strip(),
                 "dailyCap": daily_cap,
                 "newChatCap": _int(it.get("newChatCap")),
+                "commentUrl": (it.get("commentUrl") or "").strip(),
+                "postUrl": (it.get("postUrl") or "").strip(),
+                "postText": it.get("postText") or "",
+                "sourceJoined": it.get("sourceJoined", it.get("groupJoined")),
+                "review": it.get("review", body.get("review", True)),
+                "commentCap": it.get("commentCap", body.get("commentCap")),
             }
         )
     if payloads:
         chat.clear_stop()
-    queued = chat.enqueue_starts(payloads) if payloads else 0
-    if queued:
-        _ensure_start_queue_thread()
+    queued = 0
+    for payload in payloads:
+        # Friend first + AI strategy: durably queue the intended
+        # Messenger payload; the pump dispatches the chosen route
+        # after the friend step succeeds.
+        reg = _register_outreach(payload, "messenger", payload)
+        rec = (reg or {}).get("record") or {}
+        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+            rejected.append({"threadId": payload["threadId"],
+                             "reason": f"no contact: {rec.get('stage') or 'duplicate'}"})
+            continue
+        if rec.get("contact_state") in ("started", "sent"):
+            rejected.append({"threadId": payload["threadId"],
+                             "reason": "contact already started for this client"})
+            continue
+        queued += 1
     return {"queued": queued, "rejected": rejected}
 
 
@@ -1763,7 +2485,15 @@ async def chat_complete_endpoint(request: Request):
         followups.clear(thread_id)
         import telegram_report
 
-        telegram_report.report_async(thread_id)  # background; never blocks or breaks completing
+        # Manual complete where the end goal is the WhatsApp group:
+        # capture + WhatsApp-success report in the background.
+        # Otherwise the completed-lead report. Neither blocks here.
+        if outreach_orchestrator.is_whatsapp_group_goal(row.get("end_goal") or ""):
+            db.set_setting(f"whatsapp_report_pending:{thread_id}", "1")
+            _ensure_outreach_thread()
+            _whatsapp_report_async(thread_id)
+        else:
+            telegram_report.report_async(thread_id)
     return {"ok": True, "status": "completed" if done else "active"}
 
 
@@ -1862,18 +2592,40 @@ async def telegram_test(request: Request):
 
 @app.post("/telegram/send")
 async def telegram_send(request: Request):
-    """Send (or re-send) the report of one chat by hand."""
+    """Send the report of one chat by hand: only the missing parts,
+    unless force=true is explicit. A completed WhatsApp-group chat
+    sends the WhatsApp-success report (capturing screenshots first);
+    already-sent parts are never duplicated without force."""
     import telegram_report
 
     body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     thread_id = str(body.get("threadId") or "").strip()
-    if not thread_id or not db.get_chat_thread(thread_id):
+    row = db.get_chat_thread(thread_id) if thread_id else None
+    if not thread_id or not row:
         return JSONResponse(status_code=404, content={"detail": "unknown chat"})
-    ok, msg = await asyncio.to_thread(telegram_report.send_report, thread_id)
+    force = bool(body.get("force"))
+    kind = str(body.get("kind") or "").strip().lower()
+    port = _central_port(row.get("account_id") or "")
+    if port is not None:
+        # Capture/send on the sidecar that owns this account's
+        # browser; the hub must never open that profile itself.
+        status, view = await asyncio.to_thread(
+            _agents.http_json, "POST",
+            f"http://127.0.0.1:{port}/telegram/send",
+            {"threadId": thread_id, "force": force, "kind": kind}, 120.0)
+        return JSONResponse(status_code=status, content=view)
+    whatsapp = kind in ("whatsapp", "whatsapp_success") or (
+        kind != "completed" and outreach_orchestrator.whatsapp_join_indicated(row))
+    if whatsapp:
+        ok, msg = await asyncio.to_thread(
+            _send_whatsapp_report, thread_id, force, True)
+    else:
+        ok, msg = await asyncio.to_thread(
+            telegram_report.send_report, thread_id, force=force)
     if not ok:
         return JSONResponse(status_code=400, content={"detail": msg})
-    return {"ok": True}
+    return {"ok": True, "detail": msg, "kind": "whatsapp_success" if whatsapp else "completed"}
 
 
 # ---- Data Sourcing "People": read the members of a group (opt-in, capped, paced) ----
@@ -2030,11 +2782,58 @@ async def comment_start_batch(request: Request):
             chat.drop_queued(tid)
             db.drop_unsent_agent_messages(tid)
             db.set_chat_thread(tid, problem="", last_error="")
-    res = comment_flow.enqueue(ok_items, review=bool(body.get("review", True)))
-    res["rejected"] = rejected + res["rejected"]
-    if res["queued"]:
+    queued = 0
+    for it in ok_items:
+        tid = str(it.get("threadId") or "").strip()
+        if not tid:
+            continue
+        if not (it.get("commentUrl") or it.get("postUrl")):
+            rejected.append({"threadId": tid,
+                             "reason": "no comment or post link - re-sync the source"})
+            continue
+        flagged = audit.flag_for(db, it.get("profileUrl") or "")
+        if flagged:
+            rejected.append({"threadId": tid, "reason": f"{audit.LABEL}: {flagged}"})
+            continue
+        if _legacy_active_chat(tid):
+            res = comment_flow.enqueue([it], review=bool(body.get("review", True)))
+            queued += int(res.get("queued") or 0)
+            rejected += res.get("rejected") or []
+            continue
+        # Hunted client: friend first, AI chooses the route, the
+        # intended comment payload is durably queued until then.
+        payload = {
+            **it,
+            "review": bool(body.get("review", True)),
+            "commentCap": body.get("commentCap"),
+            "script": it.get("script") if isinstance(it.get("script"), dict) else body.get("script") if isinstance(body.get("script"), dict) else {},
+            "model": (it.get("model") or body.get("model") or "").strip(),
+            "writeModel": (it.get("writeModel") or body.get("writeModel") or "").strip(),
+            "ollamaUrl": (it.get("ollamaUrl") or body.get("ollamaUrl") or "").strip(),
+            "dailyCap": _int(it.get("dailyCap", body.get("dailyCap"))),
+            "newChatCap": _int(it.get("newChatCap", body.get("newChatCap"))),
+            "firstMessage": it.get("firstMessage") or "",
+            "messageId": it.get("messageId") or "",
+            **_origin_fields(it),
+        }
+        reg = _register_outreach({**it, "sourceJoined": it.get("sourceJoined")},
+                                 "comment", payload)
+        rec = (reg or {}).get("record") or {}
+        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+            rejected.append({"threadId": tid,
+                             "reason": f"no contact: {rec.get('stage') or 'duplicate'}"})
+            continue
+        if rec.get("contact_state") in ("started", "sent"):
+            rejected.append({"threadId": tid,
+                             "reason": "contact already started for this client"})
+            continue
+        queued += 1
+    if queued:
         _ensure_comment_thread()
-    return res
+        _ensure_friend_thread()
+        _ensure_outreach_thread()
+    return {"queued": queued, "rejected": rejected}
 
 
 @app.post("/comment/approve")
@@ -2065,40 +2864,79 @@ async def comment_reject(request: Request):
 _comment_thread = None
 
 
-def _comment_loop():
-    """Drafts (local model, no browser), then posts approved comments and
-    monitors replies - all on the single browser queue at LOW priority."""
+def _comment_pass_once() -> dict:
+    """One comment pass. Reply monitoring is PRIORITY work: every
+    active action is checked now (priority=True, no 30-minute due
+    wait) on the priority browser queue, before approved-comment
+    posting at background priority."""
     import comment_flow
 
-    last_monitor = 0.0
-    idle = 0
+    summary = {"monitored": 0, "posted": 0}
+    served = None
+    if _agents.is_sidecar():
+        served = _agents.own_account_id()
+    elif _agents.multi_agent_active():
+        served = _agents.hub_account_id()
+    comment_flow.draft_pass(note=agent_log, account_id=served)
+    if chat.stopped_by_owner():
+        return summary
+    active = [a for a in db.list_comment_actions(comment_flow.ACTIVE_STATES)
+              if _serves_account(a.get("account_id") or "")]
+    if active:
+        for acct in {a.get("account_id") or "" for a in active}:
+            def _monitor(page, acct=acct):
+                return comment_flow.monitor_pass(
+                    FacebookWorker(), page, note=agent_log, priority=True,
+                    account_id=acct)
+
+            result = BROWSER.run_with_page(
+                _browser_account(acct), False, _monitor, priority=PRIORITY_CHAT)
+            if isinstance(result, dict):
+                summary["monitored"] += int(result.get("checked") or 0)
+        # They messaged first: make sure the watcher/drafter run.
+        for action in db.list_comment_actions(("they-messaged",)):
+            if not _serves_account(action.get("account_id") or ""):
+                continue
+            row = db.get_chat_thread(action["thread_id"]) or {}
+            _ensure_watch_for(row.get("account_id") or action.get("account_id") or "", {
+                "threadId": action["thread_id"],
+                "profileUrl": row.get("profile_url") or action.get("profile_url") or "",
+                "profileName": row.get("profile_name") or action.get("profile_name") or "",
+                "sourceType": row.get("source_type") or action.get("source_type") or "comment",
+                "sourceText": row.get("source_text") or action.get("their_text") or "",
+                "topic": row.get("topic") or action.get("topic") or "",
+                "endGoal": row.get("end_goal") or action.get("end_goal") or ""})
+    approved = [a for a in db.list_comment_actions(("approved",))
+                if _serves_account(a.get("account_id") or "")]
+    if approved:
+        for acct in {a.get("account_id") or "" for a in approved}:
+            def _post(page, acct=acct):
+                return comment_flow.post_pass(
+                    FacebookWorker(), page, note=agent_log, account_id=acct)
+
+            result = BROWSER.run_with_page(
+                _browser_account(acct), False, _post, priority=PRIORITY_BACKGROUND)
+            summary["posted"] += int(result or 0)
+    return summary
+
+
+def _comment_loop():
+    """Drafts, priority reply monitoring at immediate cadence, then
+    approved-comment posting. The short wait keeps replies immediate
+    without spinning when there is nothing active."""
     while True:
         try:
-            comment_flow.draft_pass(note=agent_log)
-            if chat.stopped_by_owner():
-                threading.Event().wait(15)
-                continue
-            work = bool(db.list_comment_actions(("approved",)))
-            monitor_due = (
-                bool(db.list_comment_actions(comment_flow.ACTIVE_STATES))
-                and time.monotonic() - last_monitor >= 60
-            )
-            if work or monitor_due:
-                accounts = {a.get("account_id") or "" for a in db.list_comment_actions(("approved", *comment_flow.ACTIVE_STATES))}
-                for acct in accounts or {""}:
-                    account = _browser_account(acct)
-
-                    def _pass(page, acct=acct):
-                        worker = FacebookWorker()
-                        comment_flow.post_pass(worker, page, note=agent_log)
-                        comment_flow.monitor_pass(worker, page, note=agent_log)
-
-                    BROWSER.run_with_page(account, False, _pass, priority=PRIORITY_BACKGROUND)
-                last_monitor = time.monotonic()
-            idle = 0 if (work or monitor_due) else idle + 1
+            _comment_pass_once()
         except Exception as exc:  # noqa: BLE001
             agent_log(f"comment loop failed: {exc}")
-        threading.Event().wait(15)
+        try:
+            import comment_flow
+
+            active = bool(db.list_comment_actions(
+                ("approved", *comment_flow.ACTIVE_STATES)))
+        except Exception:
+            active = False
+        threading.Event().wait(5 if active else 15)
 
 
 _friend_thread = None
@@ -2229,6 +3067,9 @@ async def chat_friend_request(request: Request):
         return JSONResponse(status_code=404, content={"detail": "This chat has no Facebook profile link."})
     acct = row.get("account_id") or (body.get("accountId") or "")
     if friend_request.sent_today(acct) >= friend_request.DAILY_CAP:
+        outreach_orchestrator.record_friend_result(
+            thread_id, "capped", "Daily friend-request cap reached; queued contact waits.", acct)
+        _ensure_outreach_thread()
         return JSONResponse(status_code=429, content={"detail": f"Daily friend request limit reached ({friend_request.DAILY_CAP}). Try tomorrow."})
     account = _browser_account(acct)
     ctx = {"note": agent_log, "should_stop": lambda: False}
@@ -2241,6 +3082,8 @@ async def chat_friend_request(request: Request):
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=502, content={"detail": str(exc)})
     friend_request.record(thread_id, acct, state, detail)
+    outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
+    _ensure_outreach_thread()  # queued contact dispatches after friend success
     agent_log(f"friend request {name}: {state} - {detail}")
     return {"state": state, "detail": detail}
 
@@ -2739,6 +3582,18 @@ def agents_logs_endpoint(account_id: str):
 # ----------------------------------------------------------------------
 # Central all-account controls (Working as all dashboard)
 # ----------------------------------------------------------------------
+# One run per kind across every available account. Routing is
+# strict: in BitBrowser multi-agent mode a sidecar account's work
+# runs ONLY on its sidecar and the hub account's only on the hub —
+# an unmapped account is refused plainly, never run on the hub by
+# mistake. Chromium mode runs accounts sequentially in this
+# process, exactly as before. Pause/Resume/Stop propagate to the
+# owning process for every account. Transient failures (BitBrowser
+# or sidecar timeouts) wait and retry — the first account never
+# fails immediately while another starts.
+
+_CENTRAL_KINDS = ("sourcing", "scraping", "hunting")
+
 
 def _central_account_ids(body: dict) -> list[str]:
     raw = body.get("accountIds")
@@ -2757,41 +3612,279 @@ def _central_parallel(ids: list[str]) -> set[str]:
     return set(ids) & set(_agents.sidecar_accounts())
 
 
-def _wait_local_job(_account_id: str, content: dict) -> tuple[bool, str]:
+def _central_port(account_id: str) -> int | None:
+    """Sidecar port owning this account, or None for hub-local."""
+    if not _agents.multi_agent_active():
+        return None
+    return _agents.port_for_account(account_id)
+
+
+def _central_unavailable(account_id: str) -> str:
+    """Plain reason this account cannot run here, '' when it can.
+    Prevents the hub ever opening a sidecar's (or an unlinked)
+    BitBrowser profile."""
+    import bitbrowser as _bb
+
+    if _bb.get_backend() != _bb.BACKEND_BITBROWSER:
+        return ""  # Chromium: every account runs in this process
+    if account_id in _bb.get_profiles():
+        return ""
+    return (
+        "No BitBrowser profile is linked to this account, so it "
+        "cannot run. Link one in Agent Control → BitBrowser first."
+    )
+
+
+def _central_preflight(account_id: str) -> dict:
+    """Health gate before each start attempt: linked profile,
+    BitBrowser answering, owning sidecar answering (recovery is
+    kicked off in the background while central waits/retries)."""
+    import bitbrowser as _bb
+
+    unavailable = _central_unavailable(account_id)
+    if unavailable:
+        return {"ok": False, "detail": unavailable, "retryable": False}
+    gate = _bb.preflight(account_id)
+    if not gate["ok"]:
+        return gate
+    if not _agents.ensure_sidecar_background(account_id):
+        return {
+            "ok": False,
+            "detail": (
+                "This account's agent is not answering yet — "
+                "waiting to retry while it starts."
+            ),
+            "retryable": True,
+        }
+    return {"ok": True, "detail": "", "retryable": False}
+
+
+def _central_options(body: dict, kind: str = "") -> dict:
+    """Pacing / caps / retry policy. Working-as-all sourcing,
+    scraping and hunting are NATURAL by default: they rotate round
+    after round until paused/stopped (explicit mode="once" or
+    natural=false opts out). Defaults are gentle (paced starts, a
+    daily start cap, an hour between rounds) and every value is
+    clamped so no tight loop is possible."""
+    mode = str(body.get("mode") or "").lower()
+    if mode == "once" or body.get("natural") is False or body.get("continuous") is False:
+        natural = False
+    elif mode == "natural" or body.get("natural") or body.get("continuous"):
+        natural = True
+    else:
+        natural = kind in _CENTRAL_KINDS
+
+    def _num(key, default, low, high):
+        try:
+            return max(low, min(float(body.get(key, default)), high))
+        except (TypeError, ValueError):
+            return float(default)
+
+    interval = _num("intervalMinutes", 60, 5, 1440) * 60
+    if body.get("intervalSeconds") is not None:
+        interval = _num("intervalSeconds", interval, 30, 86400)
+    return {
+        "mode": "natural" if natural else "once",
+        "rounds": int(_num("rounds", 0, 0, 100)) if natural else 1,
+        "intervalSeconds": interval,
+        "paceSeconds": _num("paceSeconds", 15, 0, 600),
+        "staggerSeconds": _num("staggerSeconds", 10, 0, 300),
+        "maxAttempts": int(_num("maxAttempts", 5, 1, 10)),
+        "retryDelaySeconds": _num("retryDelaySeconds", 10, 1, 120),
+        "dailyCap": int(_num("dailyCap", 6 if natural else 0, 0, 50)),
+        "monitorParallel": True,
+        "idempotencyKey": str(body.get("idempotencyKey") or ""),
+    }
+
+
+def _active_job_for(account_id: str, kinds: tuple[str, ...]) -> dict | None:
+    """A still-running/queued job for this account (dedupe: central
+    reuses it instead of starting a duplicate)."""
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE account_id=? "
+                "AND status IN ('running','queued','stop-requested') "
+                "ORDER BY started_at DESC",
+                (account_id,),
+            ).fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        if row["kind"] in kinds:
+            return dict(row)
+    return None
+
+
+def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
     job_id = content.get("jobId")
     if not job_id:
         return True, "Started."
+    last_detail = ""
+    stop_deadline = None
     while True:
         row = db.get_job(job_id) or {}
         status = str(row.get("status") or "")
+        externally_stopped = status in ("stop-requested", "stopped") and not (
+            control is not None and control.stopped())
+        if externally_stopped:
+            # Per-account Stop (Data Sourcing): central must show it
+            # and never restart this account in a later round.
+            central.mark_account_stopped(
+                "sourcing", account_id, job_id,
+                stopped=status == "stopped",
+                detail=str(row.get("message") or "") if status == "stop-requested" else "")
+        if (control is not None and control.stopped()) or status == "stop-requested":
+            # Stop was sent to the owning process; give it a bounded
+            # moment to confirm, never wait forever on a dead agent.
+            if stop_deadline is None:
+                stop_deadline = time.time() + 90
+            elif time.time() > stop_deadline and status != "stopped":
+                return False, (
+                    "Stop timed out — the job did not confirm stopping. "
+                    "Check Data Sourcing; if it stays, restart this "
+                    "account's agent from the Agents page.")
         if status in ("done", "incomplete"):
             return True, "Done."
-        if status in ("failed", "stopped"):
+        if status == "stopped":
+            return False, str(row.get("message") or "Stopped.")
+        if status == "failed":
             return False, str(row.get("error") or row.get("message") or status)
+        if control is not None and not control.paused():
+            detail = {
+                "queued": "Waiting in the queue.",
+                "running": "Running.",
+                "stop-requested": str(row.get("message") or "Stopping…"),
+            }.get(status, "Running.")
+            if detail != last_detail:
+                control.note(detail, status="stopping" if status == "stop-requested" else "running")
+                last_detail = detail
         time.sleep(1.0)
 
 
-def _wait_local_sync(_account_id: str, _content: dict) -> tuple[bool, str]:
+def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str]:
+    port = _central_port(account_id)
+    stop_deadline = None
     while True:
-        view = _sync_all_view()
+        if control is not None and control.stopped():
+            if stop_deadline is None:
+                stop_deadline = time.time() + 90
+            elif time.time() > stop_deadline:
+                return False, (
+                    "Stop timed out — scraping did not confirm stopping. "
+                    "Check Data Sourcing; if it stays, restart this "
+                    "account's agent from the Agents page.")
+        if port is not None:
+            try:
+                _status, view = _agents.http_json(
+                    "GET", f"http://127.0.0.1:{port}/sync-all", timeout=10.0)
+            except Exception:
+                time.sleep(2.0)  # sidecar hiccup: keep waiting
+                continue
+        else:
+            view = _sync_all_view()
         if not view.get("running"):
-            failed = [s for s in view.get("sources", []) if s.get("status") == "failed"]
+            failed = [s for s in view.get("sources", [])
+                      if s.get("status") == "failed"]
+            stopped = [s for s in view.get("sources", [])
+                       if s.get("status") in ("stopped", "skipped")]
+            if view.get("stopRequested") or (stopped and not failed
+                                             and control is not None
+                                             and control.stopped()):
+                return False, "Stopped."
             if failed:
                 return False, f"{len(failed)} source(s) failed to scrape."
             return True, "Done."
         time.sleep(1.0)
 
 
+# Backwards-compatible names (tests / older callers).
+_wait_local_job = _wait_job
+_wait_local_sync = _wait_sync
+
+
+def _central_pauser(kind: str):
+    def _pause(entry: dict, paused: bool) -> None:
+        account_id = entry.get("accountId") or ""
+        port = _central_port(account_id)
+        try:
+            if kind == "sourcing" and entry.get("jobId"):
+                if port is not None:
+                    _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/agent/jobs/pause",
+                        {"jobId": entry["jobId"], "paused": paused}, 10.0)
+                else:
+                    _set_job_paused(entry["jobId"], paused)
+            elif kind == "scraping":
+                if port is not None:
+                    _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/sync-all/pause",
+                        {"paused": paused}, 10.0)
+                else:
+                    _set_sync_all_paused(paused)
+            # Hunting has no mid-run pause in the analysis engine:
+            # Pause holds the next account; the current one finishes.
+        except Exception as exc:  # noqa: BLE001 - status still shows paused
+            agent_log(f"central {kind} pause for {account_id} failed: {exc}")
+
+    return _pause
+
+
+def _central_stopper(kind: str):
+    def _stop(entry: dict) -> None:
+        account_id = entry.get("accountId") or ""
+        port = _central_port(account_id)
+        try:
+            if kind == "sourcing" and entry.get("jobId"):
+                if port is not None:
+                    _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/stop",
+                        {"jobId": entry["jobId"]}, 10.0)
+                else:
+                    _stop_job(entry["jobId"])
+            elif kind == "scraping":
+                if port is not None:
+                    _agents.http_json(
+                        "POST", f"http://127.0.0.1:{port}/sync-all/stop",
+                        {}, 10.0)
+                else:
+                    sync_all_stop()
+            elif kind == "hunting" and entry.get("runId"):
+                import analysis_engine as _analysis
+
+                _analysis.request_stop(db, entry["runId"])
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"central {kind} stop for {account_id} failed: {exc}")
+
+    return _stop
+
+
 def _central_start(kind: str, body: dict):
     not_hub = _require_hub()
     if not_hub is not None:
         return not_hub
+    if kind not in _CENTRAL_KINDS:
+        return JSONResponse(
+            status_code=404, content={"detail": "Unknown central activity."})
     ids = _central_account_ids(body)
     if not ids:
         return JSONResponse(
             status_code=400,
             content={"detail": "Choose at least one account."},
         )
+    # Durable meta for a clean restart; never persist secrets.
+    meta = {k: v for k, v in body.items()
+            if k not in ("geminiKey", "apiKey", "token")}
+    meta["accountIds"] = ids
+    options = _central_options(body, kind)
+    # Restart replays the same natural rotation, not a one-off.
+    meta.update({
+        "mode": options["mode"], "natural": options["mode"] == "natural",
+        "rounds": options["rounds"], "intervalSeconds": options["intervalSeconds"],
+        "paceSeconds": options["paceSeconds"],
+        "staggerSeconds": options["staggerSeconds"],
+        "dailyCap": options["dailyCap"],
+    })
     try:
         if kind == "sourcing":
             if not str(body.get("keyword") or "").strip():
@@ -2801,17 +3894,31 @@ def _central_start(kind: str, body: dict):
                 )
 
             def starter(account_id: str):
+                unavailable = _central_unavailable(account_id)
+                if unavailable:
+                    return 400, {"detail": unavailable}
+                existing = _active_job_for(account_id, ("collect",))
+                if existing:
+                    return 202, {
+                        "jobId": existing["id"],
+                        "detail": "Already sourcing — reusing the "
+                                  "running job, not duplicating it.",
+                    }
                 payload = {**body, "accountId": account_id}
-                port = _agents.port_for_account(account_id) if _agents.multi_agent_active() else None
+                port = _central_port(account_id)
                 if port is not None:
                     return _agents.http_json(
-                        "POST", f"http://127.0.0.1:{port}/collect-sources", payload, 15.0
-                    )
+                        "POST", f"http://127.0.0.1:{port}/collect-sources",
+                        payload, 30.0)
                 return _start_collect(payload)
 
             run = central.start(
-                kind, ids, starter, waiter=_wait_local_job,
+                kind, ids, starter, waiter=_wait_job,
                 parallel_ids=_central_parallel(ids),
+                preflight=_central_preflight,
+                stopper=_central_stopper(kind),
+                pauser=_central_pauser(kind),
+                options=options, meta=meta,
             )
         elif kind == "scraping":
             try:
@@ -2820,24 +3927,44 @@ def _central_start(kind: str, body: dict):
                 limit = 20
 
             def starter(account_id: str):
-                port = _agents.port_for_account(account_id) if _agents.multi_agent_active() else None
+                unavailable = _central_unavailable(account_id)
+                if unavailable:
+                    return 400, {"detail": unavailable}
+                port = _central_port(account_id)
                 if port is not None:
+                    try:
+                        _s, view = _agents.http_json(
+                            "GET", f"http://127.0.0.1:{port}/sync-all",
+                            timeout=10.0)
+                        if view.get("running"):
+                            return 202, {"detail": "Already scraping — "
+                                                   "reusing the running run."}
+                    except Exception:
+                        pass
                     return _agents.http_json(
                         "POST", f"http://127.0.0.1:{port}/sync-all",
-                        {"accountId": account_id, "limit": limit}, 15.0,
-                    )
+                        {"accountId": account_id, "limit": limit}, 30.0)
+                if _sync_all_view().get("running"):
+                    return 202, {"detail": "Already scraping — reusing "
+                                           "the running run."}
                 return _start_sync_all(account_id, limit)
 
             run = central.start(
-                kind, ids, starter, waiter=_wait_local_sync,
+                kind, ids, starter, waiter=_wait_sync,
                 parallel_ids=_central_parallel(ids),
+                preflight=_central_preflight,
+                stopper=_central_stopper(kind),
+                pauser=_central_pauser(kind),
+                options=options, meta=meta,
             )
-        elif kind == "hunting":
+        else:  # hunting
             criteria = str(body.get("criteria") or "").strip()
             if len(criteria) < 5:
                 return JSONResponse(
                     status_code=400,
-                    content={"detail": "Write who you are looking for (at least 5 characters)."},
+                    content={
+                        "detail": "Write who you are looking for "
+                                  "(at least 5 characters)."},
                 )
             import analysis_engine as _analysis
 
@@ -2859,11 +3986,26 @@ def _central_start(kind: str, body: dict):
                 source_ids = [r["id"] for r in rows]
                 if not source_ids:
                     return 400, {
-                        "detail": "No scraped posts yet for this account — scrape first."
+                        "detail": "No scraped posts yet for this account "
+                                  "— scrape first."
                     }
-                # Wait for any analysis already running in this hub;
-                # central hunting itself is sequential per account.
+                # Reuse a live analysis for this account instead of
+                # duplicating it; otherwise wait for any analysis
+                # already running in this hub (sequential per
+                # account, pause/stop aware via central status).
                 while _analysis._ACTIVE:
+                    live = [rid for rid in list(_analysis._ACTIVE)
+                            if (_analysis.run_view(db, rid) or {})
+                            .get("accountId") == account_id]
+                    if live:
+                        return 202, {"id": live[0],
+                                     "detail": "Already hunting — reusing "
+                                               "the running analysis."}
+                    if central.is_stopped("hunting"):
+                        return 409, {"detail": "Stopped."}
+                    central.note(
+                        "hunting", account_id, status="waiting",
+                        detail="Waiting for the current analysis to finish.")
                     time.sleep(2.0)
                 training = _analysis.get_training(db, account_id, criteria)
                 params = {
@@ -2888,19 +4030,24 @@ def _central_start(kind: str, body: dict):
                     return 409, {"detail": err}
                 return 202, {"id": run_id}
 
-            def waiter(_account_id: str, content: dict) -> tuple[bool, str]:
+            def waiter(_account_id: str, content: dict, control=None):
                 run_id = content.get("id")
                 while run_id in _analysis._ACTIVE:
-                    time.sleep(2.0)
+                    time.sleep(1.0)
                 view = _analysis.run_view(db, run_id) or {}
                 status = str(view.get("status") or "")
                 if status in ("done", "stopped"):
                     return True, f"Done — {view.get('matchCount', 0)} match(es)."
-                return False, str(view.get("error") or status or "Analysis failed.")
+                return False, str(view.get("error") or status
+                                  or "Analysis failed.")
 
-            run = central.start(kind, ids, starter, waiter=waiter)
-        else:
-            return JSONResponse(status_code=404, content={"detail": "Unknown central activity."})
+            run = central.start(
+                kind, ids, starter, waiter=waiter,
+                preflight=_central_preflight,
+                stopper=_central_stopper(kind),
+                pauser=_central_pauser(kind),
+                options=options, meta=meta,
+            )
     except RuntimeError as exc:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
     except ValueError as exc:
@@ -2914,6 +4061,90 @@ def central_status_endpoint():
     if not_hub is not None:
         return not_hub
     return central.view()
+
+
+@app.post("/agent/central/pause-all")
+def central_pause_all_endpoint():
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    for kind in _CENTRAL_KINDS:
+        central.pause(kind, pauser=_central_pauser(kind))
+    return central.view()
+
+
+@app.post("/agent/central/resume-all")
+def central_resume_all_endpoint():
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    for kind in _CENTRAL_KINDS:
+        central.resume(kind, pauser=_central_pauser(kind))
+    return central.view()
+
+
+@app.post("/agent/central/stop-all")
+def central_stop_all_endpoint():
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    for kind in _CENTRAL_KINDS:
+        central.stop(kind, stopper=_central_stopper(kind))
+    return central.view()
+
+
+@app.post("/agent/central/{kind}/pause")
+def central_pause_endpoint(kind: str):
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if kind not in _CENTRAL_KINDS:
+        return JSONResponse(
+            status_code=404, content={"detail": "Unknown central activity."})
+    return central.pause(kind, pauser=_central_pauser(kind))
+
+
+@app.post("/agent/central/{kind}/resume")
+def central_resume_endpoint(kind: str):
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if kind not in _CENTRAL_KINDS:
+        return JSONResponse(
+            status_code=404, content={"detail": "Unknown central activity."})
+    return central.resume(kind, pauser=_central_pauser(kind))
+
+
+@app.post("/agent/central/{kind}/stop")
+def central_stop_endpoint(kind: str):
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if kind not in _CENTRAL_KINDS:
+        return JSONResponse(
+            status_code=404, content={"detail": "Unknown central activity."})
+    return central.stop(kind, stopper=_central_stopper(kind))
+
+
+@app.post("/agent/central/{kind}/restart")
+async def central_restart_endpoint(kind: str, request: Request):
+    """Clean restart from the durable run meta (e.g. after an
+    interrupted run): same settings, still-running work reused."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    if kind not in _CENTRAL_KINDS:
+        return JSONResponse(
+            status_code=404, content={"detail": "Unknown central activity."})
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    saved = (central.view().get(kind) or {}).get("meta") or {}
+    merged = {**saved, **body}
+    if not merged:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Nothing to restart — start it first."})
+    return _central_start(kind, merged)
 
 
 @app.post("/agent/central/{kind}")
@@ -3002,6 +4233,212 @@ async def stable_mode_set(request: Request):
         f"stable mode {'on' if view['enabled'] else 'off'} for "
         f"{account_id}" + (f" (topic: {view['topic']})" if view["enabled"] else ""))
     return view
+
+
+def _available_account_ids(body: dict | None = None) -> list[str]:
+    """Every account that can actually run work right now: mapped
+    BitBrowser accounts, else the ids the app sent, else accounts
+    with stable mode enabled."""
+    mapped = _agents.mapped_accounts()
+    if mapped:
+        return mapped
+    raw = (body or {}).get("accountIds")
+    if isinstance(raw, list) and raw:
+        return [str(a).strip() for a in raw if str(a).strip()]
+    return stable_mode.enabled_accounts()
+
+
+@app.post("/agent/stable-mode/all")
+async def stable_mode_all_set(request: Request):
+    """Switch stable mode on/off for every available account at
+    once (hub account locally, sidecar accounts on their own
+    agent). Same topic is fine — content is deduped across
+    accounts so each account posts different words each day.
+    Manual per-account next times are preserved."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    enabled = bool(body.get("enabled", True))
+    topic = str(body.get("topic") or "")
+    results = []
+    for account_id in _available_account_ids(body):
+        port = _central_port(account_id)
+        try:
+            if port is not None:
+                status, view = _agents.http_json(
+                    "POST", f"http://127.0.0.1:{port}/agent/stable-mode",
+                    {"accountId": account_id, "enabled": enabled,
+                     "topic": topic}, 15.0)
+                if status >= 400:
+                    raise RuntimeError(str(view.get("detail") or status))
+            else:
+                # Preserve the account's own topic when none given.
+                own_topic = topic or stable_mode.get_config(account_id)["topic"]
+                view = stable_mode.set_enabled(account_id, enabled, own_topic)
+            results.append({"accountId": account_id, "ok": True, **view})
+        except Exception as exc:  # noqa: BLE001 - per-account isolation
+            results.append({"accountId": account_id, "ok": False,
+                            "detail": str(exc)})
+    _ensure_stable_thread()
+    return {"accounts": results}
+
+
+def _outreach_status(account_id: str) -> dict:
+    """Per-account outreach status for Working as all: strategy/state,
+    friend sent/cap/queued, priority replies queued/waiting, and the
+    Telegram report state/enabled/last sent."""
+    import telegram_report
+
+    records = outreach_orchestrator.list_records(account_id)
+    strategies: dict[str, int] = {}
+    stages: dict[str, int] = {}
+    for rec in records:
+        if rec.get("strategy"):
+            strategies[rec["strategy"]] = strategies.get(rec["strategy"], 0) + 1
+        stage = rec.get("stage") or ""
+        if stage:
+            stages[stage] = stages.get(stage, 0) + 1
+    latest = max(records, key=lambda r: r.get("updated_at") or r.get("created_at") or "",
+                 default=None)
+    strategy_label = ", ".join(f"{k}: {v}" for k, v in sorted(strategies.items())) or \
+        "comment or messenger (AI chooses per client)"
+    state_label = ", ".join(f"{k}: {v}" for k, v in sorted(stages.items())) or "idle"
+    detail = ""
+    if latest and latest.get("strategy_rationale"):
+        detail = f"{latest.get('profile_name') or latest['thread_id']}: {latest['strategy_rationale']}"
+    sent_today = friend_request.sent_today(account_id)
+    friend_queued = len([r for r in outreach_orchestrator.pending_friend_clients()
+                         if (r.get("account_id") or "") == account_id])
+    contact_queued = len(outreach_orchestrator.queued_contact_clients(account_id))
+    if sent_today >= friend_request.DAILY_CAP and friend_queued:
+        friend_state = "capped"
+    elif friend_queued:
+        friend_state = "queued"
+    elif sent_today:
+        friend_state = "sent"
+    else:
+        friend_state = "idle"
+    priority = [i for i in outreach_orchestrator.list_reply_queue("pending")
+                if (i.get("account_id") or "") == account_id]
+    oldest = min((i.get("waiting_since") or "" for i in priority), default="")
+    cfg = telegram_report.get_config()
+    tg_states = []
+    last_sent = ""
+    for row in db.list_chat_threads(account_id):
+        for kind in ("whatsapp_success", "completed"):
+            st = telegram_report.report_state(row["id"], kind)
+            if st.get("state"):
+                tg_states.append(st["state"])
+            if st.get("state") == "sent":
+                last_sent = max(last_sent, st.get("sent_at") or st.get("updated_at") or "")
+    if not (cfg["token"] and cfg["chatId"]):
+        tg_state = "not configured"
+    elif "failed" in tg_states:
+        tg_state = "failed"
+    elif "sending" in tg_states:
+        tg_state = "sending"
+    elif "sent" in tg_states:
+        tg_state = "sent"
+    elif not cfg["enabled"]:
+        tg_state = "off"
+    else:
+        tg_state = "idle"
+    return {
+        "strategy": strategy_label,
+        "state": state_label,
+        "detail": detail,
+        "clients": len(records),
+        "contactQueued": contact_queued,
+        "friendRequests": {
+            "state": friend_state,
+            "sentToday": sent_today,
+            "cap": friend_request.DAILY_CAP,
+            "queued": friend_queued,
+            "detail": f"{contact_queued} contact(s) queued after friend step" if contact_queued else "",
+        },
+        "priorityReplies": {
+            "state": "priority" if priority else "idle",
+            "queued": len(priority),
+            "waiting": len(priority),
+            "detail": f"oldest waiting since {oldest}" if oldest else "",
+        },
+        "telegramReport": {
+            "state": tg_state,
+            "enabled": bool(cfg["enabled"]),
+            "configured": bool(cfg["token"] and cfg["chatId"]),
+            "lastSentAt": last_sent or None,
+            "detail": "",
+        },
+    }
+
+
+@app.get("/agent/orchestration")
+def orchestration_endpoint():
+    """Natural-orchestration status: each account's daily
+    post/story (done/scheduled/paused, unique across accounts) and
+    outreach strategy/state, friend requests, priority replies and
+    Telegram report."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    today = datetime.now().astimezone().date().isoformat()
+    accounts = []
+    try:
+        with db._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT account_id, kind, text, state, created_at "
+                "FROM stable_actions WHERE substr(created_at,1,10)=? "
+                "ORDER BY created_at", (today,)).fetchall()]
+    except Exception:
+        rows = []
+    texts = [r["text"] for r in rows
+             if r["state"] in ("published", "unconfirmed", "publishing")
+             and r["text"]]
+    account_ids = list(_available_account_ids())
+    for rec in outreach_orchestrator.list_records():
+        acct = rec.get("account_id") or ""
+        if acct and acct not in account_ids:
+            account_ids.append(acct)
+    for account_id in account_ids:
+        view = stable_mode.status_view(account_id)
+        daily = {"date": today}
+        for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
+            mine = [r for r in rows if r["account_id"] == account_id
+                    and r["kind"] == kind]
+            done = [r for r in mine if r["state"] in
+                    ("published", "unconfirmed", "publishing")]
+            if done:
+                text = done[-1]["text"]
+                daily[kind] = {
+                    "status": done[-1]["state"],
+                    "at": done[-1]["created_at"],
+                    "detail": "Picture post with complete caption."
+                    if kind == "post" else "Picture story.",
+                    "unique": bool(text) and texts.count(text) == 1,
+                }
+            elif not view["enabled"]:
+                daily[kind] = {"status": "off", "at": None,
+                               "detail": "Stable mode is off.",
+                               "unique": None}
+            elif view["state"] == "paused":
+                daily[kind] = {"status": "paused", "at": view["pausedUntil"],
+                               "detail": view["lastError"], "unique": None}
+            else:
+                daily[kind] = {"status": "scheduled", "at": view[field],
+                               "detail": "Manual time." if view[
+                                   "manualPost" if kind == "post"
+                                   else "manualStory"] else "",
+                               "unique": None}
+        accounts.append({
+            "accountId": account_id,
+            "stableMode": view,
+            "daily": daily,
+            "outreach": _outreach_status(account_id),
+        })
+    return {"updatedAt": _now_iso(), "accounts": accounts,
+            "central": central.view()}
 
 
 def _delete_account_conflict(account_id: str) -> str:
@@ -3442,11 +4879,11 @@ async def ai_test_endpoint(request: Request):
     return res
 
 
-@app.get("/agent/activity")
-def agent_activity_endpoint():
-    import chat as _c
-
-    a = _c.get_activity()
+def _local_activity() -> dict:
+    a = chat.get_activity()
+    account_id = (_agents.own_account_id() if _agents.is_sidecar()
+                  else _agents.hub_account_id() if _agents.multi_agent_active()
+                  else chat.watch_account_id())
     if _running_job_id is not None:
         job = db.get_job(_running_job_id) or {}
         what = {
@@ -3455,8 +4892,54 @@ def agent_activity_endpoint():
             "sync": "syncing posts",
             "members": "reading group members",
         }.get(job.get("kind"), "working")
-        return {"state": "busy", "detail": what, "watching": _c.is_watching()}
-    return {"state": a["state"], "detail": a["detail"], "watching": _c.is_watching()}
+        if job.get("status") == "stop-requested":
+            what = str(job.get("message") or "stopping")
+        return {"state": "busy", "detail": what,
+                "watching": chat.is_watching(), "accountId": account_id,
+                "watchingThreads": chat.watched_count()}
+    return {"state": a["state"], "detail": a["detail"],
+            "watching": chat.is_watching(), "accountId": account_id,
+            "watchingThreads": chat.watched_count()}
+
+
+@app.get("/agent/activity")
+def agent_activity_endpoint(accountId: str = ""):
+    """Header status. With ?accountId= the router forwards to that
+    account's sidecar, so the answer is that account's real state.
+    Without it, the hub aggregates hub + sidecars: watching on ANY
+    account reads as watching (previously the header asked only
+    the hub and showed "not watching" while a sidecar watched)."""
+    local = _local_activity()
+    if accountId or _agents.is_sidecar() or not _agents.multi_agent_active():
+        return {**local, "watchingAccounts":
+                [local["accountId"]] if local["watching"] and local["accountId"] else []}
+    entries = [local]
+    def _probe(account_id: str) -> dict | None:
+        port = _agents.port_for_account(account_id)
+        if port is None:
+            return None
+        try:
+            _status, view = _agents.http_json(
+                "GET", f"http://127.0.0.1:{port}/agent/activity?accountId={account_id}",
+                timeout=1.5)
+            return {**view, "accountId": account_id}
+        except Exception:
+            return None
+    from concurrent.futures import ThreadPoolExecutor
+    accounts = _agents.sidecar_accounts()
+    if accounts:
+        with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
+            entries.extend(e for e in pool.map(_probe, accounts) if e)
+    watching = [e["accountId"] for e in entries if e.get("watching") and e.get("accountId")]
+    busy = next((e for e in entries if e.get("state") == "busy"), None)
+    return {
+        "state": "busy" if busy else "idle",
+        "detail": (busy or {}).get("detail") or "",
+        "watching": bool(watching),
+        "watchingAccounts": watching,
+        "watchingThreads": sum(int(e.get("watchingThreads") or 0) for e in entries),
+        "accountId": "",
+    }
 
 
 @app.get("/agent/schedules")

@@ -105,10 +105,10 @@ const jsonResponse = (body: unknown, status = 200) =>
 const agentUpFetch = (agentsView: Record<string, unknown> = {}) =>
   vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
-    if (String(url).endsWith("/health")) {
+    if (String(url).includes("/health")) {
       return jsonResponse({ chat: { watching: true, threads: 0 } });
     }
-    if (String(url).endsWith("/chat/threads")) {
+    if (String(url).includes("/chat/threads")) {
       return jsonResponse({ watching: true, threads: [] });
     }
     if (String(url).endsWith("/agent/agents") && method === "GET") {

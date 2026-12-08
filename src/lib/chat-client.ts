@@ -44,6 +44,15 @@ export interface ChatStartInput {
   dailyCap: number;
   /** New chats per day (own cap, below Facebook's message-request limit). */
   newChatCap?: number;
+  /** Hunted-client context: lets the agent register the client,
+   * friend-request first and let the AI choose comment vs Messenger. */
+  commentUrl?: string;
+  postUrl?: string;
+  postText?: string;
+  sourceJoined?: boolean | null;
+  review?: boolean;
+  commentCap?: number;
+  writeModel?: string;
 }
 
 export interface ChatWatchThread {
@@ -100,10 +109,10 @@ async function call<T>(
 }
 
 /** Is the agent up, and is the watcher running? */
-export async function chatHealth(agentUrl: string): Promise<ChatResult<ChatHealth>> {
+export async function chatHealth(agentUrl: string, accountId?: string): Promise<ChatResult<ChatHealth>> {
   const r = await call<{ chat?: { watching?: boolean; threads?: number } }>(
     agentUrl,
-    "/health",
+    accountId ? `/health?accountId=${encodeURIComponent(accountId)}` : "/health",
     undefined,
     8000,
   );
@@ -220,11 +229,17 @@ export async function aiTest(
  * so a quiet poll stays small however many chats exist. */
 export async function chatThreads(
   agentUrl: string,
-  opts?: { light?: boolean; openThreadId?: string },
+  opts?: { light?: boolean; openThreadId?: string; accountId?: string },
 ): Promise<ChatResult<{ threads: ChatAgentThread[]; watching: boolean; stopped?: boolean }>> {
-  const q = opts?.light
-    ? `?recent=3&openLimit=60${opts.openThreadId ? `&open=${encodeURIComponent(opts.openThreadId)}` : ""}`
-    : "";
+  const params = new URLSearchParams();
+  if (opts?.light) {
+    params.set("recent", "3");
+    params.set("openLimit", "60");
+    if (opts.openThreadId) params.set("open", opts.openThreadId);
+  }
+  if (opts?.accountId) params.set("accountId", opts.accountId);
+  const qs = params.toString();
+  const q = qs ? `?${qs}` : "";
   return call(agentUrl, `/chat/threads${q}`, undefined, 8000);
 }
 
@@ -547,6 +562,16 @@ export interface CommentStartItem {
   sourceText: string;
   topic?: string;
   endGoal?: string;
+  /** Preserved if the AI chooses Messenger instead of comment. */
+  sourceJoined?: boolean | null;
+  script?: ChatScript;
+  model?: string;
+  writeModel?: string;
+  ollamaUrl?: string;
+  dailyCap?: number;
+  newChatCap?: number;
+  firstMessage?: string;
+  messageId?: string;
 }
 
 /** Comment flow: the agent drafts a comment under the person's comment/post (review mode: you approve). */
@@ -865,12 +890,53 @@ export async function deleteAccountAgent(
 // ---------------------------------------------------------------------
 export type CentralKind = "sourcing" | "scraping" | "hunting";
 
+/** Statuses the agent may report for a central run or one account in
+ * it. "waiting" / "retrying" are for a dependency that is not ready
+ * yet (above all BitBrowser being unreachable): that is NOT a
+ * failure, and the UI must never present it as one. Unknown future
+ * statuses are tolerated via the `(string & {})` widening below. */
+export type CentralStatus =
+  | "queued"
+  | "starting"
+  | "running"
+  | "started"
+  | "waiting"
+  | "retrying"
+  | "paused"
+  | "stopping"
+  | "stopped"
+  | "done"
+  | "failed"
+  | "skipped"
+  | "interrupted";
+
+export type CentralStatusLike = CentralStatus | (string & {});
+
+/** Display status after normalising BitBrowser reachability waits. */
+export type CentralDisplayStatus =
+  | CentralStatus
+  | "waiting-bitbrowser"
+  | "retrying-bitbrowser";
+
 export interface CentralAccountStatus {
   accountId: string;
-  status: "queued" | "starting" | "running" | "started" | "done" | "failed";
+  status: CentralStatusLike;
   detail: string;
   jobId: string | null;
   runId: string | null;
+  /** 1-based place in the natural one-at-a-time queue, when known. */
+  queuePosition?: number | null;
+  /** Retry attempt number for a waiting/retrying account
+   * (`attempts` is the name the agent's central runner sends). */
+  attempt?: number | null;
+  attempts?: number | null;
+  /** When the next retry happens (ISO), when known. */
+  retryAt?: string | null;
+  /** What the account is waiting for, e.g. "bitbrowser". */
+  waitingFor?: string | null;
+  /** Free-form phase label from the agent, when it has one. */
+  phase?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface CentralRun {
@@ -880,9 +946,232 @@ export interface CentralRun {
   startedAt: string;
   finishedAt: string | null;
   accounts: CentralAccountStatus[];
+  /** Overall run status. Optional for backward compatibility with
+   * agents that only send `running` + per-account statuses; the UI
+   * derives the overall status then (see centralRunDisplayStatus). */
+  status?: CentralStatusLike;
+  /** Same overall status under the name the agent's central runner
+   * sends (`state`); either one is honoured. */
+  state?: CentralStatusLike;
+  paused?: boolean;
+  stopRequested?: boolean;
+  /** "once" | "natural" (keep rotating until stopped). */
+  mode?: string;
+  round?: number;
+  rounds?: number;
+  completedRounds?: number;
+  /** Account ids still waiting their turn, in queue order. */
+  queue?: string[];
+  counts?: Record<string, number>;
+  detail?: string;
+  currentAccountId?: string | null;
+  nextAccountId?: string | null;
+  updatedAt?: string | null;
 }
 
-export type CentralView = Partial<Record<CentralKind, CentralRun>>;
+/** One daily item (the account's unique post / unique story). */
+export interface DailyItemStatus {
+  /** e.g. done | published | scheduled | pending | waiting | failed | skipped */
+  status: string;
+  at?: string | null;
+  detail?: string;
+  /** True when the agent confirms today's item is unique to today. */
+  unique?: boolean | null;
+}
+
+export interface OrchestrationAccount {
+  accountId: string;
+  stableMode?: StableModeView | null;
+  daily?: {
+    /** Local date the daily items belong to (YYYY-MM-DD). */
+    date?: string;
+    post?: DailyItemStatus | null;
+    story?: DailyItemStatus | null;
+  } | null;
+  outreach?: {
+    /** Human-readable strategy label, e.g. "comment first, then message". */
+    strategy?: string | null;
+    state?: string | null;
+    detail?: string;
+    friendRequests?: {
+      state?: string | null;
+      detail?: string;
+      sentToday?: number | null;
+      cap?: number | null;
+      queued?: number | null;
+    } | null;
+    priorityReplies?: {
+      state?: string | null;
+      detail?: string;
+      queued?: number | null;
+      waiting?: number | null;
+    } | null;
+    clients?: number | null;
+    contactQueued?: number | null;
+    telegramReport?: {
+      state?: string | null;
+      detail?: string;
+      enabled?: boolean | null;
+      configured?: boolean | null;
+      lastSentAt?: string | null;
+    } | null;
+  } | null;
+}
+
+/** Natural-orchestration status per account: daily unique post/story
+ * plus outreach strategy / friend requests / priority replies /
+ * Telegram report. Every field is optional — the UI shows what the
+ * agent reports and says "Not reported yet" for the rest. */
+export interface OrchestrationView {
+  updatedAt?: string | null;
+  accounts: OrchestrationAccount[];
+  /** The agent may embed the central runs here too. */
+  central?: CentralView;
+}
+
+export interface CentralView {
+  sourcing?: CentralRun;
+  scraping?: CentralRun;
+  hunting?: CentralRun;
+  /** The agent may embed orchestration status here instead of (or
+   * as well as) serving GET /agent/orchestration. */
+  orchestration?: OrchestrationView;
+}
+
+const BITBROWSER_WAIT =
+  /bitbrowser/i;
+const REACHABILITY =
+  /(unreachable|not reachable|cannot reach|can't reach|connection|refused|timed? ?out|waiting|retry|not responding|offline)/i;
+
+/** Normalise one account's status for display. An account that is
+ * only waiting for / retrying BitBrowser reachability is shown as
+ * waiting/retrying even if an older agent labelled it "failed" —
+ * calling that a failure misleads the user into thinking the run
+ * died when it will continue by itself. */
+export function centralAccountDisplayStatus(
+  account: Pick<CentralAccountStatus, "status" | "detail" | "waitingFor">,
+): CentralDisplayStatus {
+  const status = String(account.status || "queued").toLowerCase();
+  const detail = account.detail || "";
+  const waitingFor = account.waitingFor || "";
+  const bitbrowserWait =
+    /bitbrowser/i.test(waitingFor) ||
+    (BITBROWSER_WAIT.test(detail) && REACHABILITY.test(detail));
+  if (
+    bitbrowserWait &&
+    ["waiting", "retrying", "queued", "starting", "failed"].includes(status)
+  ) {
+    return status === "retrying" || /retry/i.test(detail)
+      ? "retrying-bitbrowser"
+      : "waiting-bitbrowser";
+  }
+  if (status === "waiting" && /retry/i.test(detail)) return "retrying";
+  return status as CentralDisplayStatus;
+}
+
+const ACTIVE_DISPLAY: ReadonlySet<string> = new Set([
+  "queued",
+  "starting",
+  "running",
+  "started",
+  "waiting",
+  "retrying",
+  "waiting-bitbrowser",
+  "retrying-bitbrowser",
+  "paused",
+  "stopping",
+]);
+
+/** Is this run still in flight (queued, running, waiting, paused or
+ * stopping) rather than finished? Drives Pause/Stop visibility and
+ * disables starting a second run of the same kind. */
+export function centralIsActive(run: CentralRun | undefined | null): boolean {
+  if (!run) return false;
+  if (run.paused) return true;
+  const status = String(run.status || run.state || "").toLowerCase();
+  if (ACTIVE_DISPLAY.has(status)) return true;
+  if (["stopped", "done", "failed", "skipped", "interrupted"].includes(status)) return false;
+  if (run.running) return true;
+  return (run.accounts ?? []).some((a) =>
+    ACTIVE_DISPLAY.has(centralAccountDisplayStatus(a)),
+  );
+}
+
+/** Overall display status of a run: the agent's own status when it
+ * sends one, otherwise derived from the per-account statuses. A
+ * current account waiting on BitBrowser makes the whole run read as
+ * waiting/retrying, not failed and not plain running. */
+export function centralRunDisplayStatus(
+  run: CentralRun | undefined | null,
+): CentralDisplayStatus | "not-started" {
+  if (!run) return "not-started";
+  if (run.paused) return "paused";
+  const accounts = run.accounts ?? [];
+  const displays = accounts.map((a) => centralAccountDisplayStatus(a));
+  const current =
+    accounts.find((a) => a.accountId === run.currentAccountId) ??
+    accounts[displays.findIndex((d) => ACTIVE_DISPLAY.has(d) && d !== "queued")];
+  const currentDisplay = current ? centralAccountDisplayStatus(current) : null;
+  if (
+    currentDisplay === "waiting-bitbrowser" ||
+    currentDisplay === "retrying-bitbrowser"
+  ) {
+    return currentDisplay;
+  }
+  const status = String(run.status || run.state || "").toLowerCase();
+  if (status) return status as CentralDisplayStatus;
+  if (displays.some((d) => d === "paused")) return "paused";
+  if (displays.some((d) => d === "stopping")) return "stopping";
+  if (displays.some((d) => ["running", "started", "starting"].includes(d)))
+    return "running";
+  if (displays.some((d) => d === "retrying-bitbrowser" || d === "retrying"))
+    return displays.includes("retrying-bitbrowser")
+      ? "retrying-bitbrowser"
+      : "retrying";
+  if (displays.some((d) => d === "waiting-bitbrowser" || d === "waiting"))
+    return displays.includes("waiting-bitbrowser")
+      ? "waiting-bitbrowser"
+      : "waiting";
+  if (displays.some((d) => d === "queued")) return "queued";
+  if (displays.length > 0 && displays.every((d) => d === "done" || d === "skipped"))
+    return "done";
+  if (displays.some((d) => d === "failed")) return "failed";
+  if (displays.some((d) => d === "stopped")) return "stopped";
+  return run.running ? "running" : "done";
+}
+
+export interface CentralCounts {
+  total: number;
+  done: number;
+  running: number;
+  waiting: number;
+  queued: number;
+  failed: number;
+  stopped: number;
+}
+
+export function centralCounts(run: CentralRun | undefined | null): CentralCounts {
+  const counts: CentralCounts = {
+    total: 0,
+    done: 0,
+    running: 0,
+    waiting: 0,
+    queued: 0,
+    failed: 0,
+    stopped: 0,
+  };
+  for (const account of run?.accounts ?? []) {
+    counts.total += 1;
+    const d = centralAccountDisplayStatus(account);
+    if (d === "done" || d === "skipped") counts.done += 1;
+    else if (["running", "started", "starting"].includes(d)) counts.running += 1;
+    else if (d.includes("waiting") || d.includes("retrying")) counts.waiting += 1;
+    else if (d === "queued") counts.queued += 1;
+    else if (d === "failed") counts.failed += 1;
+    else if (d === "stopped" || d === "stopping" || d === "paused") counts.stopped += 1;
+  }
+  return counts;
+}
 
 export async function centralGet(agentUrl: string): Promise<ChatResult<CentralView>> {
   return call(agentUrl, "/agent/central", undefined, 10000);
@@ -894,4 +1183,64 @@ export async function centralStart(
   body: Record<string, unknown>,
 ): Promise<ChatResult<CentralRun>> {
   return call(agentUrl, `/agent/central/${kind}`, jsonPost(body), 30000);
+}
+
+/** Pause a queued/running central run. The queue and per-account
+ * progress are kept; Resume continues where it left off. */
+export async function centralPause(
+  agentUrl: string,
+  kind: CentralKind,
+): Promise<ChatResult<CentralRun>> {
+  return call(agentUrl, `/agent/central/${kind}/pause`, jsonPost({}), 30000);
+}
+
+/** Resume a paused central run. */
+export async function centralResume(
+  agentUrl: string,
+  kind: CentralKind,
+): Promise<ChatResult<CentralRun>> {
+  return call(agentUrl, `/agent/central/${kind}/resume`, jsonPost({}), 30000);
+}
+
+/** Stop a central run cleanly: no new account is started, queued
+ * accounts are marked stopped, and the run can be restarted. */
+export async function centralStop(
+  agentUrl: string,
+  kind: CentralKind,
+): Promise<ChatResult<CentralRun>> {
+  return call(agentUrl, `/agent/central/${kind}/stop`, jsonPost({}), 30000);
+}
+
+/** Clean restart: start the same kind again from the beginning with
+ * the last-used settings the agent kept for it. */
+export async function centralRestart(
+  agentUrl: string,
+  kind: CentralKind,
+): Promise<ChatResult<CentralRun>> {
+  return call(agentUrl, `/agent/central/${kind}/restart`, jsonPost({}), 30000);
+}
+
+/** Daily unique post/story + outreach status per account. Older
+ * agents do not serve this yet; callers treat any error as "not
+ * reported yet" and fall back to stable-mode / global settings. */
+export async function orchestrationGet(
+  agentUrl: string,
+): Promise<ChatResult<OrchestrationView>> {
+  return call(agentUrl, "/agent/orchestration", undefined, 10000);
+}
+
+/** Pause every central run at once (sourcing, scraping, hunting).
+ * Returns the whole central view. */
+export async function centralPauseAll(agentUrl: string): Promise<ChatResult<CentralView>> {
+  return call(agentUrl, "/agent/central/pause-all", jsonPost({}), 30000);
+}
+
+/** Resume every paused central run. Returns the whole central view. */
+export async function centralResumeAll(agentUrl: string): Promise<ChatResult<CentralView>> {
+  return call(agentUrl, "/agent/central/resume-all", jsonPost({}), 30000);
+}
+
+/** Stop every central run cleanly. Returns the whole central view. */
+export async function centralStopAll(agentUrl: string): Promise<ChatResult<CentralView>> {
+  return call(agentUrl, "/agent/central/stop-all", jsonPost({}), 30000);
 }

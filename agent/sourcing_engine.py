@@ -63,6 +63,16 @@ class EngineError(Exception):
     pass
 
 
+class JobStopped(Exception):
+    """Owner pressed Stop: unwind at the next safe checkpoint
+    instead of finishing the whole candidate/post cycle."""
+
+
+def _check_stop(should_stop=None) -> None:
+    if should_stop is not None and should_stop():
+        raise JobStopped()
+
+
 # ----------------------------------------------------------------------
 # small helpers
 # ----------------------------------------------------------------------
@@ -74,8 +84,15 @@ def _iso(dt):
     return dt.isoformat()
 
 
-def _pause(lo=0.8, hi=1.8):
-    time.sleep(random.uniform(lo, hi))
+def _pause(lo=0.8, hi=1.8, should_stop=None):
+    # Sliced sleep: Stop interrupts a long pace wait within ~0.25s.
+    left = random.uniform(lo, hi)
+    while left > 0:
+        _check_stop(should_stop)
+        step = min(0.25, left)
+        time.sleep(step)
+        left -= step
+    _check_stop(should_stop)
 
 
 def _num(text):
@@ -131,14 +148,17 @@ def snapshot(page, tag, note=None):
         pass
 
 
-def goto(page, url, note=None):
+def goto(page, url, note=None, should_stop=None):
     """Open a Facebook page; raise EngineError on login wall / checkpoint."""
+    _check_stop(should_stop)
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
     except Exception as exc:  # noqa: BLE001
         raise EngineError(f"page did not load: {exc}") from exc
-    _pause(1.0, 1.5)
-    wait_ready(page)
+    _check_stop(should_stop)
+    _pause(1.0, 1.5, should_stop)
+    wait_ready(page, should_stop=should_stop)
+    _check_stop(should_stop)
     cur = (page.url or "").lower()
     if "checkpoint" in cur:
         raise EngineError("Facebook checkpoint: account needs a manual check")
@@ -153,10 +173,11 @@ def goto(page, url, note=None):
         pass
 
 
-def wait_ready(page, timeout=25):
+def wait_ready(page, timeout=25, should_stop=None):
     """Facebook shows a logo splash first; wait until real content is there."""
     end = time.time() + timeout
     while time.time() < end:
+        _check_stop(should_stop)
         try:
             n = page.evaluate(
                 "() => ((document.body && document.body.innerText) || '').trim().length"
@@ -170,9 +191,10 @@ def wait_ready(page, timeout=25):
         time.sleep(0.5)
 
 
-def wait_feed(page, seconds=15):
+def wait_feed(page, seconds=15, should_stop=None):
     """A slow PC draws the posts well after the page frame: wait for the first one."""
     for _ in range(int(seconds * 2)):
+        _check_stop(should_stop)
         try:
             if page.evaluate(_HAS_POST_JS) is not False:
                 return
@@ -188,13 +210,14 @@ _HAS_POST_JS = (
 )
 
 
-def scroll(page, rounds=1, wait=1.4):
+def scroll(page, rounds=1, wait=1.4, should_stop=None):
     for _ in range(rounds):
+        _check_stop(should_stop)
         try:
             page.evaluate("window.scrollBy(0, Math.round(window.innerHeight * 0.9))")
         except Exception:
             pass
-        time.sleep(wait + random.uniform(0, 0.6))
+        _pause(wait, wait + 0.6, should_stop)
 
 
 def body_text(page, limit=20000):
@@ -265,7 +288,7 @@ def iter_candidates(page, keyword, kind, note=None, should_stop=lambda: False):
     from urllib.parse import quote
 
     path = "groups" if kind == "group" else "pages"
-    goto(page, f"{BASE}/search/{path}/?q={quote(keyword)}", note)
+    goto(page, f"{BASE}/search/{path}/?q={quote(keyword)}", note, should_stop)
     seen = set()
     no_growth = 0
     yielded = 0
@@ -298,6 +321,7 @@ def iter_candidates(page, keyword, kind, note=None, should_stop=lambda: False):
                 }
             )
         for cand in fresh:
+            _check_stop(should_stop)
             yielded += 1
             yield cand
         if fresh:
@@ -306,7 +330,7 @@ def iter_candidates(page, keyword, kind, note=None, should_stop=lambda: False):
             no_growth += 1
             if no_growth >= 5:
                 break
-        scroll(page, 1, 1.4)
+        scroll(page, 1, 1.4, should_stop)
     if yielded == 0:
         snapshot(page, f"search-{kind}-empty", note)
 
@@ -443,15 +467,16 @@ def _deep_post_links(page, want=8, rounds=14, note=None, should_stop=lambda: Fal
         idle = idle + 1 if len(links) == before else 0
         if idle >= 5:
             break
-        scroll(page, 2, 1.4)
+        scroll(page, 2, 1.4, should_stop)
     return links
 
 
-def _post_comment_total(page, url, note=None):
+def _post_comment_total(page, url, note=None, should_stop=None):
     """How many comments one post has (a light look: no expanding, no saving)."""
-    goto(page, url, note)
+    goto(page, url, note, should_stop)
     seen = 0
     for _ in range(8):
+        _check_stop(should_stop)
         try:
             seen = int(page.evaluate(_COMMENT_COUNT_JS) or 0)
             data = page.evaluate(_POST_JS, None) or {}
@@ -469,8 +494,8 @@ def _second_look(page, url, min_comments, seen, note=None, should_stop=lambda: F
     counts it could not read). Look again the way Scrap does and open a few
     posts. Returns {posts, ok, why, active, unsure}."""
     thr = max(2, int(min_comments or 0))
-    goto(page, url, note)
-    wait_feed(page)
+    goto(page, url, note, should_stop)
+    wait_feed(page, should_stop=should_stop)
     links = _deep_post_links(page, note=note, should_stop=should_stop)
     total = max(len(links), seen)
     out = {"posts": total, "ok": False, "why": "", "active": 0, "unsure": False}
@@ -485,7 +510,7 @@ def _second_look(page, url, min_comments, seen, note=None, should_stop=lambda: F
         if should_stop():
             break
         try:
-            n = _post_comment_total(page, link, note)
+            n = _post_comment_total(page, link, note, should_stop)
         except EngineError as exc:
             if re.search(r"logged out|checkpoint", str(exc), re.I):
                 raise
@@ -523,8 +548,8 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
         "unsure": False,
     }
     note = note or (lambda m: None)
-    goto(page, url, note)
-    wait_feed(page)
+    goto(page, url, note, should_stop)
+    wait_feed(page, should_stop=should_stop)
     thr = max(2, int(min_comments or 0))
     best = None
     for _ in range(9):
@@ -551,7 +576,7 @@ def check_activity(page, url, min_comments, note=None, should_stop=lambda: False
             break  # clearly dead
         if seen >= 10:
             break
-        scroll(page, 1, 1.2)
+        scroll(page, 1, 1.2, should_stop)
     if not best or (best["seen"] == 0 and best["private"]):
         res["why"] = "private group (posts not visible)" if best else "page was not read"
         res["private"] = bool(best and best["private"])
@@ -593,12 +618,12 @@ def about_url(url):
     return f"{u}&sk=about" if "profile.php?" in u else f"{u}/about"
 
 
-def read_about(page, url, note=None):
+def read_about(page, url, note=None, should_stop=None):
     """Text of the About page ("" when it could not be read)."""
-    _pause(2.0, 4.0)  # one more page per source: keep the account's pace calm
-    goto(page, about_url(url), note)
-    wait_ready(page)
-    _pause()
+    _pause(2.0, 4.0, should_stop)  # one more page per source: keep the pace calm
+    goto(page, about_url(url), note, should_stop)
+    wait_ready(page, should_stop=should_stop)
+    _pause(should_stop=should_stop)
     try:
         text = page.evaluate(
             "() => { const m = document.querySelector('[role=main]') || document.body;"
@@ -609,9 +634,9 @@ def read_about(page, url, note=None):
     return text if len((text or "").strip()) >= 40 else ""
 
 
-def check_country(page, target, cand, note=None):
+def check_country(page, target, cand, note=None, should_stop=None):
     """(verdict, why, readable) for one group/page against the asked country."""
-    about = read_about(page, cand["url"], note)
+    about = read_about(page, cand["url"], note, should_stop)
     verdict, why = geo.judge(target, cand.get("name", ""), cand.get("info", ""), about)
     if not about:
         if verdict != "yes":
@@ -636,10 +661,11 @@ def _click_button(page, pattern):
     return False
 
 
-def join_group(page, url, note=None):
+def join_group(page, url, note=None, should_stop=None):
     """Join a group. Returns "joined", "pending" or "failed"."""
     try:
-        goto(page, url, note)
+        goto(page, url, note, should_stop)
+        _check_stop(should_stop)
         txt = body_text(page, 4000)
         if re.search(r"\bJoined\b", txt) and not re.search(
             r"\bJoin group\b", txt, re.I
@@ -648,7 +674,7 @@ def join_group(page, url, note=None):
         if not _click_button(page, r"^join( group)?$"):
             snapshot(page, "join-no-button", note)
             return "failed"
-        _pause(2.5, 4.0)
+        _pause(2.5, 4.0, should_stop)
         # Questions dialog: cannot answer on the user's behalf.
         if (
             page.locator(
@@ -659,7 +685,7 @@ def join_group(page, url, note=None):
             _click_button(page, r"^(cancel|close|not now)$")
             return "failed"
         _click_button(page, r"^(submit|done|ok)$")
-        _pause(1.5, 2.5)
+        _pause(1.5, 2.5, should_stop)
         txt = body_text(page, 4000)
         if re.search(r"Cancel request|Pending", txt, re.I):
             return "pending"
@@ -667,24 +693,25 @@ def join_group(page, url, note=None):
             return "joined"
         snapshot(page, "join-unclear", note)
         return "failed"
-    except EngineError:
+    except (EngineError, JobStopped):
         raise
     except Exception:
         return "failed"
 
 
-def follow_page(page, url, note=None):
+def follow_page(page, url, note=None, should_stop=None):
     try:
-        goto(page, url, note)
+        goto(page, url, note, should_stop)
+        _check_stop(should_stop)
         txt = body_text(page, 4000)
         if re.search(r"\bFollowing\b", txt):
             return True
         if not _click_button(page, r"^follow$"):
             snapshot(page, "follow-no-button", note)
             return False
-        _pause(2.0, 3.0)
+        _pause(2.0, 3.0, should_stop)
         return bool(re.search(r"\bFollowing\b", body_text(page, 4000)))
-    except EngineError:
+    except (EngineError, JobStopped):
         raise
     except Exception:
         return False
@@ -883,7 +910,7 @@ def _canon_post_url(href):
     return None
 
 
-def _resolve_hover_links(page, max_n=12):
+def _resolve_hover_links(page, max_n=12, should_stop=None):
     """Facebook only puts the real post link on a timestamp when the
     mouse is over it. Hover the timestamps that have no link yet and
     read the link that appears."""
@@ -893,6 +920,7 @@ def _resolve_hover_links(page, max_n=12):
     except Exception:
         return found
     for ident in ids[:max_n]:
+        _check_stop(should_stop)
         loc = page.locator(f'a[data-lh-ts="{ident}"]').first
         try:
             loc.hover(timeout=1500)
@@ -916,7 +944,7 @@ def feed_post_links(
     """Open a source and return up to ``limit`` NEW post URLs in feed
     order. Scrolls as deep as needed: already-scraped posts are skipped,
     so a second Scrap run continues where the first one stopped."""
-    goto(page, source_url, note)
+    goto(page, source_url, note, should_stop)
     ordered = []
     seen = set()
     no_growth = 0
@@ -927,7 +955,7 @@ def feed_post_links(
             links = page.evaluate(_LINKS_JS) or []
         except Exception:
             links = []
-        links = list(links) + _resolve_hover_links(page)
+        links = list(links) + _resolve_hover_links(page, should_stop=should_stop)
         before = len(seen)
         for u in links:
             if u in seen:
@@ -945,7 +973,7 @@ def feed_post_links(
             )
         if no_growth >= 8:
             break
-        scroll(page, 2, 1.4)
+        scroll(page, 2, 1.4, should_stop)
     if not ordered and not seen:
         snapshot(page, "feed-no-links", note)
     return ordered[:limit]
@@ -1183,14 +1211,15 @@ def too_small(old_n, data):
     return old_n >= 4 and data["got"] < old_n * 0.5
 
 
-def extract_post(page, url, note=None):
+def extract_post(page, url, note=None, should_stop=None):
     """Open one post and return its full data (comments in the order
     Facebook shows them, replies under their comment). Raises
     EngineError when the page cannot be read at all."""
-    goto(page, url, note)
+    goto(page, url, note, should_stop)
     collected = _now()
     idle = 0
     for _ in range(40):
+        _check_stop(should_stop)
         try:
             n = page.evaluate(_EXPAND_JS) or 0
         except Exception:
@@ -1213,7 +1242,7 @@ def extract_post(page, url, note=None):
             time.sleep(1.4)
         else:
             idle = 0
-            _pause(1.2, 2.2)
+            _pause(1.2, 2.2, should_stop)
     try:
         m_id = re.search(r"/(?:posts|permalink)/(\d+)", url) or re.search(r"story_fbid=(\d+)", url)
         got = page.evaluate(_POST_JS, m_id.group(1) if m_id else None) or {}
@@ -1409,6 +1438,9 @@ def run_collect(worker, page, db, job, should_stop, note=None):
     job_id = job["id"]
     note = _note_fn(note)
     work = None
+    saved, rejected, checked = [], [], 0
+    counts = {"already": 0, "remembered": 0, "few_members": 0, "inactive": 0,
+              "private": 0, "join_failed": 0, "other_country": 0, "country_unknown": 0}
     try:
         keyword = (job.get("keyword") or "").strip()
         if not keyword:
@@ -1435,17 +1467,6 @@ def run_collect(worker, page, db, job, should_stop, note=None):
             work = page.context.new_page()
         except Exception as exc:  # noqa: BLE001
             return _fail(db, job_id, f"could not open a work tab: {exc}")
-        saved, rejected, checked = [], [], 0
-        counts = {
-            "already": 0,
-            "remembered": 0,
-            "few_members": 0,
-            "inactive": 0,
-            "private": 0,
-            "join_failed": 0,
-            "other_country": 0,
-            "country_unknown": 0,
-        }
         stopped = False
 
         def reject(c, why, key, remember=True):
@@ -1565,7 +1586,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                             quiet = True
                             note(f"quiet group kept (members can be read): {cand['name']} - {act['why']}")
                         if target:  # last check before saving/joining: proof of the country
-                            verdict, why, readable = check_country(work, target, cand, note)
+                            verdict, why, readable = check_country(work, target, cand, note, should_stop)
                             if verdict != "yes":
                                 key = "other_country" if verdict == "other" else "country_unknown"
                                 reject(cand, why, key, remember=False)
@@ -1576,7 +1597,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                         status = "not-joined"
                         if join:
                             if kind == "group":
-                                r = join_group(work, url, note)
+                                r = join_group(work, url, note, should_stop)
                                 if r == "failed":
                                     reject(cand, "could not join", "join_failed")
                                     continue
@@ -1588,7 +1609,7 @@ def run_collect(worker, page, db, job, should_stop, note=None):
                             else:
                                 status = (
                                     "joined"
-                                    if follow_page(work, url, note)
+                                    if follow_page(work, url, note, should_stop)
                                     else "not-joined"
                                 )
                         sid = uuid.uuid4().hex
@@ -1646,8 +1667,18 @@ def run_collect(worker, page, db, job, should_stop, note=None):
             new_posts=len(saved),
             result={"sources": saved, "rejected": rejected, "counts": counts},
         )
+    except JobStopped:
+        _finish(db, job_id, "stopped",
+                f"Stopped. {len(saved)} sources saved, {checked} checked.",
+                posts_processed=checked, new_posts=len(saved),
+                result={"sources": saved, "rejected": rejected, "counts": counts})
     except EngineError as exc:
-        _fail(db, job_id, exc)
+        if should_stop():
+            _finish(db, job_id, "stopped", f"Stopped. {len(saved)} sources saved, {checked} checked.",
+                    posts_processed=checked, new_posts=len(saved),
+                    result={"sources": saved, "rejected": rejected, "counts": counts})
+        else:
+            _fail(db, job_id, exc)
     except Exception as exc:  # noqa: BLE001
         _fail(db, job_id, exc)
     finally:
@@ -1694,6 +1725,7 @@ def _read_status_here(worker, page, db, src, note):
 def run_scrape(worker, page, db, job, should_stop, note=None):
     job_id = job["id"]
     note = _note_fn(note)
+    done = failed = comments_done = 0
     try:
         source_id = job.get("source_id")
         account_id = job.get("account_id") or ""
@@ -1720,20 +1752,18 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
         links = feed_post_links(page, url, known, limit, note, should_stop)
         note(f"{len(links)} new post links found")
         _read_status_here(worker, page, db, src, note)
-        done = failed = 0
-        comments_done = 0
         db.update_job(job_id, posts_total=len(links), posts_processed=0, comments_done=0)
         problems = []
         stopped = False
         for link in links:
             _safe_point(job)
-            # Stop is checked only BETWEEN posts: the post in progress
-            # is always finished and saved first.
+            # Stop checkpoints also run inside a post read; a post
+            # already saved stays saved, nothing half-saved is kept.
             if should_stop():
                 stopped = True
                 break
             try:
-                data = extract_post(page, link, note)
+                data = extract_post(page, link, note, should_stop)
                 _save(db, source_id, account_id, data, None)
                 done += 1
                 comments_done += data["got"]
@@ -1746,7 +1776,7 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
                     _fail(db, job_id, exc)
                     return
             db.update_job(job_id, posts_processed=done + failed, new_posts=done, comments_done=comments_done)
-            _pause(2.0, 4.5)
+            _pause(2.0, 4.5, should_stop)
         if source_id:
             db.touch_source_scraped(source_id, _iso(_now()))
         msg = f"{done} posts saved" + (f", {failed} failed" if failed else "")
@@ -1764,8 +1794,16 @@ def run_scrape(worker, page, db, job, should_stop, note=None):
             posts_processed=done + failed,
             new_posts=done,
         )
+    except JobStopped:
+        _finish(db, job_id, "stopped", f"Stopped. {done} posts saved.",
+                posts_processed=done + failed, new_posts=done,
+                comments_done=comments_done)
     except EngineError as exc:
-        _fail(db, job_id, exc)
+        if should_stop():
+            _finish(db, job_id, "stopped", f"Stopped. {done} posts saved.",
+                    posts_processed=done + failed, new_posts=done)
+        else:
+            _fail(db, job_id, exc)
     except Exception as exc:  # noqa: BLE001
         _fail(db, job_id, exc)
 
@@ -1795,6 +1833,7 @@ def carry_ids(old_comments, fresh_comments):
 def run_sync(worker, page, db, job, should_stop, note=None):
     job_id = job["id"]
     note = _note_fn(note)
+    done = comments_done = 0
     try:
         if job.get("post_id"):
             posts = [p for p in [db.get_post_by_id(job["post_id"])] if p]
@@ -1804,8 +1843,6 @@ def run_sync(worker, page, db, job, should_stop, note=None):
             return _fail(db, job_id, "sync needs a post or source")
         if not posts:
             return _fail(db, job_id, "post not found")
-        done = 0
-        comments_done = 0
         stopped = False
         notes = []
         db.update_job(job_id, posts_total=len(posts), posts_processed=0, comments_done=0)
@@ -1815,7 +1852,7 @@ def run_sync(worker, page, db, job, should_stop, note=None):
                 stopped = True
                 break
             try:
-                data = extract_post(page, old["post_url"], note)
+                data = extract_post(page, old["post_url"], note, should_stop)
             except EngineError as exc:
                 if "logged out" in str(exc) or "checkpoint" in str(exc):
                     return _fail(db, job_id, exc)
@@ -1826,9 +1863,9 @@ def run_sync(worker, page, db, job, should_stop, note=None):
             )
             if too_small(old_n, data):
                 # one more careful try before giving up on this post
-                _pause(4.0, 7.0)
+                _pause(4.0, 7.0, should_stop)
                 try:
-                    again = extract_post(page, old["post_url"], note)
+                    again = extract_post(page, old["post_url"], note, should_stop)
                     if again["got"] > data["got"]:
                         data = again
                 except EngineError:
@@ -1859,12 +1896,19 @@ def run_sync(worker, page, db, job, should_stop, note=None):
             done += 1
             comments_done += data["got"]
             db.update_job(job_id, posts_processed=done, new_posts=0, comments_done=comments_done)
-            _pause(2.0, 4.0)
+            _pause(2.0, 4.0, should_stop)
         msg = f"{done} posts synced" + (
             f" ({'; '.join(sorted(set(notes)))})" if notes else ""
         )
         _finish(db, job_id, "stopped" if stopped else "done", msg, posts_processed=done)
+    except JobStopped:
+        _finish(db, job_id, "stopped", f"Stopped. {done} posts synced.",
+                posts_processed=done)
     except EngineError as exc:
-        _fail(db, job_id, exc)
+        if should_stop():
+            _finish(db, job_id, "stopped", f"Stopped. {done} posts synced.",
+                    posts_processed=done)
+        else:
+            _fail(db, job_id, exc)
     except Exception as exc:  # noqa: BLE001
         _fail(db, job_id, exc)

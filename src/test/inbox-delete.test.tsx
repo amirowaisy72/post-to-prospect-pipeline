@@ -112,10 +112,10 @@ const jsonResponse = (body: unknown, status = 200) =>
 
 const agentUpFetch = () =>
   vi.fn(async (url: string) => {
-    if (String(url).endsWith("/health")) {
+    if (String(url).includes("/health")) {
       return jsonResponse({ chat: { watching: true, threads: 0 } });
     }
-    if (String(url).endsWith("/chat/threads")) {
+    if (String(url).includes("/chat/threads")) {
       return jsonResponse({ watching: true, threads: [] });
     }
     if (String(url).endsWith("/chat/forget")) {

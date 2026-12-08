@@ -127,7 +127,7 @@ describe("Inbox: review and attention", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         const u = String(url);
         calls.push({ url: u, body: String(init?.body ?? "") });
-        if (u.endsWith("/health")) return json({ chat: { watching: true, threads: 1 } });
+        if (u.includes("/health")) return json({ chat: { watching: true, threads: 1 } });
         if (u.includes("/chat/watch")) return json({ watching: true, threads: 1 });
         if (u.includes("/chat/threads"))
           return json({

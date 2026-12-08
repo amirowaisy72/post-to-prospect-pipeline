@@ -95,10 +95,10 @@ describe("Inbox first-message retry", () => {
 
   it("re-sends a draft first message via the agent and joins the watcher", async () => {
     const fetchMock = vi.fn(async (url: string) => {
-      if (String(url).endsWith("/health")) {
+      if (String(url).includes("/health")) {
         return jsonResponse({ chat: { watching: true, threads: 0 } });
       }
-      if (String(url).endsWith("/chat/threads")) {
+      if (String(url).includes("/chat/threads")) {
         return jsonResponse({ watching: true, threads: [] });
       }
       if (String(url).endsWith("/chat/start")) {
@@ -174,7 +174,7 @@ describe("Inbox first-message retry", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (String(url).endsWith("/health")) {
+        if (String(url).includes("/health")) {
           return jsonResponse({ chat: { watching: true, threads: 0 } });
         }
         return jsonResponse({ watching: true, threads: [] });
@@ -201,7 +201,7 @@ describe("Inbox first-message retry", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (String(url).endsWith("/health")) {
+        if (String(url).includes("/health")) {
           return jsonResponse({ chat: { watching: true, threads: 0 } });
         }
         return jsonResponse({ watching: true, threads: [] });

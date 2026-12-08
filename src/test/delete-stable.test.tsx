@@ -106,10 +106,10 @@ function baseFetch(extra: (url: string, init?: RequestInit) => Response | null) 
   return vi.fn(async (url: string, init?: RequestInit) => {
     const hit = extra(String(url), init);
     if (hit) return hit;
-    if (String(url).endsWith("/health")) {
+    if (String(url).includes("/health")) {
       return jsonResponse({ chat: { watching: false, threads: 0 } });
     }
-    if (String(url).endsWith("/chat/threads")) {
+    if (String(url).includes("/chat/threads")) {
       return jsonResponse({ watching: false, threads: [] });
     }
     return jsonResponse({}, 404);

@@ -1,5 +1,15 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { BrainCircuit, Database, RefreshCw, Server } from "lucide-react";
+import {
+  BrainCircuit,
+  CalendarCheck,
+  Database,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Server,
+  Square,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { EmptyState, PageHeader } from "@/components/page-header";
@@ -9,8 +19,38 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import type { AgentsView, CentralKind, CentralRun, CentralView } from "@/lib/chat-client";
-import { agentsGet, centralGet, centralStart } from "@/lib/chat-client";
+import type {
+  AgentsView,
+  CentralDisplayStatus,
+  CentralKind,
+  CentralRun,
+  CentralView,
+  DailyItemStatus,
+  FriendAuto,
+  OrchestrationAccount,
+  OrchestrationView,
+  StableModeView,
+  TelegramConfig,
+} from "@/lib/chat-client";
+import {
+  agentsGet,
+  centralAccountDisplayStatus,
+  centralCounts,
+  centralGet,
+  centralIsActive,
+  centralPause,
+  centralPauseAll,
+  centralRestart,
+  centralResume,
+  centralResumeAll,
+  centralRunDisplayStatus,
+  centralStart,
+  centralStop,
+  centralStopAll,
+  friendSettings,
+  orchestrationGet,
+  telegramConfig,
+} from "@/lib/chat-client";
 import { fmtDate } from "@/lib/format";
 import { translate as tr } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
@@ -19,27 +59,388 @@ export const Route = createFileRoute("/all-accounts")({
   component: AllAccounts,
 });
 
-function CentralStatus({
+type CentralAction = "pause" | "resume" | "stop" | "restart";
+
+function statusLabel(status: CentralDisplayStatus | "not-started"): string {
+  switch (status) {
+    case "not-started":
+      return tr("Not started");
+    case "queued":
+      return tr("Queued");
+    case "starting":
+      return tr("Starting");
+    case "running":
+    case "started":
+      return tr("Running");
+    case "waiting":
+      return tr("Waiting");
+    case "waiting-bitbrowser":
+      return tr("Waiting for BitBrowser");
+    case "retrying":
+      return tr("Retrying");
+    case "retrying-bitbrowser":
+      return tr("Retrying BitBrowser connection");
+    case "paused":
+      return tr("Paused");
+    case "stopping":
+      return tr("Stopping");
+    case "stopped":
+      return tr("Stopped");
+    case "done":
+      return tr("Done");
+    case "failed":
+      return tr("Failed");
+    case "skipped":
+      return tr("Skipped");
+    case "interrupted":
+      return tr("Interrupted");
+    default:
+      return String(status).replace(/[-_]+/g, " ");
+  }
+}
+
+function statusVariant(status: CentralDisplayStatus | "not-started") {
+  switch (status) {
+    case "running":
+    case "started":
+    case "done":
+      return "success" as const;
+    case "failed":
+      return "destructive" as const;
+    case "waiting":
+    case "waiting-bitbrowser":
+    case "retrying":
+    case "retrying-bitbrowser":
+    case "paused":
+    case "stopping":
+    case "starting":
+      return "warning" as const;
+    default:
+      return "neutral" as const;
+  }
+}
+
+/** Clear, kind-specific control labels ("Pause sourcing", not just
+ * "Pause"), so it is always obvious what a button will do. */
+function controlLabel(kind: CentralKind, action: CentralAction): string {
+  if (kind === "sourcing") {
+    if (action === "pause") return tr("Pause sourcing");
+    if (action === "resume") return tr("Resume sourcing");
+    if (action === "stop") return tr("Stop sourcing");
+    return tr("Restart sourcing");
+  }
+  if (kind === "scraping") {
+    if (action === "pause") return tr("Pause scraping");
+    if (action === "resume") return tr("Resume scraping");
+    if (action === "stop") return tr("Stop scraping");
+    return tr("Restart scraping");
+  }
+  if (action === "pause") return tr("Pause hunting");
+  if (action === "resume") return tr("Resume hunting");
+  if (action === "stop") return tr("Stop hunting");
+  return tr("Restart hunting");
+}
+
+function inProgressLabel(kind: CentralKind): string {
+  if (kind === "sourcing") return tr("Sourcing in progress");
+  if (kind === "scraping") return tr("Scraping in progress");
+  return tr("Hunting in progress");
+}
+
+/** Overall + per-account status of one central run, with the
+ * Pause / Resume / Stop / clean-Restart controls for it. Pause and
+ * Stop are shown for the whole time a run is queued, running or
+ * waiting (e.g. for BitBrowser), not only while it is moving. */
+function CentralRunPanel({
+  kind,
   run,
   nameFor,
+  controlBusy,
+  onControl,
 }: {
+  kind: CentralKind;
   run?: CentralRun | undefined;
   nameFor: (accountId: string) => string;
+  controlBusy: string | null;
+  onControl: (kind: CentralKind, action: CentralAction) => void;
 }) {
-  if (!run) return null;
-  return (
-    <ul className="space-y-1 text-sm">
-      {run.accounts.map((a) => (
-        <li key={a.accountId} className="flex flex-wrap items-center gap-2">
-          <span className="font-medium">{nameFor(a.accountId)}</span>
-          <Badge variant={a.status === "failed" ? "destructive" : a.status === "done" || a.status === "started" ? "success" : "neutral"}>
-            {tr(a.status)}
-          </Badge>
-          {a.detail && <span className="text-muted-foreground">{a.detail}</span>}
-        </li>
-      ))}
-    </ul>
+  if (!run) {
+    return <p className="text-sm text-muted-foreground">{tr("No run yet.")}</p>;
+  }
+  const display = centralRunDisplayStatus(run);
+  const active = centralIsActive(run);
+  const counts = centralCounts(run);
+  const accounts = [...(run.accounts ?? [])].sort(
+    (a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0),
   );
+  const busyAction = (action: CentralAction) => controlBusy === `${kind}:${action}`;
+  const anyBusy = controlBusy !== null;
+
+  return (
+    <div className="space-y-3 rounded-lg border p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium">{tr("Overall status")}</span>
+        <Badge variant={statusVariant(display)}>{statusLabel(display)}</Badge>
+        <span className="text-sm text-muted-foreground">
+          {tr("{done} done · {running} running · {waiting} waiting · {queued} queued · {failed} failed", {
+            done: counts.done,
+            running: counts.running,
+            waiting: counts.waiting,
+            queued: counts.queued,
+            failed: counts.failed,
+          })}
+        </span>
+      </div>
+      {(run.currentAccountId || run.nextAccountId) && (
+        <p className="text-sm text-muted-foreground">
+          {run.currentAccountId &&
+            tr("Current account: {name}", { name: nameFor(run.currentAccountId) })}
+          {run.currentAccountId && run.nextAccountId ? " · " : ""}
+          {run.nextAccountId && tr("Next account: {name}", { name: nameFor(run.nextAccountId) })}
+        </p>
+      )}
+      {run.detail && <p className="text-sm text-muted-foreground">{run.detail}</p>}
+      {run.mode === "natural" && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Natural queue — accounts keep taking turns until you pause or stop it.")}
+          {run.round != null && run.round > 0
+            ? ` ${tr("Round {n}", { n: run.round })}${run.rounds ? ` / ${run.rounds}` : ""}`
+            : ""}
+        </p>
+      )}
+      {(display === "waiting-bitbrowser" || display === "retrying-bitbrowser") && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Waiting for BitBrowser to become reachable — this is not a failure; it will retry by itself. You can pause or stop it here.")}
+        </p>
+      )}
+      {display === "paused" && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Paused — the queue is kept. Resume continues where it left off, or Stop ends this run.")}
+        </p>
+      )}
+      {!active && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Restart starts again cleanly from the first account with the last-used settings.")}
+        </p>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        {active && display !== "paused" && display !== "stopping" && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={anyBusy}
+            onClick={() => onControl(kind, "pause")}
+          >
+            <Pause /> {busyAction("pause") ? tr("Pausing…") : controlLabel(kind, "pause")}
+          </Button>
+        )}
+        {display === "paused" && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={anyBusy}
+            onClick={() => onControl(kind, "resume")}
+          >
+            <Play /> {busyAction("resume") ? tr("Resuming…") : controlLabel(kind, "resume")}
+          </Button>
+        )}
+        {active && display !== "stopping" && (
+          <Button
+            variant="destructive"
+            size="sm"
+            disabled={anyBusy}
+            onClick={() => onControl(kind, "stop")}
+          >
+            <Square /> {busyAction("stop") ? tr("Stopping…") : controlLabel(kind, "stop")}
+          </Button>
+        )}
+        {!active && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={anyBusy}
+            onClick={() => onControl(kind, "restart")}
+          >
+            <RotateCcw /> {busyAction("restart") ? tr("Restarting…") : controlLabel(kind, "restart")}
+          </Button>
+        )}
+      </div>
+
+      {accounts.length > 0 && (
+        <ul className="space-y-1 text-sm">
+          {accounts.map((a, i) => {
+            const aDisplay = centralAccountDisplayStatus(a);
+            return (
+              <li key={a.accountId} className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{nameFor(a.accountId)}</span>
+                <Badge variant={statusVariant(aDisplay)}>{statusLabel(aDisplay)}</Badge>
+                {(aDisplay === "queued" || aDisplay.includes("waiting")) && (
+                  <span className="text-muted-foreground">
+                    #{a.queuePosition ?? i + 1} {tr("in queue")}
+                  </span>
+                )}
+                {a.phase && <span className="text-muted-foreground">{a.phase}</span>}
+                {a.detail && <span className="text-muted-foreground">{a.detail}</span>}
+                {(a.attempt ?? a.attempts) != null && (a.attempt ?? a.attempts)! > 0 && (
+                  <span className="text-muted-foreground">
+                    {tr("Attempt {n}", { n: (a.attempt ?? a.attempts)! })}
+                  </span>
+                )}
+                {a.retryAt && (
+                  <span className="text-muted-foreground">
+                    {tr("Next retry {time}", { time: fmtDate(a.retryAt) })}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function isToday(iso: string | null | undefined): boolean {
+  if (!iso) return false;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return false;
+  const now = new Date();
+  return (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  );
+}
+
+function stateText(state: string | null | undefined): string {
+  if (!state) return "";
+  switch (state.toLowerCase()) {
+    case "done":
+    case "published":
+    case "sent":
+      return tr("Done");
+    case "scheduled":
+      return tr("Scheduled");
+    case "pending":
+      return tr("Pending");
+    case "queued":
+      return tr("Queued");
+    case "waiting":
+      return tr("Waiting");
+    case "running":
+      return tr("Running");
+    case "paused":
+      return tr("Paused");
+    case "stopped":
+      return tr("Stopped");
+    case "failed":
+    case "error":
+      return tr("Failed");
+    case "skipped":
+      return tr("Skipped");
+    case "interrupted":
+      return tr("Interrupted");
+    case "idle":
+      return tr("idle");
+    case "publishing":
+      return tr("publishing");
+    case "unconfirmed":
+      return tr("Unconfirmed");
+    case "on":
+    case "enabled":
+      return tr("On");
+    case "off":
+    case "disabled":
+      return tr("Off");
+    default:
+      return state.replace(/[-_]+/g, " ");
+  }
+}
+
+/** Today's unique post/story for one account: the agent's daily
+ * status when it reports one, otherwise derived from stable mode's
+ * last post/story times, otherwise honestly "Not reported yet". */
+function dailyText(
+  item: DailyItemStatus | null | undefined,
+  stable: StableModeView | null | undefined,
+  which: "post" | "story",
+): string {
+  if (item) {
+    const parts = [stateText(item.status) || tr("Not reported yet")];
+    if (item.unique === true) parts.push(tr("unique today"));
+    if (item.unique === false) parts.push(tr("not unique today"));
+    if (item.at) parts.push(fmtDate(item.at));
+    if (item.detail) parts.push(item.detail);
+    return parts.join(" · ");
+  }
+  if (stable) {
+    const lastAt = which === "post" ? stable.lastPostAt : stable.lastStoryAt;
+    const nextAt = which === "post" ? stable.nextPostAt : stable.nextStoryAt;
+    if (isToday(lastAt)) return `${tr("Done today")} · ${fmtDate(lastAt)}`;
+    if (!stable.enabled) return tr("Stable mode off");
+    if (nextAt) return `${tr("Not yet today")} · ${tr("Next due")} ${fmtDate(nextAt)}`;
+    return tr("Not yet today");
+  }
+  return tr("Not reported yet");
+}
+
+function outreachText(account: OrchestrationAccount | undefined): {
+  strategy: string;
+  friendRequests: string;
+  priorityReplies: string;
+  telegramReport: string;
+} {
+  const o = account?.outreach;
+  const notReported = tr("Not reported yet");
+  if (!o) {
+    return {
+      strategy: notReported,
+      friendRequests: notReported,
+      priorityReplies: notReported,
+      telegramReport: notReported,
+    };
+  }
+  const strategy =
+    [o.strategy, stateText(o.state), o.detail].filter(Boolean).join(" · ") || notReported;
+  const fr = o.friendRequests;
+  const friendRequests = fr
+    ? [
+        stateText(fr.state),
+        fr.sentToday != null
+          ? fr.cap != null
+            ? tr("{sent} of {cap} sent today", { sent: fr.sentToday, cap: fr.cap })
+            : tr("{sent} sent today", { sent: fr.sentToday })
+          : "",
+        fr.queued != null && fr.queued > 0 ? tr("{n} queued", { n: fr.queued }) : "",
+        fr.detail ?? "",
+      ]
+        .filter(Boolean)
+        .join(" · ") || notReported
+    : notReported;
+  const pr = o.priorityReplies;
+  const priorityReplies = pr
+    ? [
+        stateText(pr.state),
+        pr.queued != null ? tr("{n} queued", { n: pr.queued }) : "",
+        pr.waiting != null && pr.waiting > 0 ? tr("{n} waiting", { n: pr.waiting }) : "",
+        pr.detail ?? "",
+      ]
+        .filter(Boolean)
+        .join(" · ") || notReported
+    : notReported;
+  const tg = o.telegramReport;
+  const telegramReport = tg
+    ? [
+        stateText(tg.state),
+        tg.enabled == null ? "" : tg.enabled ? tr("On") : tr("Off"),
+        tg.lastSentAt ? tr("Last sent {time}", { time: fmtDate(tg.lastSentAt) }) : "",
+        tg.detail ?? "",
+      ]
+        .filter(Boolean)
+        .join(" · ") || notReported
+    : notReported;
+  return { strategy, friendRequests, priorityReplies, telegramReport };
 }
 
 function AllAccounts() {
@@ -49,8 +450,12 @@ function AllAccounts() {
   const accountIds = activeAccounts.map((a) => a.id);
   const [agents, setAgents] = useState<AgentsView | null>(null);
   const [central, setCentral] = useState<CentralView>({});
+  const [orchestration, setOrchestration] = useState<OrchestrationView | null>(null);
+  const [friendAuto, setFriendAuto] = useState<FriendAuto | null>(null);
+  const [telegram, setTelegram] = useState<TelegramConfig | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<CentralKind | null>(null);
+  const [controlBusy, setControlBusy] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const agentUrlRef = useRef(agentUrl);
   agentUrlRef.current = agentUrl;
@@ -75,10 +480,23 @@ function AllAccounts() {
     return a ? (a.facebookName ? `${a.name} · ${a.facebookName}` : a.name) : accountId;
   };
 
+  const entryFor = (accountId: string) =>
+    agents?.agents.find(
+      (a) =>
+        a.accountId === accountId ||
+        (!a.accountId && a.role === "hub" && accountId === (state.defaultAccountId || state.activeAccountId)),
+    );
+
   const refresh = async () => {
-    const [a, c] = await Promise.all([
+    const [a, c, o, f, t] = await Promise.all([
       agentsGet(agentUrlRef.current),
       centralGet(agentUrlRef.current),
+      // Optional status sources: an older agent that does not serve
+      // them yet must not break this page — the UI then shows
+      // "Not reported yet" / the global settings it does have.
+      orchestrationGet(agentUrlRef.current),
+      friendSettings(agentUrlRef.current),
+      telegramConfig(agentUrlRef.current),
     ]);
     if (a.ok) {
       setAgents(a.value);
@@ -86,7 +504,13 @@ function AllAccounts() {
     } else {
       setError(a.error);
     }
-    if (c.ok) setCentral(c.value);
+    if (c.ok) {
+      setCentral(c.value);
+      if (c.value.orchestration) setOrchestration(c.value.orchestration);
+    }
+    if (o.ok && Array.isArray(o.value.accounts)) setOrchestration(o.value);
+    if (f.ok) setFriendAuto(f.value);
+    if (t.ok) setTelegram(t.value);
   };
 
   useEffect(() => {
@@ -103,14 +527,102 @@ function AllAccounts() {
       return;
     }
     setBusy(kindName);
-    const r = await centralStart(agentUrl, kindName, { ...body, accountIds });
+    // Natural rotation for every Working-as-all start (sourcing,
+    // scraping, hunting): keep rotating account after account with
+    // pacing and a daily cap until paused/stopped. The agent also
+    // defaults to natural and clamps every value (no tight loop).
+    const r = await centralStart(agentUrl, kindName, {
+      ...body,
+      accountIds,
+      mode: "natural",
+      natural: true,
+      continuous: true,
+      rounds: 0,
+      intervalSeconds: 3600,
+      paceSeconds: 15,
+      staggerSeconds: 10,
+      dailyCap: 6,
+    });
     setBusy(null);
     if (r.ok) {
-      setCentral((prev) => ({ ...prev, [kindName]: r.value }));
+      if (Array.isArray(r.value.accounts)) {
+        setCentral((prev) => ({ ...prev, [kindName]: r.value }));
+      }
       setNote(tr("Started for all active accounts."));
       void refresh();
     } else {
       setNote(r.error);
+    }
+  };
+
+  const control = async (kindName: CentralKind, action: CentralAction) => {
+    if (controlBusy) return;
+    setControlBusy(`${kindName}:${action}`);
+    const call =
+      action === "pause"
+        ? centralPause
+        : action === "resume"
+          ? centralResume
+          : action === "stop"
+            ? centralStop
+            : centralRestart;
+    const r = await call(agentUrl, kindName);
+    setControlBusy(null);
+    if (r.ok) {
+      if (Array.isArray(r.value.accounts)) {
+        setCentral((prev) => ({ ...prev, [kindName]: r.value }));
+      }
+      setNote(
+        action === "pause"
+          ? tr("Pause requested — the queue is kept.")
+          : action === "resume"
+            ? tr("Resumed.")
+            : action === "stop"
+              ? tr("Stop requested — no new account will be started.")
+              : tr("Restarted cleanly from the first account."),
+      );
+      void refresh();
+    } else {
+      setNote(
+        action === "pause"
+          ? `${tr("Could not pause:")} ${r.error}`
+          : action === "resume"
+            ? `${tr("Could not resume:")} ${r.error}`
+            : action === "stop"
+              ? `${tr("Could not stop:")} ${r.error}`
+              : `${tr("Could not restart:")} ${r.error}`,
+      );
+    }
+  };
+
+  const controlAll = async (action: "pause" | "resume" | "stop") => {
+    if (controlBusy) return;
+    setControlBusy(`all:${action}`);
+    const r =
+      action === "pause"
+        ? await centralPauseAll(agentUrl)
+        : action === "resume"
+          ? await centralResumeAll(agentUrl)
+          : await centralStopAll(agentUrl);
+    setControlBusy(null);
+    if (r.ok) {
+      setCentral((prev) => ({ ...prev, ...r.value }));
+      setNote(
+        action === "pause"
+          ? tr("Pause requested — the queue is kept.")
+          : action === "resume"
+            ? tr("Resumed.")
+            : tr("Stop requested — no new account will be started."),
+      );
+      void refresh();
+    } else {
+      setNote(
+        action === "pause"
+          ? `${tr("Could not pause:")} ${r.error}`
+          : action === "resume"
+            ? `${tr("Could not resume:")} ${r.error}`
+            : `${tr("Could not stop:")} ${r.error}`,
+      );
     }
   };
 
@@ -161,6 +673,23 @@ function AllAccounts() {
     });
   };
 
+  const startButton = (
+    kindName: CentralKind,
+    startLabel: string,
+    onClick: () => void,
+  ) => {
+    const active = centralIsActive(central[kindName]);
+    return (
+      <Button onClick={onClick} disabled={busy !== null || active}>
+        {busy === kindName
+          ? tr("Starting…")
+          : active
+            ? inProgressLabel(kindName)
+            : startLabel}
+      </Button>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -168,6 +697,37 @@ function AllAccounts() {
         description={tr("Control sourcing, scraping and hunting for every active account from one place.")}
       />
       {note && <p className="text-sm text-muted-foreground">{note}</p>}
+      {(["sourcing", "scraping", "hunting"] as CentralKind[]).some((k) =>
+        centralIsActive(central[k]),
+      ) && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-medium">{tr("All central runs")}</span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={controlBusy !== null}
+            onClick={() => void controlAll("pause")}
+          >
+            <Pause /> {controlBusy === "all:pause" ? tr("Pausing…") : tr("Pause all")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={controlBusy !== null}
+            onClick={() => void controlAll("resume")}
+          >
+            <Play /> {controlBusy === "all:resume" ? tr("Resuming…") : tr("Resume all")}
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            disabled={controlBusy !== null}
+            onClick={() => void controlAll("stop")}
+          >
+            <Square /> {controlBusy === "all:stop" ? tr("Stopping…") : tr("Stop all")}
+          </Button>
+        </div>
+      )}
       {error && !agents && (
         <EmptyState title={tr("Agent offline")}>{error}</EmptyState>
       )}
@@ -187,11 +747,7 @@ function AllAccounts() {
           ) : (
             <ul className="space-y-3">
               {state.accounts.map((account) => {
-                const entry = agents?.agents.find(
-                  (a) =>
-                    a.accountId === account.id ||
-                    (!a.accountId && a.role === "hub" && account.id === (state.defaultAccountId || state.activeAccountId)),
-                );
+                const entry = entryFor(account.id);
                 return (
                   <li key={account.id} className="rounded-lg border p-3">
                     <div className="flex flex-wrap items-center gap-2">
@@ -233,10 +789,83 @@ function AllAccounts() {
       <Card className="shadow-card">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
+            <CalendarCheck /> {tr("Daily posts, stories and outreach")}
+          </CardTitle>
+          <CardDescription>
+            {tr("Today's unique post and story, outreach strategy, friend requests, priority replies and Telegram report for each account. “Not reported yet” means the agent has not provided that status.")}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {state.accounts.length === 0 ? (
+            <EmptyState title={tr("No accounts yet")} />
+          ) : (
+            <ul className="space-y-3">
+              {state.accounts.map((account) => {
+                const orch = orchestration?.accounts.find(
+                  (a) => a.accountId === account.id,
+                );
+                const stable = entryFor(account.id)?.stableMode ?? orch?.stableMode;
+                const outreach = outreachText(orch);
+                return (
+                  <li key={account.id} className="rounded-lg border p-3">
+                    <p className="text-sm font-semibold">{nameFor(account.id)}</p>
+                    <dl className="mt-2 grid gap-x-4 gap-y-1 text-sm sm:grid-cols-2">
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Post today")}</dt>
+                        <dd>{dailyText(orch?.daily?.post, stable, "post")}</dd>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Story today")}</dt>
+                        <dd>{dailyText(orch?.daily?.story, stable, "story")}</dd>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Outreach strategy")}</dt>
+                        <dd>{outreach.strategy}</dd>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Friend requests")}</dt>
+                        <dd>{outreach.friendRequests}</dd>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Priority replies")}</dt>
+                        <dd>{outreach.priorityReplies}</dd>
+                      </div>
+                      <div className="flex flex-wrap gap-x-2">
+                        <dt className="text-muted-foreground">{tr("Telegram report")}</dt>
+                        <dd>{outreach.telegramReport}</dd>
+                      </div>
+                    </dl>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {friendAuto && (
+            <p className="text-sm text-muted-foreground">
+              {tr("Friend requests (all accounts): sending {send}, accepting {accept}.", {
+                send: friendAuto.send ? tr("On") : tr("Off"),
+                accept: friendAuto.accept ? tr("On") : tr("Off"),
+              })}
+            </p>
+          )}
+          {telegram && (
+            <p className="text-sm text-muted-foreground">
+              {tr("Telegram report (all accounts): {state}, {configured}.", {
+                state: telegram.enabled ? tr("On") : tr("Off"),
+                configured: telegram.hasToken ? tr("configured") : tr("not configured"),
+              })}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card className="shadow-card">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
             <Database /> {tr("Sourcing for all accounts")}
           </CardTitle>
           <CardDescription>
-            {tr("Find new groups/pages in every active account with the same settings.")}
+            {tr("Find new groups/pages in every active account with the same settings. Accounts run one at a time in a natural queue; pause or stop the whole run at any time.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -295,10 +924,14 @@ function AllAccounts() {
           <p className="text-xs text-muted-foreground">
             {tr("Min comments")} {state.settings.sourcing.minComments}, {tr("min members")} {state.settings.sourcing.minMembers} {tr("(from Configurations).")}
           </p>
-          <Button onClick={startSourcing} disabled={busy !== null || central.sourcing?.running}>
-            {busy === "sourcing" || central.sourcing?.running ? tr("Starting…") : tr("Start sourcing for all accounts")}
-          </Button>
-          <CentralStatus run={central.sourcing} nameFor={nameFor} />
+          {startButton("sourcing", tr("Start sourcing for all accounts"), startSourcing)}
+          <CentralRunPanel
+            kind="sourcing"
+            run={central.sourcing}
+            nameFor={nameFor}
+            controlBusy={controlBusy}
+            onControl={(k, a) => void control(k, a)}
+          />
         </CardContent>
       </Card>
 
@@ -316,13 +949,16 @@ function AllAccounts() {
             <Label htmlFor="central-scrape-limit">{tr("Posts per source")}</Label>
             <Input id="central-scrape-limit" type="number" min={1} max={100} value={scrapeLimit} onChange={(e) => setScrapeLimit(e.target.value)} />
           </div>
-          <Button
-            onClick={() => void start("scraping", { limit: Math.max(1, Math.min(100, Math.floor(Number(scrapeLimit)) || 20)) })}
-            disabled={busy !== null || central.scraping?.running}
-          >
-            {busy === "scraping" || central.scraping?.running ? tr("Starting…") : tr("Start scraping for all accounts")}
-          </Button>
-          <CentralStatus run={central.scraping} nameFor={nameFor} />
+          {startButton("scraping", tr("Start scraping for all accounts"), () =>
+            void start("scraping", { limit: Math.max(1, Math.min(100, Math.floor(Number(scrapeLimit)) || 20)) }),
+          )}
+          <CentralRunPanel
+            kind="scraping"
+            run={central.scraping}
+            nameFor={nameFor}
+            controlBusy={controlBusy}
+            onControl={(k, a) => void control(k, a)}
+          />
         </CardContent>
       </Card>
 
@@ -350,10 +986,14 @@ function AllAccounts() {
               <Input id="central-stop-at" type="number" min={1} value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder={tr("empty = all data")} />
             </div>
           </div>
-          <Button onClick={startHunting} disabled={busy !== null || central.hunting?.running}>
-            {busy === "hunting" || central.hunting?.running ? tr("Starting…") : tr("Start hunting for all accounts")}
-          </Button>
-          <CentralStatus run={central.hunting} nameFor={nameFor} />
+          {startButton("hunting", tr("Start hunting for all accounts"), startHunting)}
+          <CentralRunPanel
+            kind="hunting"
+            run={central.hunting}
+            nameFor={nameFor}
+            controlBusy={controlBusy}
+            onControl={(k, a) => void control(k, a)}
+          />
         </CardContent>
       </Card>
     </div>

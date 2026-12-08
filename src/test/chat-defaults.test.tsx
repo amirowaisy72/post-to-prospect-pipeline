@@ -118,8 +118,8 @@ describe("Leads > Chat settings", () => {
           firstMsgBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
           return json({ text: "Hi! I can help. What do you need?", language: "english", source: "ai", error: "" });
         }
-        if (u.endsWith("/health")) return json({ chat: { watching: false, threads: 0 } });
-        if (u.endsWith("/chat/threads")) return json({ threads: [], watching: false });
+        if (u.includes("/health")) return json({ chat: { watching: false, threads: 0 } });
+        if (u.includes("/chat/threads")) return json({ threads: [], watching: false });
         throw new TypeError("not faked");
       }),
     );

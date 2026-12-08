@@ -501,6 +501,41 @@ def watched_count() -> int:
         return len(_WATCH.get("threads") or [])
 
 
+def add_watch_thread(account_id: str, thread: dict) -> bool:
+    """Add one newly-contacted thread to the owner's existing watch
+    list (same account only), preserving script/model/cap/review.
+    False when no watch is running for that account — the app's next
+    /chat/watch remains the approval gate then."""
+    tid = str((thread or {}).get("threadId") or "").strip()
+    if not tid:
+        return False
+    with _WATCH_LOCK:
+        if not _WATCH.get("active") or (_WATCH.get("account_id") or "") != (account_id or ""):
+            return False
+        if any(t.get("threadId") == tid for t in _WATCH.get("threads") or []):
+            return True
+        _WATCH["threads"] = [*( _WATCH.get("threads") or []), {
+            "threadId": tid,
+            "profileUrl": thread.get("profileUrl") or "",
+            "profileName": thread.get("profileName") or "",
+            "sourceType": thread.get("sourceType") or "comment",
+            "sourceText": thread.get("sourceText") or "",
+            "topic": thread.get("topic") or "",
+            "endGoal": thread.get("endGoal") or "",
+        }]
+    _WAKE.set()
+    return True
+
+
+def _priority_ack(thread_id: str, status: str = "acknowledged") -> None:
+    try:
+        import outreach_orchestrator
+
+        outreach_orchestrator.acknowledge_replies(thread_id, status, channel="messenger")
+    except Exception:  # noqa: BLE001 - priority bookkeeping never breaks chat
+        pass
+
+
 STOP_SETTING = "chatStopped"
 
 
@@ -1206,6 +1241,25 @@ def _read_thread_inner(
         db.delete_reply(thread_id)
         note(f"chat: {name} is flagged as a wrong lead - no automatic reply")
         return
+    if batch:
+        # Reply priority: every detected Messenger reply from an
+        # approved thread of this account enters the outreach
+        # priority queue (dedupe/opt-out inside). The existing
+        # drafter queue below is unchanged (enqueue_chat=False).
+        try:
+            import outreach_orchestrator
+
+            approved = [t.get("threadId") for t in cfg.get("threads") or []]
+            for text in batch:
+                res = outreach_orchestrator.ingest_reply(
+                    thread_id, cfg.get("account_id") or "", "messenger",
+                    text, approved, url=row.get("messenger_thread_url") or "",
+                    enqueue_chat=False)
+                if res.get("opt_out"):
+                    note(f"chat: {name} opted out - closing chat")
+                    return
+        except Exception:  # noqa: BLE001 - priority queue never breaks watching
+            pass
     if batch and _STOP_RE.search(" ".join(batch)):
         note(f"chat: {name} declined - closing chat")
         db.set_chat_thread(thread_id, status="done", last_seen_text=last_text)
@@ -1279,10 +1333,19 @@ def _draft_one(note=None) -> str:
                 )
                 db.delete_reply(thread_id)
                 followups.clear(thread_id)
+                _priority_ack(thread_id, "done")
                 try:
+                    import outreach_orchestrator
                     import telegram_report
 
-                    telegram_report.report_async(thread_id)  # background, once per chat
+                    if outreach_orchestrator.is_whatsapp_group_goal(end_goal):
+                        # WhatsApp-group success: main's background
+                        # pump captures the chat/friends/profile
+                        # screenshots and sends the WhatsApp report
+                        # (idempotent) without blocking completion.
+                        db.set_setting(f"whatsapp_report_pending:{thread_id}", "1")
+                    else:
+                        telegram_report.report_async(thread_id)  # background, once per chat
                 except Exception:  # noqa: BLE001 - a report problem must never stop the chat
                     pass
                 return "handled"
@@ -1364,6 +1427,7 @@ def _draft_one(note=None) -> str:
             intent=intent, reason=" · ".join(reasons),
         ):
             return "handled"  # newer messages arrived: it will be written again
+        _priority_ack(thread_id)
         if reasons:
             note(f"chat: the reply to {name} waits for your review ({reasons[-1]})")
         return "drafted"
@@ -1392,6 +1456,7 @@ def _close_draft(thread_id, version, name, batch, intent, history, cfg, last_tex
         intent=intent, reason=reason if review else "", after_send="close",
     ):
         return "handled"
+    _priority_ack(thread_id)
     note(f"chat: {name}: {reply_brain.LABELS[intent]} - polite goodbye, no pitch")
     return "drafted"
 
@@ -1533,6 +1598,7 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
                 summary["replied"] += 1
                 db.set_chat_thread(thread_id, last_seen_text=last_part)
                 db.delete_reply(thread_id)
+                _priority_ack(thread_id, "done")
                 if item.get("after_send") == "close":
                     _done_not_a_fit(thread_id, last_part, "polite goodbye sent, no pitch")
             elif fail_detail:

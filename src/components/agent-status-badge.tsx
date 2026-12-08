@@ -6,18 +6,25 @@ interface Act {
     state: "idle" | "busy";
     detail: string;
     watching: boolean;
+    watchingAccounts?: string[];
 }
 
-export function AgentStatusBadge() {
+export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolean }) {
     const { state } = useStore();
     const base = state.settings.agentUrl.replace(/\/+$/, "");
+    // Per-account view asks THAT account's agent (hub router forwards
+    // to its sidecar); Working as all asks for the hub+sidecar
+    // aggregate. Asking only the hub showed "not watching" while a
+    // sidecar account was watching.
+    const accountId = allAccounts ? "" : state.activeAccountId;
     const [act, setAct] = useState<Act | null>(null);
 
     useEffect(() => {
         let stop = false;
         const tick = async () => {
             try {
-                const r = await fetch(`${base}/agent/activity`);
+                const q = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
+                const r = await fetch(`${base}/agent/activity${q}`);
                 const d = (await r.json()) as Act;
                 if (!stop) setAct(d);
             } catch {
@@ -30,7 +37,7 @@ export function AgentStatusBadge() {
             stop = true;
             window.clearInterval(id);
         };
-    }, [base]);
+    }, [base, accountId]);
 
     let dot = "bg-red-500";
     let label = "Agent offline";

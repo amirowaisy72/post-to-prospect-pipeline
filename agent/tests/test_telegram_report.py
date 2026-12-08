@@ -36,7 +36,8 @@ def test_phone_numbers_found_once():
 
 def test_details_parsed_and_unknown_is_not_mentioned():
     d = tr.parse_details('noise {"age": 27, "city": "Lahore", "holds_stock": "yes", "business": null} tail')
-    assert d == {"age": "27", "city": "Lahore", "holdsStock": "Yes", "business": tr.NOT_SAID}
+    assert d == {"age": "27", "city": "Lahore", "holdsStock": "Yes", "stockAmount": tr.NOT_SAID,
+                 "stockWhich": tr.NOT_SAID, "business": tr.NOT_SAID, "whatsappNumber": tr.NOT_SAID}
     assert tr.parse_details("garbage")["age"] == tr.NOT_SAID
     assert tr.parse_details('{"age": 200}')["age"] == tr.NOT_SAID  # not a believable age
 

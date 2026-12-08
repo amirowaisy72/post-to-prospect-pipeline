@@ -21,10 +21,14 @@ NOW = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def temp_db(tmp_path):
+    # Import main first: it points db at the real agent database on
+    # import, so the temp database must be selected afterwards.
+    import main  # noqa: F401
+
     db.init_db(tmp_path / "test_central.db")
-    central._RUNS.clear()
+    central.clear()
     yield
-    central._RUNS.clear()
+    central.clear()
 
 
 def wait_done(kind):
@@ -131,6 +135,8 @@ def test_central_hunting_queues_accounts_and_uses_own_sources(monkeypatch):
             "quantity": 5,
             "provider": "ollama",
             "model": "test",
+            "paceSeconds": 0,
+            "mode": "once",  # natural rotation is covered separately
         },
     )
     assert response.status_code == 202

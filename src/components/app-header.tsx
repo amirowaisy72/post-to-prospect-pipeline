@@ -64,7 +64,7 @@ export function AppHeader() {
           </span>
         )}
       </div>
-      <AgentStatusBadge />
+      <AgentStatusBadge allAccounts={workingAsAll} />
       <Link to="/accounts" className="hidden text-xs font-semibold text-primary hover:underline md:inline">
         {t("Manage accounts")}
       </Link>

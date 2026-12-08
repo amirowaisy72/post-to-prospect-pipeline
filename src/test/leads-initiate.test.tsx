@@ -73,7 +73,7 @@ describe("Leads page", () => {
           comments.push(body);
           return json({ queued: body.items.length, rejected: [] });
         }
-        if (u.endsWith("/health")) return json({ chat: { watching: false, threads: 0 } });
+        if (u.includes("/health")) return json({ chat: { watching: false, threads: 0 } });
         if (u.includes("/chat/threads")) return json({ threads: [], watching: false });
         if (u.includes("/chat/limits")) return json({ paused: false, until: null, reason: "", queued: 0, newChatsToday: 0, commentsToday: 0 });
         if (u.endsWith("/chat/watch")) return json({ watching: true, threads: 2 });

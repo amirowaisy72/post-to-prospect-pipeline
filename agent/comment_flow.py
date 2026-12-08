@@ -7,6 +7,11 @@ wording twice, the Round-1 safety rules apply. Written by the LOCAL model.
 Review mode (default ON): the AI drafts, the owner approves with one click.
 One browser action at a time, human delays (30-90 s), daily cap.
 
+Registered hunted clients (outreach_orchestrator) are gated here too: no
+comment is queued or posted before their friend request, when the AI chose
+Messenger instead, after opt-out, or when another account owns the person.
+Legacy unregistered threads keep the original behaviour.
+
 States of comment_actions.state:
   queued -> review (waiting for approval) | approved -> posted
   posted -> replied | they-messaged | followed-up | no-response
@@ -217,6 +222,21 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         if flagged:
             rejected.append({"threadId": tid, "reason": f"{audit.LABEL}: {flagged}"})
             continue
+        try:
+            import outreach_orchestrator
+
+            rec = outreach_orchestrator.status(tid)
+        except Exception:  # noqa: BLE001
+            rec = None
+        if rec:
+            if rec.get("opt_out") or rec.get("stage") in ("opted_out", "blocked", "unavailable", "duplicate"):
+                rejected.append({"threadId": tid, "reason": f"no contact: {rec.get('stage')}"})
+                continue
+            if rec.get("strategy") != "comment":
+                rejected.append({"threadId": tid, "reason": "AI contact strategy is not comment for this client"})
+                continue
+            # contact_state "started" is dispatch() marking this very enqueue;
+            # duplicate queueing is stopped by the existing-action check below.
         existing = db.get_comment_action(tid)
         if existing and existing["state"] not in ("failed",):
             rejected.append({"threadId": tid, "reason": "already in the comment flow"})
@@ -286,11 +306,13 @@ def human_delay() -> float:
     return float(random.randint(*COMMENT_DELAY))
 
 
-def draft_pass(note=None, generate=None, limit: int = 3) -> int:
+def draft_pass(note=None, generate=None, limit: int = 3, account_id=None) -> int:
     """Write drafts for queued items (local model, no browser)."""
     note = note or (lambda m: None)
     n = 0
     for a in db.list_comment_actions(("queued",)):
+        if account_id is not None and (a.get("account_id") or "") != account_id:
+            continue
         if n >= limit:
             break
         text, err = draft_comment(a, generate=generate)
@@ -311,11 +333,38 @@ def draft_pass(note=None, generate=None, limit: int = 3) -> int:
 DECLINED = "Facebook declined the comment - open it on Facebook and press See feedback"
 
 
-def post_pass(worker, page, note=None, sleep=time.sleep, delay=None) -> int:
+def _outreach_gate(thread_id: str) -> str:
+    """'' when this comment may post; else why it must wait/never post.
+    Only registered hunted clients are gated (friend-first + one strategy)."""
+    try:
+        import outreach_orchestrator
+
+        rec = outreach_orchestrator.status(thread_id)
+        if not rec:
+            return ""
+        step = outreach_orchestrator.plan(thread_id)
+    except Exception:  # noqa: BLE001
+        return ""
+    if step["action"] == "comment":
+        return ""
+    # contact_state 'started' is our own dispatch marking this very comment
+    if rec.get("strategy") == "comment" and rec.get("contact_state") in ("started", "sent") \
+            and rec.get("friend_status") in outreach_orchestrator.FRIEND_OK and not rec.get("opt_out"):
+        return ""
+    return step.get("reason") or step["action"]
+
+
+def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=None) -> int:
     """Post approved comments ONE at a time with a human pause."""
     note = note or (lambda m: None)
     posted = 0
     for a in db.list_comment_actions(("approved",)):
+        if account_id is not None and (a.get("account_id") or "") != account_id:
+            continue
+        gate = _outreach_gate(a["thread_id"])
+        if gate:
+            note(f"comment held for {a.get('profile_name') or a['thread_id']}: {gate}")
+            continue
         acct = a.get("account_id") or ""
         if comments_today(acct) >= comment_cap():
             db.add_chat_event(a["thread_id"], "limit", f"Daily comment cap reached ({comment_cap()}) - will continue tomorrow")
@@ -377,13 +426,29 @@ def due_for_check(a: dict, now=None) -> bool:
         return True
 
 
-def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
-    """Low-priority, batched: replies / reactions / messages (Inbox, Requests,
-    Spam) / one follow-up / 'No response'. Never duplicates a comment."""
+def _ingest(thread_id: str, account_id: str, channel: str, text: str, url: str = "") -> dict:
+    """Hand a detected reply to the immediate priority queue (dedupe and
+    approved-thread safety live in outreach_orchestrator)."""
+    try:
+        import outreach_orchestrator
+
+        return outreach_orchestrator.ingest_reply(
+            thread_id, account_id, channel, text, [thread_id], url=url)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def monitor_pass(worker, page, note=None, now=None, generate=None, priority: bool = False, account_id=None) -> dict:
+    """Replies / reactions / messages (Inbox, Requests, Spam) / one
+    follow-up / 'No response'. Never duplicates a comment. With
+    priority=True every active action is checked NOW (no 30-minute due
+    wait, larger batch) and replies enter the immediate priority queue."""
     note = note or (lambda m: None)
     now = now or _now()
     summary = {"checked": 0, "replies": 0, "messaged": 0, "followups": 0, "no_response": 0}
-    batch = [a for a in db.list_comment_actions(ACTIVE_STATES) if due_for_check(a, now)][:MONITOR_BATCH]
+    active = [a for a in db.list_comment_actions(ACTIVE_STATES)
+              if account_id is None or (a.get("account_id") or "") == account_id]
+    batch = active[:50] if priority else [a for a in active if due_for_check(a, now)][:MONITOR_BATCH]
     if not batch:
         return summary
     ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(1.5)}
@@ -406,6 +471,18 @@ def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
                 break
         db.upsert_comment_action(tid, last_checked_at=_iso(now))
         if hit:
+            res = _ingest(tid, a.get("account_id") or "", "messenger",
+                          hit.get("last_text") or "", hit.get("thread_url") or "")
+            if res.get("opt_out"):
+                db.upsert_comment_action(tid, state="no-response", last_error="Client opted out")
+                summary["messaged"] += 1
+                continue
+            try:
+                import outreach_orchestrator
+
+                outreach_orchestrator.acknowledge_replies(tid, "done", channel="comment")
+            except Exception:  # noqa: BLE001
+                pass
             if hit["folder"] != "inbox":
                 try:
                     worker.accept_message_request(page, hit["thread_url"], ctx)
@@ -431,9 +508,21 @@ def monitor_pass(worker, page, note=None, now=None, generate=None) -> dict:
         replies = act.get("replies") or []
         if len(replies) > int(a.get("seen_replies") or 0):
             new = replies[int(a.get("seen_replies") or 0):]
+            opted_out = False
             for r in new:
                 db.add_chat_event(tid, "reply", f"Reply received from {r.get('author') or 'someone'}: {str(r.get('text') or '')[:80]}")
-            db.upsert_comment_action(tid, seen_replies=len(replies), state="replied" if a["state"] == "posted" else a["state"])
+                author = str(r.get("author") or "").strip().lower()
+                client = (a.get("profile_name") or "").strip().lower()
+                if not author or not client or author == client or author in client or client in author:
+                    res = _ingest(tid, a.get("account_id") or "", "comment",
+                                  str(r.get("text") or ""), a.get("comment_url") or a.get("post_url") or "")
+                    opted_out = opted_out or bool(res.get("opt_out"))
+            db.upsert_comment_action(tid, seen_replies=len(replies),
+                                     state="no-response" if opted_out else ("replied" if a["state"] == "posted" else a["state"]),
+                                     last_error="Client opted out" if opted_out else a.get("last_error") or "")
+            if opted_out:
+                summary["replies"] += len(new)
+                continue
             summary["replies"] += len(new)
         react = int(act.get("reactions") or 0)
         if react > int(a.get("seen_reactions") or 0):

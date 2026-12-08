@@ -1,65 +1,534 @@
-"""Central all-account activity runner.
+"""Central all-account activity runner (Working as all).
 
 The hub owns one latest run per kind (sourcing, scraping, hunting).
-Sidecar-owned sourcing/scraping starts in parallel; work that must
+Sidecar-owned work starts in parallel (staggered); work that must
 run in the hub process is queued sequentially. Hunting is always
 sequential because the analysis engine/model is process-global.
 Every account gets its own status entry; one failure never aborts
 the remaining accounts.
+
+1.8.9: runs are durable (persisted in the shared settings table, so
+status survives a hub restart and a leftover "running" run is shown
+as interrupted instead of stuck), pause/resume/stop are first-class
+and propagate to the owning process through callbacks, transient
+starter failures (BitBrowser / sidecar timeouts) wait and retry
+with backoff instead of failing an account immediately, and a
+"natural" mode rotates through all available accounts round after
+round with pacing, a daily start cap and health preflight.
 """
 
 from __future__ import annotations
 
+import copy
+import inspect
+import json
 import threading
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _LOCK = threading.Lock()
 _RUNS: dict[str, dict] = {}
+# run id -> {"stopper": fn|None, "pauser": fn|None} for the live run
+# in THIS process. Callbacks are never persisted.
+_CONTROLS: dict[str, dict] = {}
+_LIVE: set[str] = set()
+_LOADED = False
+
+_SETTING_RUNS = "centralRuns:v1"
+_SETTING_CAPS = "centralDailyCaps:v1"
+
+_ACTIVE_STATUSES = (
+    "queued", "waiting", "retrying", "starting", "running", "paused",
+    "stopping",
+)
+_TERMINAL_STATUSES = (
+    "started", "done", "failed", "skipped", "stopped", "interrupted",
+)
+_TRANSIENT_WORDS = (
+    "timeout", "timed out", "not answering", "connection", "refused",
+    "temporarily", "bitbrowser is not", "agent is not", "502", "503",
+    "504", "busy", "already running", "try again",
+)
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+# ----------------------------------------------------------------------
+# Persistence (shared SQLite settings; best effort — a missing DB
+# must never break the in-memory runner, e.g. in unit tests)
+# ----------------------------------------------------------------------
+def _persist_locked() -> None:
+    try:
+        import db
+
+        db.set_setting(_SETTING_RUNS, json.dumps(_RUNS))
+    except Exception:
+        pass
+
+
+def _ensure_loaded_locked() -> None:
+    global _LOADED
+    if _LOADED and _RUNS:
+        return
+    _LOADED = True
+    if _RUNS:
+        return
+    try:
+        import db
+
+        raw = db.get_setting(_SETTING_RUNS, "") or ""
+        data = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return
+    changed = False
+    for kind, run in data.items():
+        if not isinstance(run, dict) or not isinstance(run.get("accounts"), list):
+            continue
+        _RUNS[str(kind)] = run
+        # A persisted run that is still marked running but has no
+        # live worker in this process was interrupted by a restart:
+        # say so plainly instead of showing it stuck "running"
+        # forever. Its job ids stay visible, and starting again is
+        # clean (main.py reuses a still-running job instead of
+        # duplicating it).
+        if run.get("running") and run.get("id") not in _LIVE:
+            run["running"] = False
+            run["paused"] = False
+            run["state"] = "interrupted"
+            run["finishedAt"] = run.get("finishedAt") or _now()
+            for entry in run["accounts"]:
+                if entry.get("status") in _ACTIVE_STATUSES:
+                    entry["status"] = "interrupted"
+                    entry["detail"] = (
+                        "The agent restarted while this was running. "
+                        "Start it again — work still running for this "
+                        "account is reused, not duplicated."
+                    )
+                    entry["updatedAt"] = _now()
+            changed = True
+    if changed:
+        _persist_locked()
+
+
+def clear() -> None:
+    """Forget every central run (memory + persisted). Test helper /
+    clean slate; live workers keep their own run object."""
+    global _LOADED
+    with _LOCK:
+        _RUNS.clear()
+        _CONTROLS.clear()
+        _LIVE.clear()
+        _LOADED = True
+        _persist_locked()
+
+
+def recover() -> dict:
+    """Startup: load persisted runs and mark interrupted ones."""
+    with _LOCK:
+        _ensure_loaded_locked()
+    return view()
+
+
 def view() -> dict:
     with _LOCK:
-        return {
-            kind: {
-                **run,
-                "accounts": [dict(a) for a in run["accounts"]],
-            }
-            for kind, run in _RUNS.items()
-        }
+        _ensure_loaded_locked()
+        out = copy.deepcopy(_RUNS)
+    for run in out.values():
+        run.pop("_workerAlive", None)
+        queue = [a for a in run.get("accounts", [])
+                 if a.get("status") in ("queued", "waiting", "retrying", "paused")]
+        for i, entry in enumerate(queue):
+            entry["queuePosition"] = i + 1
+        run["queue"] = [a.get("accountId") for a in queue]
+        run["counts"] = {}
+        for entry in run.get("accounts", []):
+            status = entry.get("status") or ""
+            run["counts"][status] = run["counts"].get(status, 0) + 1
+            entry.setdefault("waitingFor", None)
+            entry.setdefault("retryAt", None)
+            entry.setdefault("phase", entry.get("status"))
+        run["status"] = run.get("state") or (
+            "running" if run.get("running") else "done")
+        active = [a for a in run.get("accounts", [])
+                  if a.get("status") in ("starting", "running", "waiting",
+                                         "retrying", "stopping")]
+        run["currentAccountId"] = active[0]["accountId"] if active else None
+        run["nextAccountId"] = queue[0]["accountId"] if queue else None
+        stamps = [a.get("updatedAt") for a in run.get("accounts", [])
+                  if a.get("updatedAt")]
+        run["updatedAt"] = max(stamps) if stamps else run.get("startedAt")
+    return out
+
+
+def _refresh_locked(run: dict) -> None:
+    run["running"] = any(
+        a.get("status") in _ACTIVE_STATUSES for a in run["accounts"]
+    ) or bool(run.get("_workerAlive"))
+    if run.get("stopRequested") and not run["running"]:
+        run["state"] = "stopped"
+    elif run.get("paused") and run["running"]:
+        run["state"] = "paused"
+    elif run["running"]:
+        run["state"] = "stopping" if run.get("stopRequested") else "running"
+    elif run.get("state") not in ("interrupted",):
+        run["state"] = "stopped" if run.get("stopRequested") else "done"
+    if not run["running"] and not run.get("finishedAt"):
+        run["finishedAt"] = _now()
 
 
 def _set(kind: str, account_id: str, **fields) -> None:
     with _LOCK:
+        _ensure_loaded_locked()
         run = _RUNS.get(kind)
         if not run:
             return
         for entry in run["accounts"]:
             if entry["accountId"] == account_id:
                 entry.update(fields)
+                entry["updatedAt"] = _now()
                 break
-        run["running"] = any(
-            a["status"] in ("queued", "starting", "running")
-            for a in run["accounts"]
-        )
-        if not run["running"] and not run.get("finishedAt"):
-            run["finishedAt"] = _now()
+        _refresh_locked(run)
+        _persist_locked()
 
 
+def note(kind: str, account_id: str, status: str | None = None,
+         detail: str | None = None) -> None:
+    """Public status update (waiters / preflight in main.py)."""
+    fields = {}
+    if status:
+        fields["status"] = status
+    if detail is not None:
+        fields["detail"] = str(detail)
+    if fields:
+        _set(kind, account_id, **fields)
+
+
+def _entry(kind: str, account_id: str) -> dict:
+    with _LOCK:
+        run = _RUNS.get(kind) or {}
+        for entry in run.get("accounts", []):
+            if entry.get("accountId") == account_id:
+                return copy.deepcopy(entry)
+    return {"accountId": account_id}
+
+
+def is_paused(kind: str) -> bool:
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind) or {}
+        return bool(run.get("paused")) and not run.get("stopRequested")
+
+
+def is_stopped(kind: str) -> bool:
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind) or {}
+        return bool(run.get("stopRequested"))
+
+
+def is_account_stopped(kind: str, account_id: str) -> bool:
+    """True when this account was stopped individually (e.g. Stop in
+    Data Sourcing) inside a central run: it must not restart in a
+    later natural round."""
+    entry = _entry(kind, account_id)
+    return bool(entry.get("accountStopped"))
+
+
+def mark_account_stopped(kind: str, account_id: str, job_id: str = "",
+                         *, stopped: bool = False,
+                         detail: str = "") -> bool:
+    """Sync a per-account stop into the central run. Matches by job
+    id when known (never touches an unrelated later job for the same
+    account), else by account. Returns True when an entry matched."""
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind)
+        if not run:
+            return False
+        matched = False
+        for entry in run["accounts"]:
+            if entry["accountId"] != account_id:
+                continue
+            if job_id and entry.get("jobId") and entry["jobId"] != job_id:
+                continue
+            if entry.get("status") in _TERMINAL_STATUSES and not stopped:
+                continue
+            new_status = "stopped" if stopped else "stopping"
+            new_detail = detail or (
+                "Stopped from Data Sourcing." if stopped else
+                "Stopping — stopped from Data Sourcing…")
+            if (entry.get("accountStopped")
+                    and entry.get("status") == new_status
+                    and entry.get("detail") == new_detail):
+                return True
+            entry["accountStopped"] = True
+            entry["status"] = new_status
+            entry["detail"] = new_detail
+            entry["updatedAt"] = _now()
+            matched = True
+            break
+        if matched:
+            _refresh_locked(run)
+            _persist_locked()
+        return matched
+
+
+class _Control:
+    """Handed to waiters that accept a third argument."""
+
+    def __init__(self, kind: str, account_id: str):
+        self.kind = kind
+        self.account_id = account_id
+
+    def paused(self) -> bool:
+        return is_paused(self.kind)
+
+    def stopped(self) -> bool:
+        return is_stopped(self.kind)
+
+    def note(self, detail: str, status: str | None = None) -> None:
+        note(self.kind, self.account_id, status=status, detail=detail)
+
+
+def _call_waiter(waiter, account_id, content, kind):
+    try:
+        params = inspect.signature(waiter).parameters
+        accepts_control = len(params) >= 3 or any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+    except (TypeError, ValueError):
+        accepts_control = False
+    if accepts_control:
+        return waiter(account_id, content, _Control(kind, account_id))
+    return waiter(account_id, content)
+
+
+# ----------------------------------------------------------------------
+# Daily start cap (persisted; counts successful starts per account)
+# ----------------------------------------------------------------------
+def _cap_count(kind: str, account_id: str) -> int:
+    try:
+        import db
+
+        data = json.loads(db.get_setting(_SETTING_CAPS, "") or "{}")
+        return int(data.get(_today(), {}).get(kind, {}).get(account_id, 0))
+    except Exception:
+        return 0
+
+
+def _cap_increment(kind: str, account_id: str) -> None:
+    try:
+        import db
+
+        try:
+            data = json.loads(db.get_setting(_SETTING_CAPS, "") or "{}")
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        day = data.setdefault(_today(), {})
+        # Keep only today so the setting never grows unbounded.
+        for old in [d for d in data if d != _today()]:
+            data.pop(old, None)
+        per_kind = day.setdefault(kind, {})
+        per_kind[account_id] = int(per_kind.get(account_id, 0)) + 1
+        db.set_setting(_SETTING_CAPS, json.dumps(data))
+    except Exception:
+        pass
+
+
+def _is_transient(status: int, detail: str) -> bool:
+    if status in (409, 429, 502, 503, 504):
+        return True
+    text = (detail or "").lower()
+    return any(word in text for word in _TRANSIENT_WORDS)
+
+
+def _sleep_while(kind: str, seconds: float, sleep, *,
+                 honor_pause: bool = True) -> bool:
+    """Sleep in small slices so pause/stop stay responsive and no
+    tight loop ever spins. Returns False when stopped."""
+    remaining = max(0.0, float(seconds or 0))
+    while True:
+        if is_stopped(kind):
+            return False
+        if honor_pause:
+            while is_paused(kind):
+                if is_stopped(kind):
+                    return False
+                sleep(0.25)
+        if remaining <= 0:
+            return not is_stopped(kind)
+        step = min(0.25, remaining)
+        sleep(step)
+        remaining -= step
+
+
+def _wait_if_paused(kind: str, sleep) -> bool:
+    while is_paused(kind):
+        if is_stopped(kind):
+            return False
+        sleep(0.25)
+    return not is_stopped(kind)
+
+
+# ----------------------------------------------------------------------
+# Pause / resume / stop
+# ----------------------------------------------------------------------
+def _callbacks(kind: str) -> dict:
+    with _LOCK:
+        run = _RUNS.get(kind) or {}
+        return dict(_CONTROLS.get(run.get("id"), {}))
+
+
+def pause(kind: str, pauser=None) -> dict:
+    """Pause a run: no new account starts, and the pauser callback
+    pauses work already running in the owning process. Status says
+    exactly that. No-op (returns the run) when nothing is running."""
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind)
+        if not run or not run.get("running"):
+            return copy.deepcopy(run) if run else {}
+        run["paused"] = True
+        run["state"] = "paused"
+        entries = []
+        for entry in run["accounts"]:
+            if entry["status"] in ("queued", "waiting", "retrying"):
+                entry["status"] = "paused"
+                entry["detail"] = "Paused — waiting to start."
+            elif entry["status"] in ("starting", "running"):
+                entry["detail"] = "Pausing…"
+                entries.append(copy.deepcopy(entry))
+            entry["updatedAt"] = _now()
+        _persist_locked()
+    callback = pauser or _callbacks(kind).get("pauser")
+    if callback:
+        for entry in entries:
+            try:
+                callback(entry, True)
+            except Exception:
+                pass
+    # Running entries are now paused in their owning process (or
+    # will pause at their next safe point); reflect that.
+    for entry in entries:
+        if _entry(kind, entry["accountId"]).get("status") in ("starting", "running"):
+            _set(kind, entry["accountId"], status="paused",
+                 detail="Paused. Press Resume to continue.")
+    return view().get(kind, {})
+
+
+def resume(kind: str, pauser=None) -> dict:
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind)
+        if not run or not run.get("running"):
+            return copy.deepcopy(run) if run else {}
+        run["paused"] = False
+        run["state"] = "running"
+        entries = []
+        for entry in run["accounts"]:
+            if entry["status"] == "paused":
+                # An entry with a job/run id was mid-work; one
+                # without was still queued.
+                if entry.get("jobId") or entry.get("runId"):
+                    entry["status"] = "running"
+                    entry["detail"] = "Resumed."
+                    entries.append(copy.deepcopy(entry))
+                else:
+                    entry["status"] = "queued"
+                    entry["detail"] = "Resumed — waiting its turn."
+            entry["updatedAt"] = _now()
+        _persist_locked()
+    callback = pauser or _callbacks(kind).get("pauser")
+    if callback:
+        for entry in entries:
+            try:
+                callback(entry, False)
+            except Exception:
+                pass
+    return view().get(kind, {})
+
+
+def stop(kind: str, stopper=None) -> dict:
+    """Stop a run everywhere: queued accounts never start, running
+    work is stopped in its owning process via the stopper callback
+    (hub job, sidecar job, sync-all, analysis run)."""
+    with _LOCK:
+        _ensure_loaded_locked()
+        run = _RUNS.get(kind)
+        if not run:
+            return {}
+        run["stopRequested"] = True
+        run["paused"] = False
+        entries = []
+        for entry in run["accounts"]:
+            if entry["status"] in ("queued", "waiting", "retrying", "paused"):
+                entry["status"] = "stopped"
+                entry["detail"] = "Stopped before it started."
+            elif entry["status"] in ("starting", "running"):
+                entry["status"] = "stopping"
+                entry["detail"] = "Stopping…"
+                entries.append(copy.deepcopy(entry))
+            entry["updatedAt"] = _now()
+        _refresh_locked(run)
+        _persist_locked()
+    callback = stopper or _callbacks(kind).get("stopper")
+    if callback:
+        for entry in entries:
+            try:
+                callback(entry)
+            except Exception:
+                pass
+    # With no live worker to confirm, stopping entries settle now.
+    with _LOCK:
+        run = _RUNS.get(kind) or {}
+        if run.get("id") not in _LIVE:
+            for entry in run.get("accounts", []):
+                if entry["status"] == "stopping":
+                    entry["status"] = "stopped"
+                    entry["detail"] = "Stopped."
+            _refresh_locked(run)
+            _persist_locked()
+    return view().get(kind, {})
+
+
+# ----------------------------------------------------------------------
+# The runner
+# ----------------------------------------------------------------------
 def start(kind: str, account_ids: list[str], starter, waiter=None,
-          parallel_ids: set[str] | None = None) -> dict:
+          parallel_ids: set[str] | None = None, *,
+          preflight=None, stopper=None, pauser=None,
+          options: dict | None = None, meta: dict | None = None,
+          sleep=time.sleep) -> dict:
     """Start a central run in a background thread.
 
     ``starter(account_id)`` returns ``(status_code, content_dict)``.
-    ``waiter(account_id, content)`` optionally blocks until that
-    account's sequential work finishes and returns ``(ok, detail)``.
-    Parallel accounts are started first and not waited on (their own
-    agent processes own the work); the rest run one by one.
+    ``waiter(account_id, content[, control])`` optionally blocks
+    until that account's work finishes and returns ``(ok, detail)``.
+    ``preflight(account_id)`` returns bool / (ok, detail, retryable)
+    / dict — a health gate checked before every start attempt.
+    Parallel accounts start staggered in their own threads; the
+    rest run one by one with pacing. Transient failures retry with
+    backoff (status waiting/retrying) instead of failing at once.
+
+    options: mode ("once"|"natural"), rounds (0 = keep rotating
+    until stopped; natural only), intervalSeconds (between rounds),
+    paceSeconds (between sequential starts), staggerSeconds
+    (between parallel starts), maxAttempts, retryDelaySeconds,
+    dailyCap (successful starts per account per day, 0 = no cap),
+    monitorParallel (wait for parallel accounts too),
+    idempotencyKey (same key while running returns the same run).
     """
+    options = dict(options or {})
     ids = []
     for account_id in account_ids or []:
         account_id = str(account_id or "").strip()
@@ -68,80 +537,281 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
     if not ids:
         raise ValueError("Choose at least one account.")
     parallel = set(parallel_ids or set()) & set(ids)
+    mode = "natural" if str(options.get("mode") or "").lower() == "natural" else "once"
+    rounds = int(options.get("rounds") or 0)
+    if mode == "once":
+        rounds = 1
+    interval = max(0.0, float(options.get("intervalSeconds") or 0))
+    if mode == "natural" and rounds == 0 and interval < 1:
+        interval = 1.0  # never a tight rotation loop
+    pace = max(0.0, float(options.get("paceSeconds") or 0))
+    stagger = max(0.0, float(options.get("staggerSeconds") or 0))
+    max_attempts = max(1, int(options.get("maxAttempts") or 1))
+    retry_delay = max(0.0, float(options.get("retryDelaySeconds") or 0))
+    daily_cap = max(0, int(options.get("dailyCap") or 0))
+    monitor_parallel = bool(options.get("monitorParallel"))
+    idempotency_key = str(options.get("idempotencyKey") or "")
+
     run = {
         "id": uuid.uuid4().hex,
         "kind": kind,
+        "state": "running",
         "running": True,
+        "paused": False,
+        "stopRequested": False,
+        "mode": mode,
+        "round": 0,
+        "rounds": rounds,
+        "completedRounds": 0,
         "startedAt": _now(),
         "finishedAt": None,
+        "idempotencyKey": idempotency_key,
+        "meta": meta or {},
         "accounts": [
             {
                 "accountId": account_id,
                 "status": "queued",
-                "detail": "",
+                "detail": "Waiting its turn.",
                 "jobId": None,
                 "runId": None,
+                "attempts": 0,
+                "parallel": account_id in parallel,
+                "updatedAt": _now(),
             }
             for account_id in ids
         ],
+        "_workerAlive": True,
     }
     with _LOCK:
+        _ensure_loaded_locked()
         current = _RUNS.get(kind)
         if current and current.get("running"):
+            if idempotency_key and current.get("idempotencyKey") == idempotency_key:
+                # Already holding _LOCK: view() would deadlock.
+                existing = copy.deepcopy(current)
+                existing.pop("_workerAlive", None)
+                return existing
             raise RuntimeError(f"Central {kind} is already running.")
         _RUNS[kind] = run
+        _LIVE.add(run["id"])
+        _CONTROLS[run["id"]] = {"stopper": stopper, "pauser": pauser}
+        _persist_locked()
+
+    def _preflight(account_id: str) -> tuple[bool, str, bool]:
+        if preflight is None:
+            return True, "", False
+        try:
+            result = preflight(account_id)
+        except Exception as exc:  # noqa: BLE001 - health gate
+            return False, str(exc), True
+        if isinstance(result, dict):
+            return (bool(result.get("ok")),
+                    str(result.get("detail") or ""),
+                    bool(result.get("retryable", True)))
+        if isinstance(result, (tuple, list)):
+            ok = bool(result[0]) if result else False
+            detail = str(result[1]) if len(result) > 1 else ""
+            retryable = bool(result[2]) if len(result) > 2 else True
+            return ok, detail, retryable
+        return bool(result), "", True
 
     def _start_one(account_id: str) -> tuple[bool, dict]:
-        _set(kind, account_id, status="starting", detail="")
-        try:
-            status, content = starter(account_id)
-            content = content if isinstance(content, dict) else {}
-        except Exception as exc:  # noqa: BLE001 - per-account failure
-            _set(kind, account_id, status="failed", detail=str(exc))
+        """Preflight + starter with retry/backoff. One account's
+        transient timeout waits and retries — it never fails
+        immediately while another account starts."""
+        if daily_cap and _cap_count(kind, account_id) >= daily_cap:
+            _set(kind, account_id, status="skipped",
+                 detail=f"Daily limit reached ({daily_cap} starts today).")
             return False, {}
-        if status >= 400:
-            _set(
-                kind,
-                account_id,
-                status="failed",
-                detail=str(content.get("detail") or f"Agent error {status}"),
-            )
-            return False, content
-        _set(
-            kind,
-            account_id,
-            status="running",
-            detail=str(content.get("detail") or ""),
-            jobId=content.get("jobId"),
-            runId=content.get("id") or content.get("runId"),
-        )
-        return True, content
+        attempt = 0
+        while True:
+            if is_account_stopped(kind, account_id):
+                _set(kind, account_id, status="stopped",
+                     detail="Stopped from Data Sourcing.")
+                return False, {}
+            if is_stopped(kind):
+                _set(kind, account_id, status="stopped",
+                     detail="Stopped before it started.")
+                return False, {}
+            if not _wait_if_paused(kind, sleep):
+                _set(kind, account_id, status="stopped",
+                     detail="Stopped before it started.")
+                return False, {}
+            attempt += 1
+            _set(kind, account_id, status="starting",
+                 detail="Checking the account is ready…" if attempt == 1
+                 else f"Retrying (attempt {attempt} of {max_attempts})…",
+                 attempts=attempt)
+            ok, detail, retryable = _preflight(account_id)
+            status, content = 0, {}
+            if ok:
+                try:
+                    status, content = starter(account_id)
+                    content = content if isinstance(content, dict) else {}
+                except Exception as exc:  # noqa: BLE001 - per-account
+                    status, detail, retryable = 503, str(exc), True
+                else:
+                    if status < 400:
+                        _cap_increment(kind, account_id)
+                        _set(
+                            kind, account_id,
+                            status="running",
+                            detail=str(content.get("detail") or "Running."),
+                            jobId=content.get("jobId"),
+                            runId=content.get("id") or content.get("runId"),
+                            waitingFor=None, retryAt=None,
+                        )
+                        if is_stopped(kind) and stopper is not None:
+                            # Stop arrived while starting: stop the
+                            # work that was just created.
+                            try:
+                                stopper(_entry(kind, account_id))
+                            except Exception:
+                                pass
+                        return True, content
+                    detail = str(content.get("detail")
+                                 or f"Agent error {status}")
+                    retryable = _is_transient(status, detail)
+                    # A job that is already running for this account
+                    # is reused, never duplicated.
+                    if content.get("jobId") or content.get("id"):
+                        _set(kind, account_id, status="running",
+                             detail=detail,
+                             jobId=content.get("jobId"),
+                             runId=content.get("id") or content.get("runId"))
+                        return True, content
+            if not retryable or attempt >= max_attempts:
+                _set(kind, account_id, status="failed", detail=detail)
+                return False, content
+            delay = min(retry_delay * (2 ** (attempt - 1)), 120.0) \
+                if retry_delay else 0.0
+            _set(kind, account_id, status="waiting",
+                 detail=(f"Waiting to retry — {detail} "
+                         f"(attempt {attempt} of {max_attempts})"),
+                 waitingFor=("bitbrowser" if "bitbrowser" in detail.lower()
+                             else "agent"),
+                 retryAt=(datetime.now(timezone.utc)
+                          + timedelta(seconds=delay)).isoformat())
+            if not _sleep_while(kind, delay, sleep):
+                _set(kind, account_id, status="stopped",
+                     detail="Stopped while waiting to retry.")
+                return False, {}
+
+    def _run_account(account_id: str, monitor: bool) -> None:
+        ok, content = _start_one(account_id)
+        if not ok:
+            return
+        if waiter is None or not monitor:
+            if is_stopped(kind):
+                _set(kind, account_id, status="stopped", detail="Stopped.")
+            else:
+                _set(kind, account_id, status="started",
+                     detail=str(content.get("detail") or "Started."))
+            return
+        try:
+            done, detail = _call_waiter(waiter, account_id, content, kind)
+        except Exception as exc:  # noqa: BLE001
+            done, detail = False, str(exc)
+        if is_stopped(kind) or is_account_stopped(kind, account_id):
+            _set(kind, account_id, status="stopped",
+                 detail=str(detail or "Stopped."))
+        else:
+            _set(kind, account_id,
+                 status="done" if done else "failed",
+                 detail=str(detail or ""))
 
     def _worker() -> None:
-        for account_id in ids:
-            if account_id in parallel:
-                ok, _content = _start_one(account_id)
-                if ok:
-                    _set(kind, account_id, status="started")
-        for account_id in ids:
-            if account_id in parallel:
-                continue
-            ok, content = _start_one(account_id)
-            if not ok:
-                continue
-            if waiter is None:
-                _set(kind, account_id, status="started")
-                continue
-            try:
-                done, detail = waiter(account_id, content)
-            except Exception as exc:  # noqa: BLE001
-                done, detail = False, str(exc)
-            _set(
-                kind,
-                account_id,
-                status="done" if done else "failed",
-                detail=str(detail or ""),
-            )
+        try:
+            round_no = 0
+            while True:
+                round_no += 1
+                with _LOCK:
+                    current = _RUNS.get(kind)
+                    if not current or current.get("id") != run["id"]:
+                        return
+                    current["round"] = round_no
+                    if round_no > 1:
+                        for entry in current["accounts"]:
+                            if entry.get("accountStopped"):
+                                entry.update(status="stopped",
+                                             detail="Stopped from Data Sourcing.",
+                                             updatedAt=_now())
+                            elif entry["status"] not in ("failed",):
+                                entry.update(
+                                    status="queued", detail="Waiting its turn.",
+                                    jobId=None, runId=None, attempts=0,
+                                    updatedAt=_now())
+                    _persist_locked()
+                if is_stopped(kind):
+                    break
+                # Rotation: each round starts at a different account
+                # so the same account is not always first.
+                offset = (round_no - 1) % len(ids)
+                order = ids[offset:] + ids[:offset]
+                threads = []
+                parallel_order = [a for a in order if a in parallel]
+                for i, account_id in enumerate(parallel_order):
+                    def _parallel(a=account_id, delay=stagger * i):
+                        if delay:
+                            _set(kind, a, status="waiting",
+                                 detail="Waiting its turn (paced start).")
+                            if not _sleep_while(kind, delay, sleep):
+                                _set(kind, a, status="stopped",
+                                     detail="Stopped before it started.")
+                                return
+                        _run_account(a, monitor_parallel)
+
+                    thread = threading.Thread(target=_parallel, daemon=True)
+                    thread.start()
+                    threads.append(thread)
+                sequential = [a for a in order if a not in parallel]
+                for i, account_id in enumerate(sequential):
+                    if is_stopped(kind):
+                        break
+                    if i and pace:
+                        if not _sleep_while(kind, pace, sleep):
+                            break
+                    _run_account(account_id, True)
+                for thread in threads:
+                    thread.join()
+                with _LOCK:
+                    current = _RUNS.get(kind)
+                    if current and current.get("id") == run["id"]:
+                        current["completedRounds"] = round_no
+                        _persist_locked()
+                if is_stopped(kind):
+                    break
+                if rounds and round_no >= rounds:
+                    break
+                with _LOCK:
+                    statuses = [a.get("status") for a in
+                                (_RUNS.get(kind) or {}).get("accounts", [])]
+                if statuses and all(
+                        s in ("failed", "skipped", "stopped") for s in statuses):
+                    break  # nothing healthy left to rotate
+
+                # Natural mode: rest between rounds, pause-aware.
+                if not _sleep_while(kind, interval, sleep):
+                    break
+        finally:
+            with _LOCK:
+                current = _RUNS.get(kind)
+                if current and current.get("id") == run["id"]:
+                    current["_workerAlive"] = False
+                    for entry in current["accounts"]:
+                        if entry["status"] in _ACTIVE_STATUSES:
+                            entry["status"] = (
+                                "stopped" if current.get("stopRequested")
+                                else "done")
+                            if entry["status"] == "stopped" and \
+                                    entry.get("detail") in ("", "Stopping…"):
+                                entry["detail"] = "Stopped."
+                    _refresh_locked(current)
+                    _persist_locked()
+                _LIVE.discard(run["id"])
+                _CONTROLS.pop(run["id"], None)
 
     threading.Thread(target=_worker, daemon=True).start()
-    return view()[kind]
+    result = view()[kind]
+    result.pop("_workerAlive", None)
+    return result

@@ -111,10 +111,10 @@ const jsonResponse = (body: unknown, status = 200) =>
  * /agent/bitbrowser response. */
 const agentUpFetch = (sessionState = "ok", bitbrowserView: Record<string, unknown> = {}) =>
   vi.fn(async (url: string) => {
-    if (String(url).endsWith("/health")) {
+    if (String(url).includes("/health")) {
       return jsonResponse({ chat: { watching: true, threads: 1 } });
     }
-    if (String(url).endsWith("/chat/threads")) {
+    if (String(url).includes("/chat/threads")) {
       return jsonResponse({ watching: true, threads: [] });
     }
     if (String(url).startsWith("http://127.0.0.1:8001/agent/status")) {

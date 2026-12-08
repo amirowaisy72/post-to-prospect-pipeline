@@ -72,7 +72,7 @@ describe("Inbox new chat delivery", () => {
   it("a New chat sends nothing: the AI writes the first message, you press Send", async () => {
     const fetchMock = vi.fn(async (url: string) => {
       const u = String(url);
-      if (u.endsWith("/health")) return jsonResponse({ chat: { watching: false, threads: 0 } });
+      if (u.includes("/health")) return jsonResponse({ chat: { watching: false, threads: 0 } });
       if (u.includes("/chat/threads")) return jsonResponse({ watching: false, threads: [] });
       if (u.endsWith("/chat/first-message"))
         return jsonResponse({ text: "Hi Sana! I can help you start. What have you tried?", language: "english", source: "ai", error: "", promptVersion: "fm6" });

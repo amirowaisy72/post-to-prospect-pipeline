@@ -84,6 +84,7 @@ export interface AgentJob {
   finishedAt: string | null;
   error: string | null;
   message: string | null;
+  accountId?: string;
 }
 
 export const isJobLive = (j: { status: string } | null | undefined) =>
@@ -230,8 +231,9 @@ export const startSyncSource = (url: string, b: { accountId: string; sourceId: s
 export const joinSource = (url: string, sourceId: string, b: { accountId: string; answers?: string[]; joinCap?: number }) =>
   call<{ jobId: string }>(url, `/sources/${encodeURIComponent(sourceId)}/join`, post(b));
 
-export const stopJob = (url: string, jobId: string) =>
-  call<{ jobId: string; status: string }>(url, "/stop", post({ jobId }));
+export const stopJob = (url: string, jobId: string, accountId?: string) =>
+  call<{ jobId: string; status: string; detail?: string }>(
+    url, "/stop", post({ jobId, accountId: accountId ?? "" }));
 
 export const listJobs = (url: string) => call<{ jobs: AgentJob[] }>(url, "/jobs", undefined, 8000);
 

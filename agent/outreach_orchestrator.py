@@ -1,0 +1,728 @@
+"""Outreach orchestration for hunted clients (LeadHunter 1.8.9, slice B).
+
+One durable record per client thread, stored in the existing settings table
+(no schema change), coordinates the pieces that already exist:
+
+1. Friend request FIRST. No comment / Messenger outreach is planned or
+   dispatched until the friend step reaches a usable state
+   (sent/pending, already-pending, or already friends). Blocked and
+   unavailable profiles are skipped, never contacted through another route.
+2. Exactly one contact strategy per person, across ALL accounts:
+   ``comment`` (engage under their comment/post so they message first) or
+   ``messenger`` (direct first message). The local AI chooses from the
+   client's actual situation and its rationale is recorded; a deterministic
+   fallback is used only when the model is unavailable or answers invalidly,
+   and that is recorded too. The first account to claim a person owns them:
+   no second account may friend, comment or message the same person.
+3. Replies (comment + Messenger, every account) enter an immediate
+   priority queue with dedupe. Only approved threads are accepted, and a
+   reply whose account does not match the thread's account is refused.
+4. Opt-out / blocked / unavailable always wins over every plan.
+
+This module deliberately does not drive the browser or send messages
+itself: comment posting stays in comment_flow, Messenger sending stays in
+chat.py, friend pressing stays in friend_request/friend_auto. Callers
+(coordinator / main / central) register hunted clients, ask for the plan,
+and hand dispatch() the existing enqueue/start callables.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from datetime import datetime, timezone
+
+import db
+import friend_request
+import local_llm
+
+_LOCK = threading.Lock()
+
+STRATEGIES = ("comment", "messenger")
+# Friend states after which outreach may proceed.
+FRIEND_OK = ("sent", "pending", "already", "friends")
+# Friend states that end outreach for this person entirely.
+FRIEND_SKIP = ("blocked", "unavailable")
+TERMINAL_STAGES = ("opted_out", "blocked", "unavailable", "duplicate", "reported")
+
+_OPT_OUT_RE = re.compile(
+    r"(stop\s+(messag|text|contact)\w*|leave\s+me\s+alone|don'?t\s+(message|text|contact)\s+me"
+    r"|do\s+not\s+(message|text|contact)\s+me|unsubscribe|not\s+interested|no\s+need"
+    r"|block\s+you|report\s+you|nahi+n?\s+(chahiye|chahie|chaiye))",
+    re.I,
+)
+
+
+def is_opt_out_text(text: str) -> bool:
+    return bool(_OPT_OUT_RE.search(text or ""))
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _key(thread_id: str) -> str:
+    return f"outreach:{thread_id}"
+
+
+def _load(thread_id: str) -> dict | None:
+    try:
+        raw = json.loads(db.get_setting(_key(thread_id), "") or "null")
+    except ValueError:
+        raw = None
+    return raw if isinstance(raw, dict) else None
+
+
+def _save(rec: dict) -> dict:
+    rec["updated_at"] = _now()
+    db.set_setting(_key(rec["thread_id"]), json.dumps(rec))
+    return rec
+
+
+def person_key(profile_url: str, thread_id: str = "") -> str:
+    """Cross-account identity of a person: their Facebook id / user name when
+    the profile link carries one, else the thread id (no cross-account
+    dedupe is possible then, and none is invented from a display name)."""
+    import friend_auto  # lazy: friend_auto imports this module lazily too
+
+    pid = friend_auto.person_id(profile_url or "")
+    return f"fb:{pid}" if pid else f"thread:{thread_id}"
+
+
+def status(thread_id: str) -> dict | None:
+    return _load(thread_id)
+
+
+def _event(thread_id: str, kind: str, text: str) -> None:
+    try:
+        db.add_chat_event(thread_id, kind, text[:300])
+    except Exception:  # noqa: BLE001 - a timeline line must never break outreach
+        pass
+
+
+def register_client(item: dict) -> dict:
+    """Register one hunted client (camelCase or snake_case keys).
+
+    Creates the chat-thread row when absent (so timelines/queues have a
+    home) without overwriting an existing thread. The first thread to claim
+    a person wins; a later thread for the same person (another account)
+    is recorded as ``duplicate`` and can never contact them.
+    """
+    tid = str(item.get("threadId") or item.get("thread_id") or "").strip()
+    if not tid:
+        return {"ok": False, "reason": "no thread id"}
+    account_id = str(item.get("accountId") or item.get("account_id") or "")
+    profile_url = str(item.get("profileUrl") or item.get("profile_url") or "")
+    profile_name = str(item.get("profileName") or item.get("profile_name") or "")
+    source_text = str(item.get("sourceText") or item.get("source_text") or "")
+    with _LOCK:
+        existing = _load(tid)
+        if existing:
+            # A later owner start for the same client may carry the
+            # comment/post link, script or caps the first one lacked.
+            # Merge only into a record whose contact has not started;
+            # a started/sent contact is never re-planned or duplicated.
+            if existing.get("contact_state") not in ("started", "sent"):
+                merged = {
+                    "account_id": account_id,
+                    "profile_url": profile_url,
+                    "profile_name": profile_name,
+                    "source_text": source_text,
+                    "comment_url": str(item.get("commentUrl") or item.get("comment_url") or ""),
+                    "post_url": str(item.get("postUrl") or item.get("post_url") or ""),
+                    "topic": str(item.get("topic") or ""),
+                    "end_goal": str(item.get("endGoal") or item.get("end_goal") or ""),
+                }
+                for key, value in merged.items():
+                    if value and not existing.get(key):
+                        existing[key] = value
+                joined = item.get("groupJoined", item.get(
+                    "group_joined", item.get("sourceJoined", item.get("source_joined"))))
+                if joined is not None and existing.get("group_joined") is None:
+                    existing["group_joined"] = joined
+                pending = item.get("pendingPayload") or item.get("pending_payload")
+                if isinstance(pending, dict) and pending:
+                    existing["pending_payload"] = pending
+                    existing["intended_route"] = str(
+                        item.get("intendedRoute") or item.get("intended_route") or "")
+                _save(existing)
+            return {"ok": True, "duplicate": existing.get("stage") == "duplicate", "record": existing}
+        pkey = person_key(profile_url, tid)
+        claim_key = f"outreach_person:{pkey}"
+        claimed_by = db.get_setting(claim_key, "")
+        if not db.get_chat_thread(tid):
+            db.upsert_chat_thread(
+                tid, account_id, profile_url, profile_name,
+                str(item.get("sourceType") or item.get("source_type") or "comment"),
+                source_text, status="starting",
+            )
+        rec = {
+            "thread_id": tid,
+            "account_id": account_id,
+            "profile_url": profile_url,
+            "profile_name": profile_name,
+            "person_key": pkey,
+            "source_type": str(item.get("sourceType") or item.get("source_type") or "comment"),
+            "source_text": source_text,
+            "comment_url": str(item.get("commentUrl") or item.get("comment_url") or ""),
+            "post_url": str(item.get("postUrl") or item.get("post_url") or ""),
+            "group_joined": item.get("groupJoined", item.get(
+                "group_joined", item.get("sourceJoined", item.get("source_joined")))),
+            "topic": str(item.get("topic") or ""),
+            "end_goal": str(item.get("endGoal") or item.get("end_goal") or ""),
+            # Durable intended-contact payload: survives the friend
+            # step (pending/capped), a restart, and a strategy choice
+            # that differs from the endpoint the owner used.
+            "intended_route": str(item.get("intendedRoute") or item.get("intended_route") or ""),
+            "pending_payload": (item.get("pendingPayload") or item.get("pending_payload")
+                                if isinstance(item.get("pendingPayload") or item.get("pending_payload"), dict)
+                                else {}),
+            "stage": "friend_pending",
+            "friend_status": friend_request.status_of(tid) or "",
+            "friend_detail": "",
+            "strategy": "",
+            "strategy_rationale": "",
+            "strategy_source": "",
+            "contact_state": "",
+            "opt_out": False,
+            "duplicate_of": "",
+            "created_at": _now(),
+        }
+        if rec["friend_status"] in FRIEND_OK:
+            rec["stage"] = "friend_done"
+        elif rec["friend_status"] in FRIEND_SKIP:
+            rec["stage"] = rec["friend_status"]
+        if is_opt_out_text(source_text):
+            rec["opt_out"] = True
+            rec["stage"] = "opted_out"
+        if claimed_by and claimed_by != tid:
+            rec["stage"] = "duplicate"
+            rec["duplicate_of"] = claimed_by
+            _save(rec)
+            _event(tid, "info", "Same person is already handled by another account - no duplicate contact")
+            return {"ok": True, "duplicate": True, "record": rec}
+        db.set_setting(claim_key, tid)
+        _save(rec)
+        return {"ok": True, "duplicate": False, "record": rec}
+
+
+def record_friend_result(thread_id: str, state: str, detail: str = "", account_id: str = "") -> dict | None:
+    """Fold a friend_request outcome into the record (no-op for legacy
+    threads that were never registered)."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return None
+        state = (state or "").strip().lower()
+        rec["friend_status"] = state
+        rec["friend_detail"] = (detail or "")[:300]
+        if rec.get("opt_out"):
+            rec["stage"] = "opted_out"
+        elif state in FRIEND_OK:
+            if rec.get("stage") in ("friend_pending", "friend_failed", "friend_capped"):
+                rec["stage"] = "friend_done"
+        elif state in FRIEND_SKIP:
+            rec["stage"] = state
+        elif state == "capped":
+            rec["stage"] = "friend_capped"
+        elif state == "failed":
+            rec["stage"] = "friend_failed"
+        return _save(rec)
+
+
+def pending_friend_clients() -> list[dict]:
+    """Registered clients still waiting for their friend request, shaped
+    like chat-thread rows for friend_auto. Scans chat threads (the index)
+    rather than settings, which has no list API."""
+    out = []
+    for row in db.list_chat_threads():
+        rec = _load(row["id"])
+        if not rec or rec.get("stage") not in ("friend_pending", "friend_capped"):
+            continue
+        if rec.get("opt_out") or rec.get("duplicate_of"):
+            continue
+        if friend_request.status_of(row["id"]) in (*FRIEND_OK, *FRIEND_SKIP):
+            continue
+        out.append({
+            "id": row["id"],
+            "account_id": rec.get("account_id") or row.get("account_id") or "",
+            "profile_url": rec.get("profile_url") or row.get("profile_url") or "",
+            "profile_name": rec.get("profile_name") or row.get("profile_name") or "",
+            "first_sent_at": "",
+        })
+    return out
+
+
+def list_records(account_id: str | None = None) -> list[dict]:
+    """Every registered client record (chat threads are the index)."""
+    out = []
+    for row in db.list_chat_threads():
+        rec = _load(row["id"])
+        if not rec:
+            continue
+        if account_id is not None and (rec.get("account_id") or "") != account_id:
+            continue
+        out.append(rec)
+    return out
+
+
+def queue_contact(thread_id: str, intended_route: str, payload: dict) -> dict | None:
+    """Durably queue the owner's intended contact for dispatch after
+    the friend step. Never overwrites a started/sent contact."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec or rec.get("contact_state") in ("started", "sent"):
+            return rec
+        rec["intended_route"] = intended_route
+        rec["pending_payload"] = dict(payload or {})
+        if rec.get("stage") in ("friend_done", "contact_failed"):
+            rec["stage"] = "friend_done"
+        return _save(rec)
+
+
+def pending_dispatch_clients() -> list[dict]:
+    """Clients with a queued intended contact whose friend step is
+    done and whose single contact has not started yet."""
+    out = []
+    for rec in list_records():
+        if not rec.get("pending_payload"):
+            continue
+        if rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+            continue
+        if rec.get("contact_state") in ("started", "sent"):
+            continue
+        friend = rec.get("friend_status") or friend_request.status_of(rec["thread_id"])
+        if friend not in FRIEND_OK:
+            continue
+        out.append(rec)
+    return out
+
+
+def queued_contact_clients(account_id: str | None = None) -> list[dict]:
+    """Clients whose intended contact is still queued (any friend state)."""
+    return [rec for rec in list_records(account_id)
+            if rec.get("pending_payload")
+            and rec.get("contact_state") not in ("started", "sent")
+            and not rec.get("opt_out")
+            and rec.get("stage") not in TERMINAL_STAGES]
+
+
+# ------------------------------------------------------------- strategy ---
+
+def _feasible(rec: dict) -> list[str]:
+    out = []
+    if (rec.get("comment_url") or rec.get("post_url")) and rec.get("group_joined") is not False:
+        out.append("comment")
+    if rec.get("profile_url"):
+        out.append("messenger")
+    return out
+
+
+def _fallback_strategy(rec: dict, feasible: list[str], why: str) -> tuple[str, str]:
+    """Deterministic choice when the model cannot decide. Comment-first is
+    the less intrusive route when there is a real comment/post to engage
+    under; a direct message is used when there is nothing to comment on or
+    the person explicitly asked for details/a link."""
+    text = (rec.get("source_text") or "").lower()
+    asks_direct = bool(re.search(r"\b(send|share|give)\b[^.?!]{0,30}\b(link|details|info)\b|\blink\b.{0,20}\b(please|plz)\b", text))
+    if "comment" in feasible and not asks_direct:
+        return "comment", f"{why} Comment engagement fits: there is a comment/post to answer publicly and let the client message first."
+    if "messenger" in feasible:
+        reason = "they explicitly asked for details/a link" if asks_direct else "there is no comment/post target to engage under"
+        return "messenger", f"{why} Direct Messenger fits: {reason}."
+    return feasible[0], f"{why} Only the {feasible[0]} route is available for this client."
+
+
+def _strategy_prompt(rec: dict, feasible: list[str]) -> str:
+    facts = {
+        "source_type": rec.get("source_type"),
+        "their_words": (rec.get("source_text") or "")[:400],
+        "has_comment_or_post_target": bool(rec.get("comment_url") or rec.get("post_url")),
+        "group_joined": rec.get("group_joined"),
+        "friend_status": rec.get("friend_status") or "not attempted yet",
+        "feasible_strategies": feasible,
+    }
+    return "\n".join([
+        "Choose ONE first-contact strategy for this hunted client. Use ONLY these facts; do not invent anything about the person.",
+        "comment = reply helpfully under their comment/post and invite them to message first (less intrusive, public, slower).",
+        "messenger = send the first direct Messenger message (private, faster, colder).",
+        "Prefer comment when there is a real comment/post to engage under and nothing urgent was asked.",
+        "Prefer messenger when there is no comment target, the group is not joined, or they explicitly asked for a link/details.",
+        f"Facts: {json.dumps(facts)}",
+        'Return ONLY JSON: {"strategy": "comment" or "messenger", "rationale": "one short sentence naming the fact that decided it"}',
+    ])
+
+
+def choose_strategy(thread_id: str, generate=None, model: str = "", ollama_url: str = "") -> dict:
+    """AI chooses comment vs Messenger for this client; rationale recorded.
+    An existing choice (or any contact already started) is never switched."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return {"ok": False, "reason": "client is not registered"}
+        if rec.get("strategy"):
+            return {"ok": True, "strategy": rec["strategy"], "rationale": rec["strategy_rationale"],
+                    "source": rec["strategy_source"], "record": rec}
+        if rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+            return {"ok": False, "reason": f"no contact: {rec.get('stage')}", "record": rec}
+        feasible = _feasible(rec)
+        if not feasible:
+            return {"ok": False, "reason": "no feasible contact route (no comment/post target and no profile link)", "record": rec}
+        gen = generate or local_llm.generate
+        strategy, rationale, source = "", "", "ai"
+        try:
+            text, err = gen(_strategy_prompt(rec, feasible), model, ollama_url,
+                            num_ctx=1024, num_predict=120, temperature=0.0, timeout=120)
+        except Exception as exc:  # noqa: BLE001
+            text, err = "", f"{type(exc).__name__}"
+        if not err and text:
+            m = re.search(r"\{.*\}", text, re.S)
+            try:
+                data = json.loads(m.group(0)) if m else {}
+            except ValueError:
+                data = {}
+            cand = str(data.get("strategy") or "").strip().lower()
+            why = re.sub(r"\s+", " ", str(data.get("rationale") or "")).strip()[:300]
+            if cand in feasible and why and not re.search(r"https?://|www\.|\b\d[\d\s().-]{7,}\d\b", why):
+                strategy, rationale = cand, why
+            elif cand and cand not in feasible:
+                strategy, rationale = _fallback_strategy(rec, feasible, f"AI chose {cand}, which is not feasible here.")
+                source = "fallback"
+        if not strategy:
+            strategy, rationale = _fallback_strategy(rec, feasible, "AI strategy choice unavailable.")
+            source = "fallback"
+        rec["strategy"] = strategy
+        rec["strategy_rationale"] = rationale
+        rec["strategy_source"] = source
+        _save(rec)
+        _event(thread_id, "info", f"Contact strategy: {strategy} - {rationale}")
+        return {"ok": True, "strategy": strategy, "rationale": rationale, "source": source, "record": rec}
+
+
+# ----------------------------------------------------------------- plan ---
+
+def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
+    """The single next action for this client. Pure read; dispatch() acts."""
+    rec = _load(thread_id)
+    if not rec:
+        return {"action": "unregistered", "reason": "register the hunted client first"}
+    base = {"thread_id": thread_id, "account_id": rec.get("account_id") or "",
+            "strategy": rec.get("strategy") or "", "rationale": rec.get("strategy_rationale") or ""}
+    if rec.get("opt_out") or rec.get("stage") == "opted_out":
+        return {**base, "action": "skip", "reason": "client opted out"}
+    if rec.get("stage") == "duplicate":
+        return {**base, "action": "skip", "reason": f"same person already handled in {rec.get('duplicate_of')}"}
+    if rec.get("stage") in FRIEND_SKIP or rec.get("friend_status") in FRIEND_SKIP:
+        return {**base, "action": "skip", "reason": f"profile {rec.get('friend_status') or rec.get('stage')}"}
+    thread = db.get_chat_thread(thread_id) or {}
+    if thread.get("status") in ("done", "completed"):
+        return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
+    friend = rec.get("friend_status") or friend_request.status_of(thread_id)
+    if friend not in FRIEND_OK:
+        if friend_request.sent_today(rec.get("account_id") or "") >= friend_request.DAILY_CAP:
+            return {**base, "action": "wait", "reason": "daily friend-request cap reached for this account"}
+        if rec.get("stage") == "friend_failed":
+            return {**base, "action": "wait", "reason": "friend request failed; not retried automatically"}
+        return {**base, "action": "friend_request", "reason": "friend request goes before any outreach"}
+    if rec.get("contact_state") in ("started", "sent"):
+        return {**base, "action": "wait", "reason": f"{rec.get('strategy')} contact already {rec['contact_state']}"}
+    if not rec.get("strategy"):
+        return {**base, "action": "choose_strategy", "reason": "friend step done; AI strategy not chosen yet"}
+    if rec["strategy"] == "comment":
+        import comment_flow
+
+        if comment_flow.comments_today(rec.get("account_id") or "") >= comment_flow.comment_cap():
+            return {**base, "action": "wait", "reason": "daily comment cap reached for this account"}
+    if rec["strategy"] == "messenger" and messenger_cap_remaining is not None and messenger_cap_remaining <= 0:
+        return {**base, "action": "wait", "reason": "daily Messenger cap reached for this account"}
+    return {**base, "action": rec["strategy"], "reason": rec.get("strategy_rationale") or ""}
+
+
+def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generate=None,
+             model: str = "", ollama_url: str = "", messenger_cap_remaining: int | None = None) -> dict:
+    """Act on plan(): friend/skip/wait are reported, never forced; comment /
+    messenger run the caller's existing flow exactly once (contact is marked
+    started BEFORE the callback so a crash cannot double-contact). A failed
+    callback may be retried through the SAME strategy only."""
+    rec = _load(thread_id)
+    if rec and rec.get("friend_status") not in FRIEND_OK:
+        # The manual friend button / accept pass may have recorded the
+        # outcome only in friend_request; fold it in before planning.
+        known = friend_request.status_of(thread_id)
+        if known:
+            rec = record_friend_result(thread_id, known, "", rec.get("account_id") or "") or rec
+    if rec and not rec.get("strategy") and (rec.get("friend_status") in FRIEND_OK):
+        choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
+    step = plan(thread_id, messenger_cap_remaining=messenger_cap_remaining)
+    if step["action"] not in STRATEGIES:
+        return step
+    callback = comment_enqueue if step["action"] == "comment" else messenger_start
+    if callback is None:
+        return {**step, "action": "wait", "reason": f"no {step['action']} handler supplied by caller"}
+    with _LOCK:
+        rec = _load(thread_id)
+        if rec.get("contact_state") in ("started", "sent"):
+            return {**step, "action": "wait", "reason": "contact already started"}
+        rec["contact_state"] = "started"
+        rec["stage"] = "contacting"
+        _save(rec)
+    try:
+        result = callback(_load(thread_id))
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    if isinstance(result, dict) and "ok" in result:
+        ok = bool(result["ok"])
+    elif isinstance(result, dict) and "queued" in result:  # comment_flow.enqueue shape
+        ok = int(result.get("queued") or 0) > 0
+    elif isinstance(result, dict):
+        ok = not result.get("rejected") and not result.get("error")
+    else:
+        ok = bool(result)
+    with _LOCK:
+        rec = _load(thread_id)
+        rec["contact_state"] = "sent" if ok else "failed"
+        rec["stage"] = "contacted" if ok else "contact_failed"
+        rec["contact_attempts"] = int(rec.get("contact_attempts") or 0) + 1
+        if ok:
+            rec["pending_payload"] = {}
+            rec["last_contact_error"] = ""
+            rec["next_attempt_at"] = ""
+        else:
+            reason = ""
+            if isinstance(result, dict):
+                reason = str(result.get("reason") or result.get("error") or result.get("detail") or "")
+                if not reason and result.get("rejected"):
+                    reason = str((result["rejected"][0] or {}).get("reason") or "")
+            rec["last_contact_error"] = reason[:300]
+            # Backoff so a failing dispatch (e.g. first-message model
+            # down) is retried later, never in a tight loop.
+            from datetime import timedelta
+
+            delay = min(3600, 300 * (2 ** min(3, rec["contact_attempts"] - 1)))
+            rec["next_attempt_at"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+        _save(rec)
+    _event(thread_id, "info", f"{step['action']} contact {'started' if ok else 'failed'}: {step.get('rationale') or ''}")
+    return {**step, "ok": ok, "result": result}
+
+
+def mark_opt_out(thread_id: str, reason: str = "client opted out") -> dict | None:
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return None
+        rec["opt_out"] = True
+        rec["stage"] = "opted_out"
+        _save(rec)
+    db.delete_reply(thread_id)
+    _event(thread_id, "info", reason)
+    return rec
+
+
+# ---------------------------------------------------------- reply queue ---
+
+def _reply_key(thread_id: str) -> str:
+    return f"outreach_reply:{thread_id}"
+
+
+def _reply_index() -> list[str]:
+    try:
+        raw = json.loads(db.get_setting("outreach_reply_index", "[]") or "[]")
+    except ValueError:
+        raw = []
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
+def _priority(channel: str, text: str) -> int:
+    """Higher first. Every reply is immediate; a WhatsApp/group step or an
+    explicit ask outranks a plain comment reply."""
+    t = (text or "").lower()
+    score = 100 if channel == "messenger" else 80
+    if re.search(r"whats\s?app|joined|group", t):
+        score += 30
+    if "?" in t or re.search(r"\b(link|details|price|how|kya|kaise)\b", t):
+        score += 10
+    return score
+
+
+def ingest_reply(thread_id: str, account_id: str, channel: str, text: str,
+                 approved_thread_ids, external_id: str = "", url: str = "",
+                 enqueue_chat: bool = True) -> dict:
+    """One reply from any account into the immediate priority queue.
+
+    Safety: the thread must be in the caller's approved set AND belong to
+    the reporting account; unapproved inbox rows are never read or queued.
+    Dedupe by channel + external id (or normalized text). Messenger replies
+    also join the existing chat reply queue so the drafter picks them up.
+    """
+    channel = (channel or "").strip().lower()
+    if channel not in ("comment", "messenger"):
+        return {"ok": False, "reason": "unknown reply channel"}
+    if thread_id not in {str(x) for x in (approved_thread_ids or [])}:
+        return {"ok": False, "reason": "thread is not approved"}
+    thread = db.get_chat_thread(thread_id)
+    if not thread:
+        return {"ok": False, "reason": "unknown thread"}
+    if (thread.get("account_id") or "") != (account_id or ""):
+        return {"ok": False, "reason": "reply account does not match the approved thread"}
+    body = re.sub(r"\s+", " ", (text or "")).strip()
+    if not body:
+        return {"ok": False, "reason": "empty reply"}
+    if is_opt_out_text(body):
+        mark_opt_out(thread_id, "Client opted out in a reply - no further contact")
+        db.set_chat_thread(thread_id, status="done", last_seen_text=body[:300])
+        return {"ok": True, "opt_out": True, "queued": False}
+    if thread.get("status") in ("done", "completed"):
+        return {"ok": False, "reason": f"chat is {thread['status']}"}
+    dedupe_src = external_id or body.lower()
+    dedupe = hashlib.sha256(f"{channel}:{dedupe_src}".encode()).hexdigest()[:24]
+    with _LOCK:
+        try:
+            items = json.loads(db.get_setting(_reply_key(thread_id), "[]") or "[]")
+        except ValueError:
+            items = []
+        if any(i.get("dedupe") == dedupe for i in items if isinstance(i, dict)):
+            return {"ok": True, "queued": False, "duplicate": True, "dedupe": dedupe}
+        item = {
+            "thread_id": thread_id, "account_id": account_id, "channel": channel,
+            "text": body[:1000], "url": url or "", "dedupe": dedupe,
+            "priority": _priority(channel, body), "status": "pending",
+            "waiting_since": _now(),
+        }
+        items.append(item)
+        db.set_setting(_reply_key(thread_id), json.dumps(items))
+        index = _reply_index()
+        if thread_id not in index:
+            index.append(thread_id)
+            db.set_setting("outreach_reply_index", json.dumps(index))
+    if channel == "messenger" and enqueue_chat:
+        db.enqueue_reply(thread_id, [body], body)
+    _event(thread_id, "reply", f"{channel.capitalize()} reply received (priority {item['priority']}): {body[:80]}")
+    return {"ok": True, "queued": True, "duplicate": False, "item": item}
+
+
+def list_reply_queue(status_filter: str = "pending") -> list[dict]:
+    out = []
+    for tid in _reply_index():
+        try:
+            items = json.loads(db.get_setting(_reply_key(tid), "[]") or "[]")
+        except ValueError:
+            items = []
+        out += [i for i in items if isinstance(i, dict)
+                and (not status_filter or i.get("status") == status_filter)]
+    return sorted(out, key=lambda i: (-int(i.get("priority") or 0), i.get("waiting_since") or ""))
+
+
+def set_reply_status(thread_id: str, dedupe: str, new_status: str) -> bool:
+    if new_status not in ("pending", "acknowledged", "done"):
+        return False
+    with _LOCK:
+        try:
+            items = json.loads(db.get_setting(_reply_key(thread_id), "[]") or "[]")
+        except ValueError:
+            return False
+        hit = False
+        for i in items:
+            if isinstance(i, dict) and i.get("dedupe") == dedupe:
+                i["status"] = new_status
+                hit = True
+        if hit:
+            db.set_setting(_reply_key(thread_id), json.dumps(items))
+        return hit
+
+
+def acknowledge_replies(thread_id: str, new_status: str = "acknowledged",
+                        channel: str = "") -> int:
+    """Move this thread's pending priority replies on once the existing
+    drafter/send flow has handled them, so status counts stay honest."""
+    if new_status not in ("acknowledged", "done"):
+        return 0
+    with _LOCK:
+        try:
+            items = json.loads(db.get_setting(_reply_key(thread_id), "[]") or "[]")
+        except ValueError:
+            return 0
+        n = 0
+        for i in items:
+            if (isinstance(i, dict) and i.get("status") == "pending"
+                    and (not channel or i.get("channel") == channel)):
+                i["status"] = new_status
+                n += 1
+        if n:
+            db.set_setting(_reply_key(thread_id), json.dumps(items))
+        return n
+
+
+def monitor_all_accounts(accounts, approved_by_account: dict, reader) -> dict:
+    """Poll every account's replies through the caller's reader.
+
+    ``reader(account_id)`` returns reply events ({thread_id, channel, text,
+    external_id?, url?}) read with that account's browser. One account
+    failing never stops the others; every event still passes the
+    approved-thread gate in ingest_reply()."""
+    summary = {"accounts": 0, "queued": 0, "duplicates": 0, "rejected": 0, "opt_outs": 0, "errors": {}}
+    for account_id in accounts or []:
+        summary["accounts"] += 1
+        try:
+            events = reader(account_id) or []
+        except Exception as exc:  # noqa: BLE001
+            summary["errors"][str(account_id)] = f"{type(exc).__name__}: {exc}"[:300]
+            continue
+        approved = (approved_by_account or {}).get(account_id, [])
+        for ev in events:
+            res = ingest_reply(
+                str(ev.get("thread_id") or ev.get("threadId") or ""), str(account_id),
+                str(ev.get("channel") or ""), str(ev.get("text") or ""),
+                approved, external_id=str(ev.get("external_id") or ev.get("externalId") or ""),
+                url=str(ev.get("url") or ""),
+            )
+            if res.get("opt_out"):
+                summary["opt_outs"] += 1
+            elif res.get("queued"):
+                summary["queued"] += 1
+            elif res.get("duplicate"):
+                summary["duplicates"] += 1
+            else:
+                summary["rejected"] += 1
+    return summary
+
+
+# ------------------------------------------------------- WhatsApp success ---
+
+def is_whatsapp_group_goal(end_goal: str) -> bool:
+    """The chat's end goal is joining a WhatsApp group/community."""
+    text = (end_goal or "").lower()
+    return bool(re.search(r"whats\s?app", text)
+                and re.search(r"\b(group|community|join|joined|channel)\b", text))
+
+
+def whatsapp_join_indicated(thread: dict | None) -> bool:
+    """Completion indicates the WhatsApp group was joined: the chat is
+    completed (goal reached by the watcher, or completed by hand by
+    the owner) and its end goal is the WhatsApp group."""
+    if not thread or thread.get("status") != "completed":
+        return False
+    return is_whatsapp_group_goal(thread.get("end_goal") or "")
+
+
+def whatsapp_group_success(thread_id: str, screenshots=None, known_details=None,
+                           whatsapp_number: str = "", post=None, generate=None,
+                           model: str = "", ollama_url: str = "",
+                           force: bool = False) -> tuple[bool, str]:
+    """WhatsApp-group join succeeded: fire the idempotent Telegram report
+    and record the outcome on the outreach record."""
+    import telegram_report
+
+    ok, msg = telegram_report.send_whatsapp_success_report(
+        thread_id, screenshots=screenshots, known_details=known_details,
+        whatsapp_number=whatsapp_number, post=post, generate=generate,
+        model=model, ollama_url=ollama_url, force=force,
+    )
+    with _LOCK:
+        rec = _load(thread_id)
+        if rec:
+            rec["stage"] = "reported" if ok else "report_failed"
+            rec["report_status"] = msg[:300]
+            _save(rec)
+    return ok, msg

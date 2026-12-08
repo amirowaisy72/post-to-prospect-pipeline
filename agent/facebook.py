@@ -3409,6 +3409,37 @@ class FacebookWorker:
                 time.sleep(0.5)
         return False
 
+    @staticmethod
+    def _stable_caption_present(page, box, text: str) -> bool:
+        """True only when the FULL caption is in the composer.
+
+        Reads the textbox itself first, then the page body (some
+        composer variants expose the text only there). Whitespace and
+        zero-width characters are normalised; a truncated or missing
+        caption is False, so the caller must not click Post."""
+        def norm(value) -> str:
+            value = re.sub(r"[​-‍﻿]", "", str(value or ""))
+            return re.sub(r"\s+", " ", value).strip().lower()
+
+        want = norm(text)
+        if not want:
+            return False
+        candidates = []
+        try:
+            candidates.append(box.inner_text(timeout=2000))
+        except TypeError:
+            try:
+                candidates.append(box.inner_text())
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            candidates.append(page.inner_text("body"))
+        except Exception:
+            pass
+        return any(want in norm(c) for c in candidates)
+
     def create_post(self, page, text: str, image_path: str = "",
                     ctx: dict | None = None) -> tuple[bool, str]:
         """Publish one post on the account's own profile, with the
@@ -3462,6 +3493,10 @@ class FacebookWorker:
                 page.wait_for_timeout(800)
             except Exception:
                 time.sleep(0.8)
+            if not self._stable_caption_present(page, box, text):
+                self._stable_snap(page, "stable-post-caption-incomplete", ctx)
+                return False, ("caption incomplete in composer (nothing posted) - "
+                               "retryable: the full caption text was not present before Post")
             if self._stable_dry_run():
                 self._stable_snap(page, "stable-post-dry-run", ctx)
                 return False, "dry run: stopped before the final Post click (nothing posted)"

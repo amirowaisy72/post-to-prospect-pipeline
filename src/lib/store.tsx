@@ -1032,10 +1032,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       refreshChatLive: async (openThreadId) => {
         const s = stateRef.current;
-        const health = await chatHealth(s.settings.agentUrl);
+        const health = await chatHealth(s.settings.agentUrl, s.activeAccountId);
         if (!health.ok) return { online: false, watching: false };
         const threads = await chatThreads(s.settings.agentUrl, {
           light: true,
+          accountId: s.activeAccountId,
           ...(openThreadId ? { openThreadId } : {}),
         });
         if (threads.ok) {

@@ -60,6 +60,8 @@ __all__ = [
     "reconcile_background",
     "restart",
     "role",
+    "sidecar_ready",
+    "ensure_sidecar_background",
     "sidecar_accounts",
     "sidecar_port",
     "spawn",
@@ -776,3 +778,34 @@ def start_hub_watchdog() -> threading.Thread:
     thread = threading.Thread(target=hub_watchdog, daemon=True)
     thread.start()
     return thread
+
+
+# ----------------------------------------------------------------------
+# Readiness for central all-accounts work
+# ----------------------------------------------------------------------
+def sidecar_ready(account_id: str) -> bool:
+    """True when this account's owning process can take work now:
+    the hub account (this process), Chromium mode, or a sidecar
+    answering /agent/self as itself. Never raises."""
+    account_id = (account_id or "").strip()
+    if not multi_agent_active():
+        return True
+    port = port_for_account(account_id)
+    if port is None:
+        # Hub account is ready; an unmapped account is not an
+        # available BitBrowser account at all.
+        return account_id == hub_account_id()
+    return _sidecar_answering(account_id, port) is not None
+
+
+def ensure_sidecar_background(account_id: str) -> bool:
+    """Kick off recovery for a sidecar that is not answering
+    (reconcile spawns/adopts it in the background) and return
+    whether it is already ready. Central sourcing calls this from
+    preflight, then waits and retries instead of failing the
+    account while another account starts."""
+    if sidecar_ready(account_id):
+        return True
+    if multi_agent_active() and port_for_account(account_id) is not None:
+        reconcile_background("central preflight")
+    return False
