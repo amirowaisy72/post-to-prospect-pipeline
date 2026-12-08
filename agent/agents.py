@@ -66,6 +66,7 @@ __all__ = [
     "start_hub_watchdog",
     "stop",
     "stop_all",
+    "stop_and_forget",
 ]
 
 _AGENT_DIR = Path(__file__).resolve().parent
@@ -258,6 +259,7 @@ def _new_entry(account_id: str, port: int, role_name: str) -> dict:
         "lastError": None,
         "startedAt": None,
         "logFile": str(_log_path(account_id)) if role_name == "sidecar" else "",
+        "stableMode": None,
     }
 
 
@@ -401,6 +403,135 @@ def _adopt_if_live(account_id: str, port: int) -> dict | None:
     return None
 
 
+# How long to wait for an adopted sidecar to actually die after a
+# self-stop / terminate before reporting it still alive.
+_STOP_VERIFY_TIMEOUT = 6.0
+
+
+def _sidecar_answering(account_id: str, port: int) -> dict | None:
+    """The /agent/self body when a sidecar for this account answers
+    on the port, else None."""
+    if not port:
+        return None
+    try:
+        status, body = http_json("GET", _self_url(port), timeout=1.0)
+    except Exception:
+        return None
+    if status == 200 and body.get("role") == "sidecar" and body.get("accountId") == account_id:
+        return body
+    return None
+
+
+def _terminate_pid(pid) -> None:
+    """Terminate a process the hub did not spawn (an adopted
+    sidecar). Never raises; never touches our own pid."""
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return
+    if not pid or pid == os.getpid():
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T"],
+                           capture_output=True, timeout=10)
+        else:
+            import signal
+
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _kill_pid(pid) -> None:
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return
+    if not pid or pid == os.getpid():
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=10)
+        else:
+            import signal
+
+            os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _wait_sidecar_dead(account_id: str, port: int, timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if _sidecar_answering(account_id, port) is None:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def _terminate_entry(account_id: str, entry: dict | None, proc) -> bool:
+    """Stop one sidecar for real and verify it is dead.
+
+    Spawned sidecars: terminate the Popen handle. Adopted sidecars
+    (the hub restarted and re-adopted a process it did not spawn,
+    so there is no handle): ask it to stop itself over HTTP, then
+    terminate by pid, then kill by pid — verifying after each step
+    that it no longer answers /agent/self. Returns True only when
+    nothing for this account is answering any more."""
+    if proc is not None:
+        _terminate_proc(proc)
+        if proc.poll() is not None:
+            # A different pid on the entry means an adopted process
+            # may also be squatting the port — verify that one too.
+            entry_pid = int((entry or {}).get("pid") or 0)
+            if entry_pid and entry_pid != proc.pid:
+                port = int((entry or {}).get("port") or port_for_account(account_id) or 0)
+                if _sidecar_answering(account_id, port) is not None:
+                    return _terminate_entry(account_id, entry, None)
+            return True
+        return False
+    port = int((entry or {}).get("port") or port_for_account(account_id) or 0)
+    body = _sidecar_answering(account_id, port)
+    if body is None:
+        return True  # nothing running for this account
+    pid = int(body.get("pid") or (entry or {}).get("pid") or 0)
+    # 1) polite self-stop (the sidecar closes its browser, then exits)
+    try:
+        http_json("POST", f"http://127.0.0.1:{port}/agent/self/stop", {}, timeout=3.0)
+    except Exception:
+        pass
+    if _wait_sidecar_dead(account_id, port, _STOP_VERIFY_TIMEOUT):
+        return True
+    # 2) terminate by pid, 3) kill by pid
+    _terminate_pid(pid)
+    if _wait_sidecar_dead(account_id, port, _STOP_VERIFY_TIMEOUT):
+        return True
+    _kill_pid(pid)
+    return _wait_sidecar_dead(account_id, port, _STOP_VERIFY_TIMEOUT)
+
+
+def stop_and_forget(account_id: str) -> bool:
+    """Stop an account's sidecar (spawned or adopted), verify it is
+    dead, and forget its registry entry. Used before an account is
+    deleted / unmapped, so removing its mapping cannot reshuffle
+    ports under a still-running process. True when verified dead
+    (or nothing was running); False when it would not stop — the
+    caller must then not proceed."""
+    account_id = (account_id or "").strip()
+    with _REGISTRY_LOCK:
+        proc = _PROCS.pop(account_id, None)
+        entry = _REGISTRY.get(account_id)
+    dead = _terminate_entry(account_id, dict(entry) if entry else None, proc)
+    if dead:
+        with _REGISTRY_LOCK:
+            _REGISTRY.pop(account_id, None)
+            _PROCS.pop(account_id, None)
+    return dead
+
+
 def stop(account_id: str) -> dict:
     """Stop one sidecar (terminate, 5 s grace, then kill) and mark
     it stopped. Never raises. The hub itself cannot be stopped
@@ -409,7 +540,7 @@ def stop(account_id: str) -> dict:
     with _REGISTRY_LOCK:
         proc = _PROCS.pop(account_id, None)
         entry = _REGISTRY.get(account_id)
-    _terminate_proc(proc)
+    _terminate_entry(account_id, dict(entry) if entry else None, proc)
     with _REGISTRY_LOCK:
         if entry is None:
             entry = _new_entry(account_id, port_for_account(account_id) or 0, "sidecar")
@@ -428,8 +559,9 @@ def stop_all() -> None:
     with _REGISTRY_LOCK:
         account_ids = [a for a, e in _REGISTRY.items() if e.get("role") == "sidecar"]
         procs = {a: _PROCS.pop(a, None) for a in account_ids}
+        entries = {a: dict(_REGISTRY[a]) for a in account_ids}
     for account_id in account_ids:
-        _terminate_proc(procs.get(account_id))
+        _terminate_entry(account_id, entries.get(account_id), procs.get(account_id))
     with _REGISTRY_LOCK:
         for account_id in account_ids:
             entry = _REGISTRY.get(account_id)
@@ -496,6 +628,8 @@ def probe(entry: dict) -> dict:
         "watching": bool(activity.get("watching")),
     }
     entry["browser"] = str(agent_status.get("browser") or "not-started")
+    stable = agent_status.get("stableMode")
+    entry["stableMode"] = stable if isinstance(stable, dict) else None
     try:
         entry["sendsToday"] = int(agent_status.get("sendsToday") or 0)
     except (TypeError, ValueError):

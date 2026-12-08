@@ -335,6 +335,8 @@ describe("Agent Control page", () => {
         backend: "chromium",
         apiUrl: "http://127.0.0.1:54345",
         profiles: { "acc-1": "11111111-1111-1111-1111-111111111111" },
+        // Current account ids: deleted/orphan mappings cannot resurrect.
+        accountIds: ["acc-1"],
       });
     });
     expect(await screen.findByText(/Saved — back to the agent's own Chrome/)).toBeInTheDocument();

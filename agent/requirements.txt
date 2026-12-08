@@ -4,3 +4,4 @@ playwright
 pytest
 httpx
 psutil
+Pillow

@@ -206,7 +206,10 @@ function AgentControl() {
   const onBbSave = () =>
     run("bb-save", async () => {
       const profiles: Record<string, string> = {};
+      const accountIds = state.accounts.map((a) => a.id);
       for (const [accountId, profileId] of Object.entries(bbProfileIds)) {
+        // Deleted / orphan accounts never go back into the mapping.
+        if (!accountIds.includes(accountId)) continue;
         const id = profileId.trim();
         if (id) profiles[accountId] = id;
       }
@@ -214,6 +217,7 @@ function AgentControl() {
         backend: bbBackend,
         apiUrl: bbApiUrl.trim() || "http://127.0.0.1:54345",
         profiles,
+        accountIds,
         // Only send the token when the user typed one — an empty
         // field leaves the stored token unchanged.
         ...(bbApiKey.trim() ? { apiKey: bbApiKey.trim() } : {}),

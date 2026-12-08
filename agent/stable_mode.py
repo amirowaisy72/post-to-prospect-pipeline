@@ -1,0 +1,868 @@
+"""Stable mode: keep a Facebook account gently active by itself.
+
+Per account the owner switches it on and saves a topic. The agent
+then, on its own, publishes about that topic — at most ONE post and
+ONE story per account per day, at randomized daytime hours, with an
+image card rendered locally (Pillow) whenever possible. Content is
+written by the local Ollama model, inspired (never copied) by
+today's Google News headlines for the topic; when Ollama or the
+news feed is unavailable, evergreen templates keep it going.
+
+Safety shape (mirrors friend_auto / the comment loop):
+- A stable_actions row is inserted as 'publishing' BEFORE the final
+  Facebook click. A crash in between leaves a leftover row that
+  startup turns into 'unconfirmed' + a pause — never an auto-retry,
+  so the same post can never go out twice.
+- Checkpoint / logged-out / blocked pauses the account and surfaces
+  the error; generic failures back off and pause after 3.
+- No links, phone numbers, contact details or money talk ever
+  (comment_flow's gates + safety.violates_safety + dedup).
+- Ownership: a sidecar serves only its own account, the multi-agent
+  hub only the hub account (never a sidecar's BitBrowser profile),
+  and a single-agent / Chromium process services enabled accounts
+  one at a time. Browser work runs at PRIORITY_BACKGROUND and
+  defers to sourcing / chat / queued priority work / assist / help.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote_plus
+
+import ai_roles
+import comment_flow
+import db
+import local_llm
+import safety
+
+TOPIC_MAX = 200
+TICK_SECONDS = 60
+FIRST_DELAY_MINUTES = (20, 90)     # first action after enabling
+GAP_HOURS = (2, 6)                 # between the day's post and story
+DAY_START_HOUR = 9                 # due times land in 09:00-22:00 local
+DAY_END_HOUR = 22
+FAILS_BEFORE_PAUSE = 3
+PAUSE_HOURS = 24
+BACKOFF_MINUTES = 30
+NEWS_TIMEOUT = 10.0
+NEWS_CACHE_SECONDS = 6 * 3600
+KEEP_IMAGES = 14                   # per account folder
+
+_AGENT_DIR = Path(__file__).resolve().parent
+_LOCK = threading.Lock()
+_NEWS_CACHE: dict = {}             # topic -> (fetched_at, [headlines])
+_STARTED = False
+
+
+# ----------------------------------------------------------------------
+# Config (settings table: stableMode:<accountId> -> JSON)
+# ----------------------------------------------------------------------
+def _key(account_id: str) -> str:
+    return f"stableMode:{account_id}"
+
+
+def _defaults() -> dict:
+    return {
+        "enabled": False,
+        "topic": "",
+        "nextPostAt": None,
+        "nextStoryAt": None,
+        "pausedUntil": None,
+        "state": "off",            # off | waiting | scheduled | publishing | paused | error
+        "lastError": "",
+        "lastPostAt": None,
+        "lastStoryAt": None,
+        "fails": 0,
+    }
+
+
+def get_config(account_id: str) -> dict:
+    cfg = _defaults()
+    try:
+        raw = json.loads(db.get_setting(_key(account_id), "") or "{}")
+    except Exception:
+        raw = {}
+    if isinstance(raw, dict):
+        for k in cfg:
+            if k in raw:
+                cfg[k] = raw[k]
+    cfg["enabled"] = bool(cfg["enabled"])
+    cfg["topic"] = str(cfg["topic"] or "")
+    cfg["lastError"] = str(cfg["lastError"] or "")
+    try:
+        cfg["fails"] = int(cfg["fails"] or 0)
+    except (TypeError, ValueError):
+        cfg["fails"] = 0
+    return cfg
+
+
+def save_config(account_id: str, cfg: dict) -> dict:
+    out = _defaults()
+    out.update({k: cfg[k] for k in out if k in cfg})
+    db.set_setting(_key(account_id), json.dumps(out))
+    return out
+
+
+def enabled_accounts() -> list[str]:
+    """Account ids with stable mode switched on (from settings)."""
+    out = []
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE 'stableMode:%'"
+            ).fetchall()
+    except Exception:
+        return out
+    for row in rows:
+        try:
+            cfg = json.loads(row["value"] or "{}")
+        except Exception:
+            continue
+        if isinstance(cfg, dict) and cfg.get("enabled"):
+            out.append(row["key"][len("stableMode:"):])
+    return sorted(out)
+
+
+def status_view(account_id: str, now: datetime | None = None) -> dict:
+    cfg = get_config(account_id)
+    state = cfg["state"]
+    if not cfg["enabled"]:
+        state = "off"
+    elif _is_paused(cfg, now):
+        state = "paused"
+    elif state in ("off", "paused"):
+        state = "scheduled"
+    due = [d for d in (cfg["nextPostAt"], cfg["nextStoryAt"]) if d]
+    return {
+        "accountId": account_id,
+        "enabled": cfg["enabled"],
+        "topic": cfg["topic"],
+        "state": state,
+        "nextPostAt": cfg["nextPostAt"],
+        "nextStoryAt": cfg["nextStoryAt"],
+        "nextDueAt": min(due) if due else None,
+        "pausedUntil": cfg["pausedUntil"],
+        "lastError": cfg["lastError"],
+        "lastPostAt": cfg["lastPostAt"],
+        "lastStoryAt": cfg["lastStoryAt"],
+        "fails": cfg["fails"],
+    }
+
+
+# ----------------------------------------------------------------------
+# Scheduling (injectable clock + RNG)
+# ----------------------------------------------------------------------
+def _now_local(now: datetime | None = None) -> datetime:
+    return now or datetime.now().astimezone()
+
+
+def _parse(ts) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=datetime.now().astimezone().tzinfo)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _is_paused(cfg: dict, now: datetime | None = None) -> bool:
+    until = _parse(cfg.get("pausedUntil"))
+    return bool(until) and _now_local(now) < until
+
+
+def clamp_daytime(dt: datetime, rng: random.Random) -> datetime:
+    """Move a due time into 09:00-22:00 local. Before 09:00 -> that
+    morning at a random minute; at/after 22:00 -> next morning."""
+    start = dt.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
+    end = dt.replace(hour=DAY_END_HOUR, minute=0, second=0, microsecond=0)
+    if dt < start:
+        return start + timedelta(minutes=rng.randint(0, 90))
+    if dt >= end:
+        return start + timedelta(days=1, minutes=rng.randint(0, 90))
+    return dt
+
+
+def random_daytime(day: datetime, rng: random.Random) -> datetime:
+    """A random moment in 09:00-22:00 on ``day``'s local date."""
+    start = day.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
+    span_minutes = (DAY_END_HOUR - DAY_START_HOUR) * 60
+    return start + timedelta(minutes=rng.randint(0, span_minutes - 1))
+
+
+def _done_today(account_id: str, kind: str, now: datetime) -> bool:
+    """A post/story already published (or left unconfirmed) today
+    counts against the one-per-day cap — unconfirmed is never
+    followed by a second attempt the same day."""
+    day = now.date().isoformat()
+    try:
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM stable_actions WHERE account_id=? "
+                "AND kind=? AND state IN ('published','unconfirmed','publishing') "
+                "AND substr(created_at, 1, 10)=?",
+                (account_id, kind, day),
+            ).fetchone()
+        return bool(row and row["n"])
+    except Exception:
+        return False
+
+
+def schedule_next(cfg: dict, account_id: str, now: datetime,
+                  rng: random.Random) -> dict:
+    """Fill in missing nextPostAt / nextStoryAt for today (or
+    tomorrow when today's cap is used / the day is over), keeping
+    the post/story gap at a random 2-6 hours. Mutates + returns cfg."""
+    for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
+        due = _parse(cfg.get(field))
+        if due is not None and due.date() >= now.date():
+            continue
+        if _done_today(account_id, kind, now):
+            cfg[field] = _iso(random_daytime(now + timedelta(days=1), rng))
+        elif now.hour >= DAY_END_HOUR:
+            cfg[field] = _iso(random_daytime(now + timedelta(days=1), rng))
+        else:
+            earliest = now + timedelta(minutes=5)
+            candidate = random_daytime(now, rng)
+            cfg[field] = _iso(clamp_daytime(max(candidate, earliest), rng))
+    # Enforce the 2-6h gap between the day's two actions: push the
+    # later one out (into tomorrow's window if needed).
+    post_due, story_due = _parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])
+    if post_due and story_due:
+        gap = abs((story_due - post_due).total_seconds()) / 3600
+        if gap < GAP_HOURS[0]:
+            later_is_story = story_due >= post_due
+            base = post_due if later_is_story else story_due
+            moved = clamp_daytime(
+                base + timedelta(hours=rng.uniform(*GAP_HOURS)), rng)
+            cfg["nextStoryAt" if later_is_story else "nextPostAt"] = _iso(moved)
+    return cfg
+
+
+def set_enabled(account_id: str, enabled: bool, topic: str,
+                now: datetime | None = None,
+                rng: random.Random | None = None) -> dict:
+    """Save the switch + topic. Enabling schedules the first action
+    20-90 minutes out (clamped to daytime) and the other kind a
+    random 2-6 hours after it. Raises ValueError on a bad topic."""
+    rng = rng or random.Random()
+    now = _now_local(now)
+    topic = re.sub(r"\s+", " ", (topic or "")).strip()
+    if len(topic) > TOPIC_MAX:
+        raise ValueError(f"Topic is too long (max {TOPIC_MAX} characters).")
+    if enabled and not topic:
+        raise ValueError("Write a topic first, then switch stable mode on.")
+    cfg = get_config(account_id)
+    was_enabled = cfg["enabled"]
+    cfg["topic"] = topic
+    cfg["enabled"] = bool(enabled)
+    if not enabled:
+        cfg["state"] = "off"
+        cfg["nextPostAt"] = None
+        cfg["nextStoryAt"] = None
+    elif not was_enabled or not cfg.get("nextPostAt"):
+        # Fresh start: first action soon-ish, never at once.
+        first = clamp_daytime(
+            now + timedelta(minutes=rng.randint(*FIRST_DELAY_MINUTES)), rng)
+        second = clamp_daytime(first + timedelta(hours=rng.uniform(*GAP_HOURS)), rng)
+        if rng.random() < 0.5:
+            cfg["nextPostAt"], cfg["nextStoryAt"] = _iso(first), _iso(second)
+        else:
+            cfg["nextStoryAt"], cfg["nextPostAt"] = _iso(first), _iso(second)
+        cfg["state"] = "scheduled"
+        cfg["pausedUntil"] = None
+        cfg["fails"] = 0
+        cfg["lastError"] = ""
+    else:
+        cfg["state"] = "scheduled"
+    save_config(account_id, cfg)
+    return status_view(account_id, now)
+
+
+def pause_account(account_id: str, reason: str, hours: float = PAUSE_HOURS,
+                  now: datetime | None = None) -> dict:
+    cfg = get_config(account_id)
+    cfg["pausedUntil"] = _iso(_now_local(now) + timedelta(hours=hours))
+    cfg["state"] = "paused"
+    cfg["lastError"] = reason
+    save_config(account_id, cfg)
+    return cfg
+
+
+# ----------------------------------------------------------------------
+# Crash safety: leftover 'publishing' rows
+# ----------------------------------------------------------------------
+def recover_publishing(now: datetime | None = None) -> list[dict]:
+    """Startup: a row still 'publishing' means the agent stopped
+    between inserting it and confirming on Facebook. It becomes
+    'unconfirmed', the account pauses, and it is NEVER retried —
+    the post may already be live. Returns the recovered rows."""
+    now = _now_local(now)
+    out = []
+    try:
+        with db._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM stable_actions WHERE state='publishing'").fetchall()]
+            for row in rows:
+                conn.execute(
+                    "UPDATE stable_actions SET state='unconfirmed', detail=? WHERE id=?",
+                    ("The agent stopped while publishing - check Facebook "
+                     "before anything is posted again.", row["id"]),
+                )
+    except Exception:
+        return out
+    for row in rows:
+        pause_account(
+            row["account_id"],
+            "A stable-mode "
+            f"{row['kind']} may already be on Facebook (the agent stopped "
+            "while publishing). Check Facebook; stable mode is paused "
+            "for a day and will not retry it.",
+            now=now,
+        )
+        out.append(row)
+    return out
+
+
+# ----------------------------------------------------------------------
+# Content: trends (Google News RSS) + local Ollama + evergreen fallback
+# ----------------------------------------------------------------------
+def parse_news_rss(xml_text: str, limit: int = 8) -> list[str]:
+    """Headlines from a Google News RSS document (stdlib XML)."""
+    headlines = []
+    try:
+        root = ET.fromstring(xml_text or "")
+    except Exception:
+        return headlines
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        # Google News titles end with " - Source"; keep the headline.
+        title = re.sub(r"\s+-\s+[^-]{2,60}$", "", title).strip()
+        if title:
+            headlines.append(title)
+        if len(headlines) >= limit:
+            break
+    return headlines
+
+
+def fetch_headlines(topic: str, get=None, now: float | None = None) -> list[str]:
+    """Today's headlines for the topic (inspiration only, cached).
+    Any failure returns [] — evergreen content takes over."""
+    topic = (topic or "").strip()
+    if not topic:
+        return []
+    now = time.time() if now is None else now
+    hit = _NEWS_CACHE.get(topic.lower())
+    if hit and now - hit[0] < NEWS_CACHE_SECONDS:
+        return list(hit[1])
+    headlines: list[str] = []
+    try:
+        if get is None:
+            import httpx
+
+            get = httpx.get
+        url = ("https://news.google.com/rss/search?q="
+               f"{quote_plus(topic)}&hl=en-US&gl=US&ceid=US:en")
+        resp = get(url, timeout=NEWS_TIMEOUT,
+                   headers={"User-Agent": "Mozilla/5.0 LeadHunter"})
+        if getattr(resp, "status_code", 0) == 200:
+            headlines = parse_news_rss(getattr(resp, "text", "") or "")
+    except Exception:
+        headlines = []
+    _NEWS_CACHE[topic.lower()] = (now, headlines)
+    return list(headlines)
+
+
+_EVERGREEN = (
+    "Small steps every day beat big plans once in a while. What is one small thing you are working on in {topic} today?",
+    "A quick {topic} reminder: progress is progress, even when it is slow. Keep going.",
+    "Learning {topic} gets easier when you practice a little daily instead of waiting for the perfect day.",
+    "One honest {topic} tip: write down what worked today. Tomorrow you will thank yourself.",
+    "Curious minds ask better questions. What is the best question you have heard about {topic} lately?",
+    "Consistency quietly wins. Show up for {topic} today, even for ten minutes.",
+    "Every expert in {topic} was once a beginner who refused to give up.",
+    "A calm mind learns faster. Take a breath, then take the next small {topic} step.",
+    "Good habits compound. One tiny {topic} habit, repeated daily, changes everything over a year.",
+    "Share what you learn about {topic} — teaching is the fastest way to understand it deeply.",
+)
+
+_ANGLES = (
+    "Write a short, warm, useful post.",
+    "Write it as one practical tip people can use today.",
+    "Write it as a friendly question that invites replies.",
+    "Write it as a short encouraging thought for beginners.",
+    "Write it from a fresh angle, different from a typical post.",
+)
+
+
+def acceptable_text(text: str, previous: list[str] | None = None) -> tuple[bool, str]:
+    """Stable-mode content gates: the comment gates (no links /
+    phones / contacts / money, safety rules, dedup), adapted to a
+    post's length. Returns (ok, reason)."""
+    t = re.sub(r"\s+", " ", (text or "")).strip()
+    if not t:
+        return False, "empty"
+    if len(t) > 600:
+        return False, "too long"
+    if comment_flow._LINK_RE.search(t):
+        return False, "contains a link"
+    if comment_flow._PHONE_RE.search(t) or comment_flow._CONTACT_RE.search(t):
+        return False, "contains a phone number or contact detail"
+    if comment_flow._MONEY_RE.search(t):
+        return False, "money talk"
+    if safety.violates_safety(t):
+        return False, "breaks a safety rule"
+    if comment_flow.too_similar(t, previous or []):
+        return False, "too similar to a recent stable post"
+    return True, ""
+
+
+def recent_texts(account_id: str, limit: int = 30) -> list[str]:
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT text FROM stable_actions WHERE account_id=? "
+                "AND state IN ('published','unconfirmed','publishing') "
+                "ORDER BY created_at DESC LIMIT ?",
+                (account_id, limit),
+            ).fetchall()
+        return [r["text"] for r in rows if r["text"]]
+    except Exception:
+        return []
+
+
+def evergreen_text(topic: str, previous: list[str] | None = None,
+                   rng: random.Random | None = None) -> str:
+    rng = rng or random.Random()
+    safe_topic = comment_flow.strip_contacts(topic or "").strip() or "learning"
+    options = [t.format(topic=safe_topic) for t in _EVERGREEN]
+    rng.shuffle(options)
+    for text in options:
+        ok, _ = acceptable_text(text, previous)
+        if ok:
+            return text
+    return options[0]
+
+
+def build_prompt(topic: str, kind: str, headlines: list[str],
+                 previous: list[str], angle: str) -> str:
+    safe_topic = comment_flow.strip_contacts(topic or "").strip()
+    lines = [
+        "You write ONE short public Facebook "
+        + ("story text" if kind == "story" else "post")
+        + " as a friendly, honest person.",
+        f"Topic: {safe_topic}",
+        angle,
+        "1-3 short lines. Sound natural and human. No hashtags spam "
+        "(at most two), no emojis spam.",
+        "Hard rules: no links, no phone numbers, no WhatsApp or other "
+        "contact details, no prices or money talk, no promises.",
+        safety.SAFETY_RULES,
+    ]
+    if headlines:
+        lines.append(
+            "Today's headlines about this topic (inspiration only — "
+            "do NOT copy them, do not mention news sources):")
+        lines += [f"- {h[:140]}" for h in headlines[:5]]
+    if previous:
+        lines.append("Earlier posts (do NOT repeat their wording):")
+        lines += [f"- {p[:160]}" for p in previous[:5]]
+    lines.append("Reply with the post text only.")
+    return "\n".join(lines)
+
+
+def write_text(account_id: str, kind: str, topic: str,
+               headlines: list[str] | None = None, generate=None,
+               rng: random.Random | None = None) -> str:
+    """Post/story text: local Ollama (write model) with retries at
+    varied angles; evergreen template when Ollama is unavailable or
+    nothing acceptable comes back. NOTE: local_llm.generate is
+    called directly — wrapping it in background_slot would deadlock
+    (generate itself takes the one-request lock as a chat call)."""
+    rng = rng or random.Random()
+    previous = recent_texts(account_id)
+    generate = generate or local_llm.generate
+    models = ai_roles.load(db)
+    model, _note = ai_roles.write_model(
+        models.get("writeModel", ""), models.get("analysisModel", ""),
+        models.get("ollamaUrl", ""))
+    ollama_url = models.get("ollamaUrl", "")
+    tried = list(previous)
+    for i, angle in enumerate(_ANGLES):
+        prompt = build_prompt(topic, kind, headlines or [], tried, angle)
+        try:
+            text, err = generate(
+                prompt, model, ollama_url,
+                num_ctx=2048, num_predict=140, temperature=0.7 + 0.08 * i)
+        except Exception as exc:  # noqa: BLE001
+            text, err = "", str(exc)
+        if err or not (text or "").strip():
+            break  # Ollama unavailable: evergreen fallback below
+        text = re.sub(r"\s+", " ", text.strip().strip('"').strip("“”")).strip()
+        text = comment_flow.strip_contacts(text).strip()
+        ok, _reason = acceptable_text(text, previous)
+        if ok:
+            return text
+        tried.append(text)
+    return evergreen_text(topic, previous, rng)
+
+
+# ----------------------------------------------------------------------
+# Image cards (Pillow, rendered locally)
+# ----------------------------------------------------------------------
+_PALETTES = (
+    ((24, 38, 74), (86, 156, 255), (255, 255, 255)),
+    ((16, 66, 52), (64, 199, 150), (255, 255, 255)),
+    ((74, 28, 64), (232, 121, 199), (255, 255, 255)),
+    ((92, 48, 16), (255, 176, 66), (255, 251, 240)),
+    ((32, 32, 38), (250, 204, 21), (255, 255, 255)),
+    ((12, 74, 110), (56, 189, 248), (240, 249, 255)),
+)
+
+_FONT_CANDIDATES = (
+    "arialbd.ttf", "arial.ttf", "segoeuib.ttf", "segoeui.ttf",
+    "DejaVuSans-Bold.ttf", "DejaVuSans.ttf", "LiberationSans-Bold.ttf",
+)
+
+
+_FONT_PATH = None
+_FONT_SEARCHED = False
+
+
+def _font_path():
+    global _FONT_PATH, _FONT_SEARCHED
+    if _FONT_SEARCHED:
+        return _FONT_PATH
+    _FONT_SEARCHED = True
+    roots = []
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    if windir:
+        roots.append(Path(windir) / "Fonts")
+    roots += [Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+    for root in roots:
+        for name in _FONT_CANDIDATES:
+            for candidate in (root / name, *root.rglob(name)) if root.exists() else ():
+                if candidate.exists():
+                    _FONT_PATH = str(candidate)
+                    return _FONT_PATH
+    return None
+
+
+def _load_font(size: int):
+    from PIL import ImageFont
+
+    path = _font_path()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_card(text: str, topic: str, kind: str, out_path: Path,
+                rng: random.Random | None = None) -> Path:
+    """Render a 1080x1080 (post) / 1080x1920 (story) quote/tip card.
+    Raises when Pillow is missing or rendering fails — the caller
+    then posts text-only."""
+    from PIL import Image, ImageDraw
+
+    rng = rng or random.Random()
+    width, height = (1080, 1920) if kind == "story" else (1080, 1080)
+    bg, accent, fg = rng.choice(_PALETTES)
+    img = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(img)
+    # Soft accent shapes (randomized placement, never over the text band).
+    for _ in range(5):
+        r = rng.randint(90, 320)
+        x = rng.randint(-r // 2, width - r // 2)
+        y = rng.choice((rng.randint(-r // 2, height // 5),
+                        rng.randint(height - height // 5, height - r // 2)))
+        shade = tuple(min(255, c + 28) for c in bg)
+        draw.ellipse([x, y, x + r, y + r], fill=shade)
+    margin = 96
+    draw.rounded_rectangle(
+        [margin, margin, margin + 120, margin + 14], radius=7, fill=accent)
+    topic_text = re.sub(r"\s+", " ", (topic or "")).strip()[:60]
+    if topic_text:
+        draw.text((margin, margin + 44), topic_text.upper(),
+                  font=_load_font(40), fill=accent)
+
+    body = re.sub(r"\s+", " ", (text or "")).strip()
+    # Fit: shrink the font until the wrapped text fits the band.
+    max_width = width - 2 * margin
+    max_height = height - 2 * margin - 260
+    for size in (72, 64, 56, 48, 42, 36):
+        font = _load_font(size)
+        words, lines, line = body.split(), [], ""
+        for word in words:
+            trial = f"{line} {word}".strip()
+            if draw.textlength(trial, font=font) <= max_width or not line:
+                line = trial
+            else:
+                lines.append(line)
+                line = word
+        if line:
+            lines.append(line)
+        line_height = int(size * 1.3)
+        if len(lines) * line_height <= max_height or size == 36:
+            break
+    total = len(lines) * line_height
+    y = (height - total) // 2 + 40
+    for line in lines:
+        draw.text((margin, y), line, font=font, fill=fg)
+        y += line_height
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG")
+    return out_path
+
+
+def image_dir(account_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", account_id or "account") or "account"
+    return _AGENT_DIR / "data" / "stable" / safe
+
+
+def make_image(account_id: str, kind: str, text: str, topic: str,
+               rng: random.Random | None = None) -> str:
+    """Render + prune old cards. Returns the path, or "" when
+    rendering failed (text-only post)."""
+    folder = image_dir(account_id)
+    out = folder / f"{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.png"
+    try:
+        render_card(text, topic, kind, out, rng)
+    except Exception:
+        return ""
+    try:
+        cards = sorted(folder.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for old in cards[:-KEEP_IMAGES]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return str(out)
+
+
+# ----------------------------------------------------------------------
+# Publishing one action
+# ----------------------------------------------------------------------
+def _insert_action(account_id: str, kind: str, text: str, image_path: str,
+                   now: datetime) -> str:
+    action_id = uuid.uuid4().hex
+    with db._connect() as conn:
+        conn.execute(
+            "INSERT INTO stable_actions (id, account_id, kind, text, "
+            "image_path, state, detail, created_at) VALUES (?,?,?,?,?,'publishing','',?)",
+            (action_id, account_id, kind, text, image_path, now.date().isoformat()
+             + "T" + now.strftime("%H:%M:%S")),
+        )
+    return action_id
+
+
+def _finish_action(action_id: str, state: str, detail: str,
+                   now: datetime) -> None:
+    with db._connect() as conn:
+        conn.execute(
+            "UPDATE stable_actions SET state=?, detail=?, published_at=? WHERE id=?",
+            (state, detail, _iso(now) if state == "published" else None, action_id),
+        )
+
+
+_BLOCK_WORDS = ("checkpoint", "logged_out", "logged out", "blocked",
+                "verify your identity", "security check")
+
+
+def publish_one(account_id: str, kind: str, run_browser, note=None,
+                now: datetime | None = None, rng: random.Random | None = None,
+                generate=None, fetch=None, worker_factory=None) -> str:
+    """Write content + image off the browser thread, insert the
+    'publishing' row, then dispatch the Facebook work at background
+    priority. ``run_browser(account_id, fn)`` runs fn(page) on the
+    browser thread. Returns the outcome state."""
+    note = note or (lambda m: None)
+    rng = rng or random.Random()
+    now = _now_local(now)
+    cfg = get_config(account_id)
+    headlines = (fetch or fetch_headlines)(cfg["topic"])
+    text = write_text(account_id, kind, cfg["topic"], headlines,
+                      generate=generate, rng=rng)
+    image_path = make_image(account_id, kind, text, cfg["topic"], rng)
+    action_id = _insert_action(account_id, kind, text, image_path, now)
+
+    cfg = get_config(account_id)
+    cfg["state"] = "publishing"
+    save_config(account_id, cfg)
+
+    def _do(page):
+        if worker_factory is not None:
+            worker = worker_factory()
+        else:
+            from facebook import FacebookWorker
+
+            worker = FacebookWorker()
+        ctx = {"note": note, "should_stop": lambda: False}
+        if kind == "story":
+            return worker.create_story(page, text, image_path, ctx)
+        return worker.create_post(page, text, image_path, ctx)
+
+    try:
+        ok, detail = run_browser(account_id, _do)
+    except Exception as exc:  # noqa: BLE001
+        ok, detail = False, str(exc)
+    detail = str(detail or "")
+    cfg = get_config(account_id)
+    if ok:
+        _finish_action(action_id, "published", detail, now)
+        cfg["fails"] = 0
+        cfg["lastError"] = ""
+        cfg["state"] = "scheduled"
+        cfg["lastPostAt" if kind == "post" else "lastStoryAt"] = _iso(now)
+        # Next one tomorrow, random daytime.
+        cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(
+            random_daytime(now + timedelta(days=1), rng))
+        save_config(account_id, cfg)
+        note(f"stable mode: {kind} published for {account_id}")
+        return "published"
+    if "unconfirmed" in detail.lower() or "not confirmed" in detail.lower():
+        _finish_action(action_id, "unconfirmed", detail, now)
+        pause_account(account_id,
+                      f"A stable-mode {kind} may already be on Facebook "
+                      f"({detail}). Check Facebook; stable mode is paused "
+                      "for a day and will not retry it.", now=now)
+        note(f"stable mode: {kind} unconfirmed for {account_id}: {detail}")
+        return "unconfirmed"
+    _finish_action(action_id, "failed", detail, now)
+    if any(w in detail.lower() for w in _BLOCK_WORDS):
+        pause_account(account_id,
+                      f"Facebook needs attention ({detail}). Stable mode "
+                      "is paused for a day.", now=now)
+        note(f"stable mode: paused for {account_id}: {detail}")
+        return "paused"
+    cfg["fails"] = int(cfg.get("fails") or 0) + 1
+    cfg["lastError"] = detail or "publishing failed"
+    if cfg["fails"] >= FAILS_BEFORE_PAUSE:
+        cfg["fails"] = 0
+        save_config(account_id, cfg)
+        pause_account(account_id,
+                      f"Stable mode failed {FAILS_BEFORE_PAUSE} times "
+                      f"({detail}). Paused for a day.", now=now)
+        return "paused"
+    cfg["state"] = "error"
+    # Back off, then try again later today (still one per day: a
+    # failed attempt never reached Facebook).
+    retry = clamp_daytime(now + timedelta(minutes=BACKOFF_MINUTES), rng)
+    cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(retry)
+    save_config(account_id, cfg)
+    note(f"stable mode: {kind} failed for {account_id}: {detail}")
+    return "failed"
+
+
+# ----------------------------------------------------------------------
+# The loop
+# ----------------------------------------------------------------------
+def owned_accounts() -> list[str]:
+    """Accounts THIS process may service, or None for 'any enabled
+    account, sequentially' (single-agent / Chromium). A sidecar:
+    only its own. Multi-agent hub: only the hub account — the hub
+    must never open a sidecar's BitBrowser profile."""
+    import agents as _agents
+
+    if _agents.is_sidecar():
+        own = _agents.own_account_id()
+        return [own] if own else []
+    if _agents.multi_agent_active():
+        hub = _agents.hub_account_id()
+        return [hub] if hub else []
+    return None
+
+
+def due_kind(cfg: dict, account_id: str, now: datetime) -> str | None:
+    """Which kind is due now ('post' first when both are), honoring
+    the one-per-day cap. None when nothing is due."""
+    if not cfg.get("enabled") or _is_paused(cfg, now):
+        return None
+    for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
+        due = _parse(cfg.get(field))
+        if due is not None and due <= now and not _done_today(account_id, kind, now):
+            return kind
+    return None
+
+
+def tick(run_browser, busy=None, note=None, now: datetime | None = None,
+         rng: random.Random | None = None, **publish_kwargs) -> str | None:
+    """One loop pass. ``busy()`` returns a plain reason string when
+    priority work is running/queued (sourcing, chat, assist, help,
+    owner stopped chatting) — stable mode then waits. Returns the
+    account serviced, or None."""
+    note = note or (lambda m: None)
+    rng = rng or random.Random()
+    now = _now_local(now)
+    owned = owned_accounts()
+    candidates = [a for a in enabled_accounts()
+                  if owned is None or a in owned]
+    for account_id in candidates:
+        cfg = get_config(account_id)
+        if _is_paused(cfg, now):
+            continue
+        before = (cfg.get("nextPostAt"), cfg.get("nextStoryAt"))
+        cfg = schedule_next(cfg, account_id, now, rng)
+        kind = due_kind(cfg, account_id, now)
+        if kind is None:
+            if cfg["state"] in ("waiting", "error", "publishing"):
+                cfg["state"] = "scheduled"
+                save_config(account_id, cfg)
+            elif (cfg.get("nextPostAt"), cfg.get("nextStoryAt")) != before:
+                save_config(account_id, cfg)
+            continue
+        reason = ""
+        if busy is not None:
+            try:
+                reason = str(busy() or "")
+            except Exception:
+                reason = ""
+        if reason:
+            cfg["state"] = "waiting"
+            save_config(account_id, cfg)
+            note(f"stable mode: waiting for {account_id} ({reason})")
+            continue
+        save_config(account_id, cfg)
+        publish_one(account_id, kind, run_browser, note=note, now=now,
+                    rng=rng, **publish_kwargs)
+        return account_id  # one account per tick, sequentially
+    return None
+
+
+def run_loop(run_browser, busy=None, note=None, wait=time.sleep) -> None:
+    """Forever: tick every 60 s. Startup recovery runs once here."""
+    global _STARTED
+    note = note or (lambda m: None)
+    with _LOCK:
+        if not _STARTED:
+            _STARTED = True
+            try:
+                for row in recover_publishing():
+                    note("stable mode: a "
+                         f"{row['kind']} for {row['account_id']} was left "
+                         "unconfirmed - paused, never retried")
+            except Exception as exc:  # noqa: BLE001
+                note(f"stable mode recovery failed: {exc}")
+    while True:
+        try:
+            tick(run_browser, busy=busy, note=note)
+        except Exception as exc:  # noqa: BLE001
+            note(f"stable mode loop failed: {exc}")
+        wait(TICK_SECONDS)

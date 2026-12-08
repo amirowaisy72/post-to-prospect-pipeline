@@ -26,6 +26,7 @@ import {
   chatComplete,
   chatFirstMessage,
   chatForget,
+  deleteAccountAgent,
   chatInstructions,
   auditDismiss,
   chatCancel,
@@ -98,6 +99,10 @@ interface StoreValue {
    * cap reads it at once). Empty clears it back to the date the
    * account was added here. */
   setFacebookCreatedAt: (id: string, facebookCreatedAt: string | null) => boolean;
+  /** Delete one account everywhere in LeadHunter. The agent deletes
+   * first; when it is unreachable or refuses, nothing is deleted
+   * locally. The Facebook account / BitBrowser profile stay. */
+  deleteAccount: (id: string) => Promise<boolean>;
   /** Add one source by hand (name, Facebook link, member count). Type is derived from the link. */
   addSource: (input: { name: string; url: string; memberCount: number }) => boolean;
   /** Remove a source from LeadHunter only (its posts and derived leads go too). It stays joined on Facebook. */
@@ -563,6 +568,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           svc.setFacebookCreatedAt(stateRef.current, id, facebookCreatedAt),
           "Facebook created date saved — daily chat limit updated",
         ),
+      deleteAccount: async (id) => {
+        const s = stateRef.current;
+        const account = s.accounts.find((a) => a.id === id);
+        if (!account) return false;
+        // Agent first: if it cannot delete (offline, a job is
+        // running, a sidecar would not stop), the account stays
+        // here too — the two sides never disagree.
+        const r = await deleteAccountAgent(s.settings.agentUrl, id);
+        if (!r.ok) {
+          toast.error(`${tr("Could not delete the account:")} ${r.error}`);
+          return false;
+        }
+        const threadIds = new Set(
+          stateRef.current.threads.filter((t) => t.accountId === id).map((t) => t.id),
+        );
+        const res = svc.deleteAccount(stateRef.current, id, nowIso());
+        if (!res.ok) {
+          toast.error(tr(res.error));
+          return false;
+        }
+        setState(res.value);
+        if (threadIds.size > 0) {
+          setLiveInfo((prev) =>
+            Object.fromEntries(Object.entries(prev).filter(([tid]) => !threadIds.has(tid))),
+          );
+          setReplyQueue((prev) =>
+            Object.fromEntries(Object.entries(prev).filter(([tid]) => !threadIds.has(tid))),
+          );
+        }
+        toast.success(tr("Deleted {name} from LeadHunter", { name: account.name }));
+        return true;
+      },
       addSource: (input) => {
         const s = stateRef.current;
         const accountId = s.activeAccountId;

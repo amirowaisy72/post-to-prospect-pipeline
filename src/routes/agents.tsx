@@ -1,19 +1,24 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Play, RotateCcw, Server, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { EmptyState, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import type { AgentEntry, AgentsView } from "@/lib/chat-client";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import type { AgentEntry, AgentsView, StableModeView } from "@/lib/chat-client";
 import {
   agentRestart,
   agentStop,
   agentsGet,
   agentsReconcile,
+  stableModeGet,
+  stableModeSave,
 } from "@/lib/chat-client";
-import { fmtAgo } from "@/lib/format";
+import { fmtAgo, fmtDate } from "@/lib/format";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
@@ -66,6 +71,25 @@ function Agents() {
   const [viewError, setViewError] = useState<string | null>(null);
   const [runNote, setRunNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // Stable mode per account: server status + local drafts. A dirty
+  // draft (topic typed / switch flipped, not saved yet) is never
+  // clobbered by the 10 s poll.
+  const [stableByAccount, setStableByAccount] = useState<Record<string, StableModeView>>({});
+  const [topicDrafts, setTopicDrafts] = useState<Record<string, string>>({});
+  const [enabledDrafts, setEnabledDrafts] = useState<Record<string, boolean>>({});
+  const dirtyStable = useRef<Record<string, boolean>>({});
+  const fallbackAccountRef = useRef("");
+  fallbackAccountRef.current = state.defaultAccountId || state.activeAccountId || "";
+  const agentUrlRef = useRef(agentUrl);
+  agentUrlRef.current = agentUrl;
+
+  const mergeStable = (accountId: string, stable: StableModeView) => {
+    setStableByAccount((prev) => ({ ...prev, [accountId]: stable }));
+    if (!dirtyStable.current[accountId]) {
+      setTopicDrafts((prev) => ({ ...prev, [accountId]: stable.topic }));
+      setEnabledDrafts((prev) => ({ ...prev, [accountId]: stable.enabled }));
+    }
+  };
 
   /** Account display name: the app's own store is authoritative
    * (the hub does not know display names) — store name +
@@ -80,10 +104,23 @@ function Agents() {
   };
 
   const refreshAgents = async () => {
-    const r = await agentsGet(agentUrl);
+    const r = await agentsGet(agentUrlRef.current);
     if (r.ok) {
       setView(r.value);
       setViewError(null);
+      for (const entry of r.value.agents) {
+        if (entry.accountId && entry.stableMode) {
+          mergeStable(entry.accountId, entry.stableMode);
+        } else if (!entry.accountId && entry.role === "hub") {
+          // Single-account / Chromium: the hub entry has no account
+          // id — stable mode belongs to the default/active account.
+          const fallback = fallbackAccountRef.current;
+          if (fallback) {
+            const sr = await stableModeGet(agentUrlRef.current, fallback);
+            if (sr.ok) mergeStable(fallback, sr.value);
+          }
+        }
+      }
     } else {
       setView(null);
       setViewError(r.error);
@@ -132,7 +169,7 @@ function Agents() {
       const r = await agentRestart(agentUrl, entry.accountId);
       if (r.ok) {
         await refreshAgents();
-        setRunNote(`${tr("Restarting")} ${displayName(entry.accountId, entry.facebookName)}…`);
+        setRunNote(`${tr("Restarting")} ${displayName(entry.accountId || state.defaultAccountId || state.activeAccountId, entry.facebookName)}…`);
       } else {
         setRunNote(`${tr("Restart failed:")} ${r.error}`);
       }
@@ -146,6 +183,26 @@ function Agents() {
         setRunNote(`${tr("Stopped")} ${displayName(entry.accountId, entry.facebookName)}.`);
       } else {
         setRunNote(`${tr("Stop failed:")} ${r.error}`);
+      }
+    });
+
+  const onSaveStable = (accountId: string) =>
+    run(`stable-${accountId}`, async () => {
+      const r = await stableModeSave(agentUrl, {
+        accountId,
+        enabled: enabledDrafts[accountId] ?? stableByAccount[accountId]?.enabled ?? false,
+        topic: topicDrafts[accountId] ?? stableByAccount[accountId]?.topic ?? "",
+      });
+      if (r.ok) {
+        dirtyStable.current[accountId] = false;
+        mergeStable(accountId, r.value);
+        setRunNote(
+          r.value.enabled
+            ? `${tr("Stable mode on for")} ${displayName(accountId)} — ${tr("one post and one story a day about")} ${r.value.topic}.`
+            : `${tr("Stable mode off for")} ${displayName(accountId)}.`,
+        );
+      } else {
+        setRunNote(`${tr("Could not save stable mode:")} ${r.error}`);
       }
     });
 
@@ -191,7 +248,7 @@ function Agents() {
           ) : (
             <ul className="space-y-3">
               {view.agents.map((entry) => (
-                <li key={entry.accountId} className="rounded-lg border p-3">
+                <li key={entry.accountId || `hub-${state.defaultAccountId || state.activeAccountId}`} className="rounded-lg border p-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="min-w-0 flex-1 text-sm font-semibold text-foreground">
                       {displayName(entry.accountId, entry.facebookName)}
@@ -232,6 +289,94 @@ function Agents() {
                   {entry.lastError && (
                     <p className="mt-1 text-sm text-destructive">{entry.lastError}</p>
                   )}
+                  {(() => {
+                    const effectiveId =
+                      entry.accountId ||
+                      (entry.role === "hub"
+                        ? state.defaultAccountId || state.activeAccountId || ""
+                        : "");
+                    const stable = effectiveId ? stableByAccount[effectiveId] : undefined;
+                    const enabled =
+                      enabledDrafts[effectiveId] ?? stable?.enabled ?? false;
+                    return (
+                      <div className="mt-3 space-y-2 border-t pt-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Switch
+                            id={`stable-${effectiveId || entry.role}`}
+                            aria-label={`${tr("Stable mode for")} ${displayName(effectiveId, entry.facebookName)}`}
+                            checked={enabled}
+                            disabled={!effectiveId || busy !== null}
+                            onCheckedChange={(on) => {
+                              dirtyStable.current[effectiveId] = true;
+                              setEnabledDrafts((prev) => ({ ...prev, [effectiveId]: on }));
+                            }}
+                          />
+                          <Label htmlFor={`stable-${effectiveId || entry.role}`}>
+                            {tr("Stable mode")}
+                          </Label>
+                          <span className="text-sm text-muted-foreground">
+                            {stable?.enabled ? tr("On") : tr("Off")}
+                            {stable ? ` · ${tr(stable.state)}` : ""}
+                          </span>
+                        </div>
+                        {!effectiveId ? (
+                          <p className="text-sm text-muted-foreground">
+                            {tr("Create an account first — stable mode belongs to an account.")}
+                          </p>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Input
+                                aria-label={`${tr("Stable mode topic for")} ${displayName(effectiveId, entry.facebookName)}`}
+                                className="min-w-52 flex-1"
+                                placeholder={tr("Topic, e.g. stock market learning")}
+                                value={topicDrafts[effectiveId] ?? stable?.topic ?? ""}
+                                disabled={busy !== null}
+                                onChange={(e) => {
+                                  dirtyStable.current[effectiveId] = true;
+                                  setTopicDrafts((prev) => ({
+                                    ...prev,
+                                    [effectiveId]: e.target.value,
+                                  }));
+                                }}
+                              />
+                              <Button
+                                size="sm"
+                                disabled={busy !== null}
+                                onClick={() => onSaveStable(effectiveId)}
+                              >
+                                {busy === `stable-${effectiveId}` ? tr("Saving…") : tr("Save")}
+                              </Button>
+                            </div>
+                            <p className="text-sm text-muted-foreground">
+                              {tr("The agent itself posts about this topic and updates stories — one post and one story a day, with an image.")}
+                            </p>
+                            {stable && (
+                              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+                                {stable.enabled && stable.nextDueAt && (
+                                  <span>
+                                    {tr("Next due")}{" "}
+                                    <span className="text-foreground">{fmtDate(stable.nextDueAt)}</span>
+                                  </span>
+                                )}
+                                <span>
+                                  {tr("Last post")}{" "}
+                                  <span className="text-foreground">{fmtDate(stable.lastPostAt)}</span>
+                                </span>
+                                <span>
+                                  {tr("Last story")}{" "}
+                                  <span className="text-foreground">{fmtDate(stable.lastStoryAt)}</span>
+                                </span>
+                              </div>
+                            )}
+                            {stable?.lastError && (
+                              <p className="text-sm text-destructive">{stable.lastError}</p>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {entry.role === "sidecar" && (
                     <div className="mt-2 flex flex-wrap gap-2">
                       <Button

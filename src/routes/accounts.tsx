@@ -1,16 +1,26 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Plus, Star } from "lucide-react";
+import { Plus, Star, Trash2 } from "lucide-react";
 import { Fragment, useState } from "react";
 
 import { AccountStatusBadge } from "@/components/badges";
 import { PageHeader } from "@/components/page-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { accountStats } from "@/lib/leadhunter-service";
+import { accountStats, deleteAccountCounts } from "@/lib/leadhunter-service";
 import { fmtDate } from "@/lib/format";
 import { useStore } from "@/lib/store";
 import type { AccountStatus } from "@/lib/types";
@@ -31,13 +41,30 @@ export const Route = createFileRoute("/accounts")({
 });
 
 function AccountsPage() {
-  const { state, createAccount, setAccountStatus, setDefaultAccount, setActiveAccount, setFacebookCreatedAt: saveFacebookCreatedAt } = useStore();
+  const { state, createAccount, setAccountStatus, setDefaultAccount, setActiveAccount, setFacebookCreatedAt: saveFacebookCreatedAt, deleteAccount } = useStore();
   const [name, setName] = useState("");
   const [facebookName, setFacebookName] = useState("");
   const [facebookCreatedAt, setFacebookCreatedAt] = useState("");
   // Which existing account's Facebook created date is being edited.
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
   const [editingDate, setEditingDate] = useState("");
+  // Account waiting for delete confirmation, and the one deleting now.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const confirmAccount = state.accounts.find((a) => a.id === confirmDeleteId);
+  const confirmCounts = confirmAccount
+    ? deleteAccountCounts(state, confirmAccount.id)
+    : null;
+
+  const doDelete = async () => {
+    if (!confirmAccount || deletingId) return;
+    setDeletingId(confirmAccount.id);
+    try {
+      if (await deleteAccount(confirmAccount.id)) setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,6 +195,16 @@ function AccountsPage() {
                           <Button size="sm" variant="ghost" disabled={isDefault} onClick={() => setDefaultAccount(a.id)}>
                             {tr("Set default")}
                           </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive"
+                            aria-label={`${tr("Delete")} ${a.name}`}
+                            disabled={deletingId !== null}
+                            onClick={() => setConfirmDeleteId(a.id)}
+                          >
+                            <Trash2 className="size-3.5" /> {tr("Delete")}
+                          </Button>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -214,6 +251,42 @@ function AccountsPage() {
           </CardContent>
         </Card>
       </div>
+
+      <AlertDialog
+        open={confirmAccount !== undefined}
+        onOpenChange={(open) => {
+          if (!open && !deletingId) setConfirmDeleteId(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {tr("Delete {name}?", { name: confirmAccount?.name ?? "" })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmCounts &&
+                tr(
+                  "This removes {sources} sources, {posts} posts, {leads} leads and {chats} chats from LeadHunter. The Facebook account itself and its BitBrowser profile are NOT deleted. This cannot be undone.",
+                  confirmCounts,
+                )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingId !== null}>
+              {tr("Cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deletingId !== null}
+              onClick={(e) => {
+                e.preventDefault();
+                void doDelete();
+              }}
+            >
+              {deletingId ? tr("Deleting…") : tr("Delete account")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }

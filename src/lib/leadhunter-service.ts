@@ -143,6 +143,91 @@ export function setFacebookCreatedAt(
   };
 }
 
+/** What deleting one account removes (for the confirm dialog). */
+export function deleteAccountCounts(state: AppState, accountId: string) {
+  const sourceIds = new Set(
+    state.sources.filter((s) => s.joinedByAccountId === accountId).map((s) => s.id),
+  );
+  const postIds = new Set(
+    state.posts
+      .filter((p) => p.accountId === accountId || sourceIds.has(p.sourceId))
+      .map((p) => p.id),
+  );
+  return {
+    sources: sourceIds.size,
+    posts: postIds.size,
+    leads: state.leads.filter(
+      (l) => l.accountId === accountId || postIds.has(l.sourcePostId),
+    ).length,
+    chats: state.threads.filter((t) => t.accountId === accountId).length,
+  };
+}
+
+/**
+ * Delete one account from LeadHunter: the account, its sources,
+ * posts (its own or from its sources), leads (its own or from those
+ * posts), chats + messages, and its earlier activity all go. The
+ * Facebook account itself and any BitBrowser profile are NOT
+ * deleted. Active/default move to a remaining account (active ->
+ * default when it remains, default -> first remaining, last account
+ * -> ""). The agent is told first (store wrapper); this pure
+ * function only shapes the local state.
+ */
+export function deleteAccount(
+  state: AppState,
+  accountId: string,
+  now: string,
+): Result<AppState> {
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) return { ok: false, error: "Account not found." };
+  const sourceIds = new Set(
+    state.sources.filter((s) => s.joinedByAccountId === accountId).map((s) => s.id),
+  );
+  const postIds = new Set(
+    state.posts
+      .filter((p) => p.accountId === accountId || sourceIds.has(p.sourceId))
+      .map((p) => p.id),
+  );
+  const threadIds = new Set(
+    state.threads.filter((t) => t.accountId === accountId).map((t) => t.id),
+  );
+  const accounts = state.accounts.filter((a) => a.id !== accountId);
+  const remains = (id: string) => accounts.some((a) => a.id === id);
+  const defaultAccountId = remains(state.defaultAccountId)
+    ? state.defaultAccountId
+    : (accounts[0]?.id ?? "");
+  const activeAccountId = remains(state.activeAccountId)
+    ? state.activeAccountId
+    : defaultAccountId;
+  const next: AppState = {
+    ...state,
+    accounts,
+    sources: state.sources.filter((s) => !sourceIds.has(s.id)),
+    posts: state.posts.filter((p) => !postIds.has(p.id)),
+    leads: state.leads.filter(
+      (l) => l.accountId !== accountId && !postIds.has(l.sourcePostId),
+    ),
+    threads: state.threads.filter((t) => !threadIds.has(t.id)),
+    chatMessages: state.chatMessages.filter((m) => !threadIds.has(m.threadId)),
+    activity: state.activity.filter((a) => a.accountId !== accountId),
+    activeAccountId,
+    defaultAccountId,
+  };
+  return {
+    ok: true,
+    value: withActivity(
+      next,
+      activity(
+        "account-deleted",
+        activeAccountId,
+        `Deleted account ${account.name} — removed it from LeadHunter only`,
+        `act-del-acc-${accountId}-${now}`,
+        now,
+      ),
+    ),
+  };
+}
+
 /* ---------------- Sources ---------------- */
 
 export interface AddSourceInput {
