@@ -1,4 +1,5 @@
-"""Friend requests by themselves: send one to each contacted client, accept theirs.
+"""Friend requests by themselves: hunted clients FIRST (before any outreach,
+via outreach_orchestrator), then each contacted client; accept theirs.
 
 Safety: one request at a time with minutes in between, the same daily cap as the
 manual button, each person is tried only once by itself, a security check or
@@ -58,31 +59,74 @@ def _contacted() -> list[dict]:
     return rows[::-1]
 
 
+def _person_handled_elsewhere(row: dict) -> bool:
+    """The same person already friended/tried under another thread/account:
+    never send them a second request from a different account."""
+    pid = person_id(row.get("profile_url") or "")
+    if not pid:
+        return False
+    for other in db.list_chat_threads():
+        if other["id"] == row["id"] or person_id(other.get("profile_url") or "") != pid:
+            continue
+        if friend_request.status_of(other["id"]) or db.get_setting(f"friendAuto.tried:{other['id']}", ""):
+            return True
+    return False
+
+
+def _eligible(row: dict) -> bool:
+    tid = row["id"]
+    if friend_request.status_of(tid) or db.get_setting(f"friendAuto.tried:{tid}", ""):
+        return False  # already sent / pending / friends / blocked / unavailable / tried
+    if _person_handled_elsewhere(row):
+        return False
+    return friend_request.sent_today(row.get("account_id") or "") < friend_request.DAILY_CAP
+
+
 def next_to_send() -> dict | None:
-    for row in _contacted():
-        tid = row["id"]
-        if friend_request.status_of(tid) or db.get_setting(f"friendAuto.tried:{tid}", ""):
+    # Hunted clients first: their friend request must go before outreach.
+    try:
+        import outreach_orchestrator
+
+        hunted = outreach_orchestrator.pending_friend_clients()
+    except Exception:  # noqa: BLE001 - legacy contacted flow must keep working
+        hunted = []
+    seen = set()
+    for row in [*hunted, *_contacted()]:
+        if row["id"] in seen:
             continue
-        if friend_request.sent_today(row.get("account_id") or "") >= friend_request.DAILY_CAP:
-            continue
-        return row
+        seen.add(row["id"])
+        if _eligible(row):
+            return row
     return None
 
 
 def send_one(worker, page, row: dict, note=None) -> str:
     note = note or (lambda m: None)
     tid, acct = row["id"], row.get("account_id") or ""
+    known = friend_request.status_of(tid)
+    if known:
+        return known  # sent/pending, friends, blocked or unavailable: skip
+    if friend_request.sent_today(acct) >= friend_request.DAILY_CAP:
+        return "capped"  # not tried: tomorrow it may go
     db.set_setting(f"friendAuto.tried:{tid}", "1")  # first: a crash must not repeat it
     ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
     state, detail = friend_request.press_add_friend(worker, page, row["profile_url"], ctx)
     friend_request.record(tid, acct, state, detail)
+    try:
+        import outreach_orchestrator
+
+        outreach_orchestrator.record_friend_result(tid, state, detail, acct)
+    except Exception:  # noqa: BLE001
+        pass
     note(f"auto friend request {row.get('profile_name') or ''}: {state} - {detail}")
-    if state == "failed":
+    if state == "blocked" or (state == "failed" and "block" in detail.lower()):
+        pause(24)
+        db.set_setting("friendAuto.fails", "0")
+    elif state == "unavailable":
+        db.set_setting("friendAuto.fails", "0")  # their profile, not our failure
+    elif state == "failed":
         fails = int(db.get_setting("friendAuto.fails", "0") or 0) + 1
-        if "block" in detail.lower():
-            pause(24)
-            fails = 0
-        elif fails >= FAILS_BEFORE_PAUSE:
+        if fails >= FAILS_BEFORE_PAUSE:
             pause(6)
             fails = 0
         db.set_setting("friendAuto.fails", str(fails))
@@ -183,6 +227,12 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
         page.wait_for_timeout(random.randint(3000, 6000))
         accepted += 1
         db.set_setting(f"friend:{chat['id']}", "friends")
+        try:
+            import outreach_orchestrator
+
+            outreach_orchestrator.record_friend_result(chat["id"], "friends", "Their friend request was accepted.", account_id)
+        except Exception:  # noqa: BLE001
+            pass
         db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.")
         note(f"accepted the friend request of {chat.get('profile_name') or ''}")
     if accepted:
@@ -191,7 +241,14 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
 
 
 def accounts() -> list[str]:
-    return sorted({r.get("account_id") or "" for r in _contacted()})
+    accts = {r.get("account_id") or "" for r in _contacted()}
+    try:
+        import outreach_orchestrator
+
+        accts |= {r.get("account_id") or "" for r in outreach_orchestrator.pending_friend_clients()}
+    except Exception:  # noqa: BLE001
+        pass
+    return sorted(accts)
 
 
 def run_loop(run_on_account, stopped, note, wait=time.sleep) -> None:

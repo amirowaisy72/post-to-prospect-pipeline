@@ -75,7 +75,7 @@ describe("Inbox: Problem chats (Round 3)", () => {
           return json({ ok: true, queued: 1, detail: "ok", threadUrl: "https://www.facebook.com/messages/t/5" });
         }
         if (u.includes("/comment/eligibility")) return json({ items: [{ threadId: "t-prob", joined: false }] });
-        if (u.endsWith("/health")) return json({ chat: { watching: true, threads: 1 } });
+        if (u.includes("/health")) return json({ chat: { watching: true, threads: 1 } });
         if (u.includes("/chat/threads"))
           return json({
             watching: true,

@@ -83,8 +83,8 @@ describe("Inbox: instructions + Completed", () => {
           calls.push({ url: u, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
           return json({ ok: true, watching: true, threads: 1, status: "completed" });
         }
-        if (u.endsWith("/health")) return json({ chat: { watching: true, threads: 3 } });
-        if (u.endsWith("/chat/threads")) return json({ threads: [], watching: true });
+        if (u.includes("/health")) return json({ chat: { watching: true, threads: 3 } });
+        if (u.includes("/chat/threads")) return json({ threads: [], watching: true });
         throw new TypeError("not faked");
       }),
     );

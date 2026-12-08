@@ -752,6 +752,7 @@ class TestChatEndpoints:
 
     def test_start_happy_path_sends_via_endpoint(self, monkeypatch):
         client, main = self._client()
+        _seed_thread()  # legacy already-active chat: direct owner send, not re-gated
         page = _FakeChatPage(message_button_url=THREAD_URL)
         monkeypatch.setattr(main, "BROWSER", _FakeBrowserManager(page))
         r = client.post("/chat/start", json=self._start_body())
@@ -771,6 +772,7 @@ class TestChatEndpoints:
 
     def test_start_records_send_stages_in_order(self, monkeypatch):
         client, main = self._client()
+        _seed_thread()  # legacy already-active chat: direct owner send, not re-gated
         page = _FakeChatPage(message_button_url=THREAD_URL)
         monkeypatch.setattr(main, "BROWSER", _FakeBrowserManager(page))
         r = client.post("/chat/start", json=self._start_body())
@@ -795,6 +797,7 @@ class TestChatEndpoints:
 
     def test_start_cap_failure_reports_failed_stage(self, monkeypatch):
         client, main = self._client()
+        _seed_thread()  # legacy already-active chat: direct owner send, not re-gated
         page = _FakeChatPage(message_button_url=THREAD_URL)
         monkeypatch.setattr(main, "BROWSER", _FakeBrowserManager(page))
         r = client.post("/chat/start", json=self._start_body(dailyCap=0))
@@ -811,6 +814,7 @@ class TestChatEndpoints:
 
     def test_start_409_while_another_start_runs(self, monkeypatch):
         client, main = self._client()
+        _seed_thread()  # legacy already-active chat (direct send path)
         monkeypatch.setattr(main, "_chat_start_busy", True)
         r = client.post("/chat/start", json=self._start_body())
         assert r.status_code == 409

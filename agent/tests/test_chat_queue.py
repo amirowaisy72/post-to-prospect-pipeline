@@ -251,7 +251,12 @@ class TestBatchEndpoint:
         body = r.json()
         assert body["queued"] == 1
         assert {x["threadId"] for x in body["rejected"]} == {"thread-2", "thread-3"}
-        assert chat.start_queue_size() == 1
+        # Friend-first: the intended contact is durably queued in
+        # outreach, not yet in the Messenger send queue.
+        import outreach_orchestrator
+
+        assert chat.start_queue_size() == 0
+        assert outreach_orchestrator.status("thread-1")["pending_payload"]["firstMessage"]
 
     def test_already_started_chat_is_not_queued_again(self, monkeypatch):
         c, _ = self._client(monkeypatch)

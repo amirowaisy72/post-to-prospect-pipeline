@@ -82,36 +82,77 @@ const AGENTS_VIEW = {
   })),
 };
 
-function fetchMock() {
+function fetchMock(opts?: {
+  central?: Record<string, unknown>;
+  orchestration?: unknown;
+  agents?: unknown;
+  controlRuns?: Record<string, unknown>;
+}) {
+  let centralState: Record<string, unknown> = opts?.central ?? {};
   return vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url);
     const method = init?.method ?? "GET";
-    if (path.endsWith("/health")) return jsonResponse({ chat: { watching: true, threads: 0 } });
-    if (path.endsWith("/chat/threads")) return jsonResponse({ watching: true, threads: [] });
-    if (path.endsWith("/agent/agents")) return jsonResponse(AGENTS_VIEW);
-    if (path.endsWith("/agent/central") && method === "GET") return jsonResponse({});
+    if (path.includes("/health")) return jsonResponse({ chat: { watching: true, threads: 0 } });
+    if (path.includes("/chat/threads")) return jsonResponse({ watching: true, threads: [] });
+    if (path.endsWith("/agent/agents")) return jsonResponse(opts?.agents ?? AGENTS_VIEW);
+    if (path.endsWith("/agent/orchestration") && method === "GET") {
+      return opts?.orchestration
+        ? jsonResponse(opts.orchestration)
+        : jsonResponse({ detail: "not found" }, 404);
+    }
+    if (path.endsWith("/chat/friend-settings")) {
+      return jsonResponse({ send: true, accept: false });
+    }
+    if (path.endsWith("/telegram/config")) {
+      return jsonResponse({ hasToken: true, tokenMasked: "…1234", chatId: "-1001", enabled: true });
+    }
+    if (path.endsWith("/agent/central") && method === "GET") return jsonResponse(centralState);
+    if (/\/agent\/central\/(pause|resume|stop)-all$/.test(path) && method === "POST") {
+      return jsonResponse(centralState);
+    }
+    const control = path.match(/\/agent\/central\/(sourcing|scraping|hunting)\/(pause|resume|stop|restart)$/);
+    if (control && method === "POST") {
+      const run = opts?.controlRuns?.[control[2]!];
+      if (!run) return jsonResponse({ detail: "not found" }, 404);
+      centralState = { ...centralState, [control[1]!]: run };
+      return jsonResponse(run, 202);
+    }
     if (path.includes("/agent/central/") && method === "POST") {
-      const kind = path.split("/").pop();
-      return jsonResponse(
-        {
-          id: `run-${kind}`,
-          kind,
-          running: true,
-          startedAt: "2026-12-08T00:00:00.000Z",
-          finishedAt: null,
-          accounts: ["acc-1", "acc-2"].map((accountId) => ({
-            accountId,
-            status: "queued",
-            detail: "",
-            jobId: null,
-            runId: null,
-          })),
-        },
-        202,
-      );
+      const kind = path.split("/").pop()!;
+      const run = {
+        id: `run-${kind}`,
+        kind,
+        running: true,
+        startedAt: "2026-12-08T00:00:00.000Z",
+        finishedAt: null,
+        accounts: ["acc-1", "acc-2"].map((accountId) => ({
+          accountId,
+          status: "queued",
+          detail: "",
+          jobId: null,
+          runId: null,
+        })),
+      };
+      centralState = { ...centralState, [kind]: run };
+      return jsonResponse(run, 202);
     }
     return jsonResponse({}, 404);
   });
+}
+
+function sourcingRun(overrides: Record<string, unknown>) {
+  return {
+    id: "run-sourcing",
+    kind: "sourcing",
+    running: true,
+    startedAt: "2026-12-08T00:00:00.000Z",
+    finishedAt: null,
+    accounts: [
+      { accountId: "acc-1", status: "running", detail: "", jobId: null, runId: null, queuePosition: 1 },
+      { accountId: "acc-2", status: "queued", detail: "", jobId: null, runId: null, queuePosition: 2 },
+    ],
+    ...overrides,
+  };
 }
 
 describe("Working as all dashboard", () => {
@@ -130,8 +171,18 @@ describe("Working as all dashboard", () => {
     await renderAt("/all-accounts");
 
     expect(await screen.findByRole("heading", { name: "Working as all" })).toBeInTheDocument();
-    expect(await screen.findByText("BT1 · Jerrell Corkery")).toBeInTheDocument();
-    expect(await screen.findByText("BT2 · Second Person")).toBeInTheDocument();
+    expect((await screen.findAllByText("BT1 · Jerrell Corkery")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("BT2 · Second Person")).length).toBeGreaterThan(0);
+    // Daily/outreach status is shown gracefully when the agent does
+    // not report it yet, with the global settings as fallback.
+    expect(screen.getByText("Daily posts, stories and outreach")).toBeInTheDocument();
+    expect(screen.getAllByText("Not reported yet").length).toBeGreaterThan(0);
+    expect(
+      await screen.findByText("Friend requests (all accounts): sending On, accepting Off."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Telegram report (all accounts): On, configured."),
+    ).toBeInTheDocument();
     expect(screen.getByLabelText("Category / topic")).toBeInTheDocument();
     expect(screen.getByLabelText("Country (optional)")).toBeInTheDocument();
     expect(screen.getByLabelText("Posts per source")).toBeInTheDocument();
@@ -173,11 +224,160 @@ describe("Working as all dashboard", () => {
       for (const [, init] of centralCalls) {
         const body = JSON.parse(String((init as RequestInit).body));
         expect(body.accountIds).toEqual(["acc-1", "acc-2"]);
+        // Natural rotation actually requested for sourcing,
+        // scraping and hunting, paced (no tight loop).
+        expect(body.mode).toBe("natural");
+        expect(body.natural).toBe(true);
+        expect(body.continuous).toBe(true);
+        expect(body.intervalSeconds).toBeGreaterThanOrEqual(1800);
+        expect(body.dailyCap).toBe(6);
       }
       const sourcingBody = JSON.parse(String((centralCalls[0]![1] as RequestInit).body));
       expect(sourcingBody.keyword).toBe("stock market Pakistan");
       expect(sourcingBody.type).toBe("group");
       expect(sourcingBody.maxNew).toBe(5);
     });
+  });
+
+  it("shows Pause/Stop while sourcing waits for BitBrowser, then pause, resume, stop and clean restart", async () => {
+    const waiting = sourcingRun({
+      currentAccountId: "acc-1",
+      nextAccountId: "acc-2",
+      accounts: [
+        {
+          accountId: "acc-1",
+          // An older agent labels a BitBrowser reachability wait as
+          // failed; the UI must show it as waiting/retrying instead.
+          status: "failed",
+          detail: "BitBrowser unreachable, will retry",
+          jobId: null,
+          runId: null,
+          queuePosition: 1,
+          attempt: 2,
+          retryAt: "2026-12-08T01:00:00.000Z",
+        },
+        { accountId: "acc-2", status: "queued", detail: "", jobId: null, runId: null, queuePosition: 2 },
+      ],
+    });
+    const fetch = fetchMock({
+      central: { sourcing: waiting },
+      controlRuns: {
+        pause: sourcingRun({ status: "paused", paused: true, running: false }),
+        resume: sourcingRun({ status: "running" }),
+        stop: sourcingRun({
+          status: "stopped",
+          running: false,
+          finishedAt: "2026-12-08T02:00:00.000Z",
+          accounts: [
+            { accountId: "acc-1", status: "stopped", detail: "", jobId: null, runId: null },
+            { accountId: "acc-2", status: "stopped", detail: "", jobId: null, runId: null },
+          ],
+        }),
+        restart: sourcingRun({ status: "queued" }),
+      },
+    });
+    vi.stubGlobal("fetch", fetch);
+    await renderAt("/all-accounts");
+
+    // Overall + per-account waiting/retry status, not "Failed".
+    expect((await screen.findAllByText("Retrying BitBrowser connection")).length).toBe(2);
+    expect(screen.queryByText("Failed")).not.toBeInTheDocument();
+    expect(screen.getByText(/Waiting for BitBrowser to become reachable/)).toBeInTheDocument();
+    expect(screen.getByText(/Current account: BT1/)).toBeInTheDocument();
+    expect(screen.getByText(/Attempt 2/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sourcing in progress" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Pause all" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop all" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause sourcing" }));
+    expect(await screen.findByRole("button", { name: "Resume sourcing" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop sourcing" })).toBeInTheDocument();
+    expect(screen.getAllByText("Paused").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume sourcing" }));
+    expect(await screen.findByRole("button", { name: "Pause sourcing" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop sourcing" }));
+    expect(await screen.findByRole("button", { name: "Restart sourcing" })).toBeInTheDocument();
+    expect(screen.getByText(/Restart starts again cleanly/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restart sourcing" }));
+    expect(await screen.findByRole("button", { name: "Pause sourcing" })).toBeInTheDocument();
+
+    const controlCalls = fetch.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => /\/agent\/central\/sourcing\/(pause|resume|stop|restart)$/.test(url));
+    expect(controlCalls.map((url) => url.split("/").pop())).toEqual([
+      "pause",
+      "resume",
+      "stop",
+      "restart",
+    ]);
+  });
+
+  it("shows daily unique post/story and outreach status per account when reported", async () => {
+    const now = new Date().toISOString();
+    const agents = {
+      ...AGENTS_VIEW,
+      agents: AGENTS_VIEW.agents.map((a) =>
+        a.accountId === "acc-2"
+          ? {
+              ...a,
+              stableMode: {
+                accountId: "acc-2",
+                enabled: true,
+                topic: "stock market",
+                state: "scheduled",
+                nextPostAt: null,
+                nextStoryAt: new Date(Date.now() + 3600_000).toISOString(),
+                nextDueAt: null,
+                pausedUntil: null,
+                lastError: "",
+                lastPostAt: now,
+                lastStoryAt: null,
+                fails: 0,
+              },
+            }
+          : a,
+      ),
+    };
+    vi.stubGlobal(
+      "fetch",
+      fetchMock({
+        agents,
+        orchestration: {
+          updatedAt: now,
+          accounts: [
+            {
+              accountId: "acc-1",
+              daily: {
+                date: now.slice(0, 10),
+                post: { status: "done", at: now, unique: true },
+                story: { status: "scheduled", at: now, unique: true },
+              },
+              outreach: {
+                strategy: "Comment first, then message",
+                friendRequests: { state: "running", sentToday: 3, cap: 20, queued: 1 },
+                priorityReplies: { state: "waiting", queued: 2 },
+                telegramReport: { enabled: true, lastSentAt: now },
+              },
+            },
+          ],
+        },
+      }),
+    );
+    await renderAt("/all-accounts");
+
+    expect(await screen.findByText(/Done · unique today/)).toBeInTheDocument();
+    expect(screen.getByText(/Scheduled · unique today/)).toBeInTheDocument();
+    expect(screen.getByText("Comment first, then message")).toBeInTheDocument();
+    expect(screen.getByText(/3 of 20 sent today/)).toBeInTheDocument();
+    expect(screen.getByText(/2 queued/)).toBeInTheDocument();
+    expect(screen.getByText(/On · Last sent/)).toBeInTheDocument();
+    // Second account: daily status derived from stable mode, the
+    // rest honestly not reported yet.
+    expect(screen.getByText(/Done today/)).toBeInTheDocument();
+    expect(screen.getByText(/Not yet today/)).toBeInTheDocument();
+    expect(screen.getAllByText("Not reported yet").length).toBeGreaterThan(0);
   });
 });

@@ -108,7 +108,7 @@ describe("Chatting is stopped", () => {
           acceptedWatches += 1;
           return json({ watching: true, threads: 1 });
         }
-        if (u.endsWith("/health")) return json({ chat: { watching: false, threads: 0 } });
+        if (u.includes("/health")) return json({ chat: { watching: false, threads: 0 } });
         if (u.includes("/chat/threads")) return json({ threads: [], watching: false, stopped });
         if (u.includes("/comment/links")) return json({ links: [{ key: "lead:lead-1", commentUrl: LINK, commentId: "71" }] });
         if (u.includes("/chat/limits")) return json({ paused: false, until: null, reason: "", queued: 0, newChatsToday: 0, commentsToday: 0 });

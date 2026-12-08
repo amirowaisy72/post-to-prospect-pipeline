@@ -59,6 +59,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -76,6 +78,7 @@ __all__ = [
     "get_backend",
     "get_client",
     "get_profiles",
+    "preflight",
     "profile_id_for",
     "set_api_key",
     "set_api_url",
@@ -95,9 +98,17 @@ BACKEND_BITBROWSER = "bitbrowser"
 # another account's profile — sequential, never parallel.
 MAX_OPEN_PROFILES = 1
 
-# Local-API request timeout (seconds). The API is localhost, so
-# anything slower than this means BitBrowser is not answering.
+# Local-API request timeout (seconds) for quick calls. Opening a
+# profile is different: BitBrowser launches a whole browser and,
+# with queue=true, may wait behind another profile that is opening
+# at the same time (central all-accounts sourcing). The old single
+# 10 s timeout made the first account fail with a timeout while the
+# second one started fine, so /browser/open gets a long timeout
+# plus transient retries with backoff.
 _REQUEST_TIMEOUT = 10.0
+_OPEN_TIMEOUT = 90.0
+_OPEN_ATTEMPTS = 3
+_OPEN_RETRY_DELAY = 5.0
 
 # Settings keys (agent settings table, see db.py).
 _SETTING_BACKEND = "browser.backend"
@@ -108,7 +119,15 @@ _SETTING_PROFILES = "bitbrowser.profiles"
 
 class BitBrowserError(RuntimeError):
     """A BitBrowser Local API call failed — message is plain text
-    for the owner (what happened + what to do about it)."""
+    for the owner (what happened + what to do about it).
+
+    ``transient`` marks timeouts / unreachable-API failures that are
+    worth waiting and retrying (central sourcing does exactly that
+    instead of failing the account immediately)."""
+
+    def __init__(self, message: str, transient: bool = False):
+        super().__init__(message)
+        self.transient = bool(transient)
 
 
 def _not_running_hint(api_url: str) -> str:
@@ -131,7 +150,8 @@ class BitBrowserClient:
     def __init__(self, api_url: str = DEFAULT_API_URL,
                  opener: Callable[..., Any] | None = None,
                  timeout: float = _REQUEST_TIMEOUT,
-                 api_key: str | None = None) -> None:
+                 api_key: str | None = None,
+                 sleep=None) -> None:
         self.api_url = (api_url or DEFAULT_API_URL).rstrip("/")
         self._opener = opener or urllib.request.urlopen
         self._timeout = timeout
@@ -139,9 +159,11 @@ class BitBrowserClient:
         # Control" is on (BitBrowser 7.1.5+): every call carries it
         # as an x-api-key header. Never logged or returned anywhere.
         self.api_key = (api_key or "").strip()
+        self._sleep = sleep or time.sleep
 
     # ------------------------------------------------------------------
-    def _post(self, path: str, payload: dict) -> Any:
+    def _post(self, path: str, payload: dict,
+              timeout: float | None = None) -> Any:
         """POST one envelope call; return its ``data`` (or None for
         empty-body success, e.g. /health). Raises BitBrowserError
         with a plain message on any failure."""
@@ -156,13 +178,32 @@ class BitBrowserClient:
             method="POST",
         )
         try:
-            resp = self._opener(req, timeout=self._timeout)
+            resp = self._opener(
+                req, timeout=self._timeout if timeout is None else timeout)
             body = resp.read()
+        except (TimeoutError, socket.timeout) as exc:
+            raise BitBrowserError(
+                f"BitBrowser timed out on {path} — it may still be "
+                "opening a profile. Waiting and retrying usually "
+                "fixes this.",
+                transient=True,
+            ) from exc
         except urllib.error.URLError as exc:
-            raise BitBrowserError(_not_running_hint(self.api_url)) from exc
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, (TimeoutError, socket.timeout)) or \
+                    "timed out" in str(reason).lower():
+                raise BitBrowserError(
+                    f"BitBrowser timed out on {path} — it may still "
+                    "be opening a profile. Waiting and retrying "
+                    "usually fixes this.",
+                    transient=True,
+                ) from exc
+            raise BitBrowserError(
+                _not_running_hint(self.api_url), transient=True) from exc
         except Exception as exc:  # noqa: BLE001 - plain message up
             raise BitBrowserError(
-                f"Could not reach BitBrowser on {self.api_url}: {exc}"
+                f"Could not reach BitBrowser on {self.api_url}: {exc}",
+                transient=True,
             ) from exc
         if not body:
             return None  # /health answers with an empty body on success
@@ -185,14 +226,19 @@ class BitBrowserClient:
         return envelope.get("data")
 
     # ------------------------------------------------------------------
-    def health(self) -> bool:
+    def health(self, attempts: int = 1) -> bool:
         """True when the Local API answers. Never raises — a dead
-        API is a normal state (BitBrowser closed), not an error."""
-        try:
-            self._post("/health", {})
-            return True
-        except BitBrowserError:
-            return False
+        API is a normal state (BitBrowser closed), not an error.
+        ``attempts`` > 1 retries a transient miss with a short
+        pause (preflight before central sourcing)."""
+        for attempt in range(max(1, int(attempts))):
+            try:
+                self._post("/health", {}, timeout=5.0)
+                return True
+            except BitBrowserError:
+                if attempt + 1 < max(1, int(attempts)):
+                    self._sleep(2.0)
+        return False
 
     def list_profiles(self, page: int = 0, page_size: int = 100) -> list:
         """One page of profiles (``data.list``). ``page`` is
@@ -243,17 +289,36 @@ class BitBrowserClient:
             )
         return profile_id
 
-    def open_profile(self, profile_id: str, queue: bool = True) -> str:
+    def open_profile(self, profile_id: str, queue: bool = True,
+                     attempts: int = _OPEN_ATTEMPTS) -> str:
         """Open a profile; return its CDP WebSocket URL (``""`` when
         BitBrowser gave none — usually the profile is already open:
-        close it first, then open again)."""
+        close it first, then open again).
+
+        Uses the long open timeout and retries transient timeouts
+        with backoff: when several accounts start together,
+        BitBrowser queues the opens and the first one can take far
+        longer than a quick API call. A refusal (bad profile id,
+        auth) is not retried."""
         profile_id = (profile_id or "").strip()
         if not profile_id:
             raise ValueError("A BitBrowser profile id is needed to open it.")
-        data = self._post("/browser/open", {
-            "id": profile_id,
-            "queue": bool(queue),
-        })
+        last_error: BitBrowserError | None = None
+        for attempt in range(max(1, int(attempts))):
+            try:
+                data = self._post(
+                    "/browser/open",
+                    {"id": profile_id, "queue": bool(queue)},
+                    timeout=max(self._timeout, _OPEN_TIMEOUT),
+                )
+                break
+            except BitBrowserError as exc:
+                last_error = exc
+                if not exc.transient or attempt + 1 >= max(1, int(attempts)):
+                    raise
+                self._sleep(_OPEN_RETRY_DELAY * (attempt + 1))
+        else:  # pragma: no cover - loop always breaks or raises
+            raise last_error  # type: ignore[misc]
         ws = ""
         if isinstance(data, dict):
             ws = str(data.get("ws") or "").strip()
@@ -426,3 +491,37 @@ def get_client(api_url: str | None = None) -> BitBrowserClient:
     stored Local API token when one is set."""
     return BitBrowserClient(api_url or get_api_url(),
                             api_key=get_api_key())
+
+
+def preflight(account: str, client: BitBrowserClient | None = None) -> dict:
+    """Health gate before starting work for an account.
+
+    Chromium backend: always ok (nothing to preflight; the agent's
+    own profile launches locally). BitBrowser backend: the account
+    must be linked to a profile (not retryable — the owner must
+    link one) and the Local API must answer (retryable — BitBrowser
+    may still be starting or busy opening another profile).
+    Returns {"ok", "detail", "retryable"}."""
+    if get_backend() != BACKEND_BITBROWSER:
+        return {"ok": True, "detail": "", "retryable": False}
+    account = (account or "").strip()
+    if not profile_id_for(account):
+        return {
+            "ok": False,
+            "detail": (
+                "No BitBrowser profile is linked to this account. "
+                "Link one in Agent Control → BitBrowser first."
+            ),
+            "retryable": False,
+        }
+    client = client or get_client()
+    if not client.health(attempts=2):
+        return {
+            "ok": False,
+            "detail": (
+                "BitBrowser is not answering yet — waiting to retry. "
+                "Is BitBrowser open and signed in on this PC?"
+            ),
+            "retryable": True,
+        }
+    return {"ok": True, "detail": "", "retryable": False}

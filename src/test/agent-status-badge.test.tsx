@@ -1,0 +1,93 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { AgentStatusBadge } from "@/components/agent-status-badge";
+import { JobBanner } from "@/components/sourcing-shared";
+import type { AgentJob } from "@/lib/sourcing-client";
+
+vi.mock("@/lib/store", () => ({
+  useStore: () => ({
+    state: {
+      settings: { agentUrl: "http://127.0.0.1:8001" },
+      activeAccountId: "acc-2",
+    },
+  }),
+}));
+
+const json = (body: unknown) =>
+  new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+
+describe("agent status badge watcher accuracy", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("asks the active account's agent and shows watching", async () => {
+    const fetch = vi.fn(async (_url: string) =>
+      json({ state: "idle", detail: "", watching: true }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    render(<AgentStatusBadge />);
+    expect(await screen.findByText("Agent free · watching")).toBeTruthy();
+    expect(String(fetch.mock.calls[0]![0])).toContain(
+      "/agent/activity?accountId=acc-2",
+    );
+  });
+
+  it("Working as all uses the aggregate (no accountId)", async () => {
+    const fetch = vi.fn(async (_url: string) =>
+      json({ state: "idle", detail: "", watching: true, watchingAccounts: ["acc-2"] }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText("Agent free · watching")).toBeTruthy();
+    expect(String(fetch.mock.calls[0]![0])).toBe(
+      "http://127.0.0.1:8001/agent/activity",
+    );
+  });
+});
+
+describe("sourcing stop banner", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sends the job account with Stop and shows recovery text while stopping", async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) =>
+      json({ jobId: "job-1", status: "stop-requested" }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const job: AgentJob = {
+      id: "job-1",
+      kind: "collect",
+      sourceId: null,
+      postId: null,
+      accountId: "acc-2",
+      status: "running",
+      postsProcessed: 11,
+      newPosts: 1,
+      postsTotal: 0,
+      commentsDone: 0,
+      startedAt: null,
+      finishedAt: null,
+      error: null,
+      message: null,
+    };
+    const { rerender } = render(<JobBanner job={job} />);
+    fireEvent.click(screen.getByRole("button", { name: /Stop/ }));
+    await waitFor(() => expect(fetch).toHaveBeenCalled());
+    const body = JSON.parse(String(fetch.mock.calls[0]![1]?.body));
+    expect(body).toEqual({ jobId: "job-1", accountId: "acc-2" });
+    rerender(
+      <JobBanner
+        job={{
+          ...job,
+          status: "stop-requested",
+          message:
+            "Stop requested 45s ago — restart this account's agent from the Agents page.",
+        }}
+      />,
+    );
+    expect(screen.getByText(/restart this account's agent/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Stopping/ })).toBeTruthy();
+  });
+});

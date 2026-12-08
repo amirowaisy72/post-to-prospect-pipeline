@@ -8,6 +8,13 @@ written by the local Ollama model, inspired (never copied) by
 today's Google News headlines for the topic; when Ollama or the
 news feed is unavailable, evergreen templates keep it going.
 
+Picture-first shape (1.8.9): a stable post/story is ALWAYS an
+image card with the complete caption. There is no plain-text
+fallback — if the card cannot be rendered (or the caption would be
+incomplete/truncated), nothing is posted, the failure is recorded
+and the account retries later. The old text-only fallback is what
+produced truncated plain-text posts when rendering failed.
+
 Safety shape (mirrors friend_auto / the comment loop):
 - A stable_actions row is inserted as 'publishing' BEFORE the final
   Facebook click. A crash in between leaves a leftover row that
@@ -26,6 +33,7 @@ Safety shape (mirrors friend_auto / the comment loop):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -446,6 +454,20 @@ _EVERGREEN = (
     "A calm mind learns faster. Take a breath, then take the next small {topic} step.",
     "Good habits compound. One tiny {topic} habit, repeated daily, changes everything over a year.",
     "Share what you learn about {topic} — teaching is the fastest way to understand it deeply.",
+    "A small {topic} win counts. Notice it, write it down, and build on it tomorrow.",
+    "What part of {topic} felt easier this week than last week? That is real progress.",
+    "Try this today: spend ten focused minutes on {topic} with your phone in another room.",
+    "Mistakes in {topic} are information, not failure. What did your last one teach you?",
+    "You do not need a perfect plan for {topic}. You need a next step you will actually take.",
+    "Ask one good question about {topic} today. Good questions open doors that answers cannot.",
+    "Slow and steady works in {topic} too. One honest effort today beats a burst next month.",
+    "Celebrate the boring basics of {topic}. Basics done daily are what experts are made of.",
+    "If {topic} feels hard today, make the step smaller, not the goal. Small steps still move you.",
+    "Write one sentence about what you learned in {topic} today. Future you will be glad you did.",
+    "Patience is a skill in {topic}. Practice it on the days when progress feels invisible.",
+    "Compare yourself with yesterday, not with everyone else. That is the {topic} race that matters.",
+    "A clear desk and a clear mind help {topic} more than any shortcut ever will.",
+    "Teach a friend one tiny {topic} idea today. Explaining it will sharpen your own understanding.",
 )
 
 _ANGLES = (
@@ -457,15 +479,37 @@ _ANGLES = (
 )
 
 
+_DANGLING_ENDINGS = (
+    " and", " or", " but", " the", " a", " an", " to", " of", " in",
+    " on", " for", " with", " because", " so", " if", " when", ",",
+    ":", ";", "-", "—", "…", "...",
+)
+
+
+def is_complete_text(text: str) -> bool:
+    """A complete caption: ends a sentence, never trails off.
+    Model output cut at the token limit (the truncated plain-text
+    posts) ends mid-thought and is rejected, never posted."""
+    t = re.sub(r"\s+", " ", (text or "")).strip().strip('"').strip()
+    if len(t) < 12:
+        return False
+    if t[-1] not in ".!?":
+        return False
+    lowered = t.lower()
+    return not any(lowered.endswith(word) for word in _DANGLING_ENDINGS)
+
+
 def acceptable_text(text: str, previous: list[str] | None = None) -> tuple[bool, str]:
     """Stable-mode content gates: the comment gates (no links /
     phones / contacts / money, safety rules, dedup), adapted to a
-    post's length. Returns (ok, reason)."""
+    post's length, plus completeness. Returns (ok, reason)."""
     t = re.sub(r"\s+", " ", (text or "")).strip()
     if not t:
         return False, "empty"
     if len(t) > 600:
         return False, "too long"
+    if not is_complete_text(t):
+        return False, "incomplete or truncated"
     if comment_flow._LINK_RE.search(t):
         return False, "contains a link"
     if comment_flow._PHONE_RE.search(t) or comment_flow._CONTACT_RE.search(t):
@@ -493,17 +537,45 @@ def recent_texts(account_id: str, limit: int = 30) -> list[str]:
         return []
 
 
+def recent_texts_all(limit: int = 120) -> list[str]:
+    """Recent stable texts across ALL accounts. Different accounts
+    must not post the same words on the same day, so dedup checks
+    every account's recent posts, not only its own."""
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT text FROM stable_actions "
+                "WHERE state IN ('published','unconfirmed','publishing') "
+                "ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [r["text"] for r in rows if r["text"]]
+    except Exception:
+        return []
+
+
 def evergreen_text(topic: str, previous: list[str] | None = None,
-                   rng: random.Random | None = None) -> str:
-    rng = rng or random.Random()
+                   rng: random.Random | None = None,
+                   seed: str = "") -> str:
+    """An evergreen template that passes the gates against
+    ``previous`` (all accounts). ``seed`` (account + day + kind)
+    makes the choice deterministic per account/day, so accounts
+    naturally pick different templates. Raises when every template
+    is a near-duplicate — posting a repeat is never the fallback."""
     safe_topic = comment_flow.strip_contacts(topic or "").strip() or "learning"
     options = [t.format(topic=safe_topic) for t in _EVERGREEN]
+    if seed:
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        rng = random.Random(int(digest[:16], 16))
+    rng = rng or random.Random()
     rng.shuffle(options)
     for text in options:
         ok, _ = acceptable_text(text, previous)
         if ok:
             return text
-    return options[0]
+    raise ValueError(
+        "No fresh stable-mode text is available right now "
+        "(every template would repeat a recent post).")
 
 
 def build_prompt(topic: str, kind: str, headlines: list[str],
@@ -535,14 +607,19 @@ def build_prompt(topic: str, kind: str, headlines: list[str],
 
 def write_text(account_id: str, kind: str, topic: str,
                headlines: list[str] | None = None, generate=None,
-               rng: random.Random | None = None) -> str:
+               rng: random.Random | None = None,
+               now: datetime | None = None) -> str:
     """Post/story text: local Ollama (write model) with retries at
     varied angles; evergreen template when Ollama is unavailable or
     nothing acceptable comes back. NOTE: local_llm.generate is
     called directly — wrapping it in background_slot would deadlock
     (generate itself takes the one-request lock as a chat call)."""
     rng = rng or random.Random()
-    previous = recent_texts(account_id)
+    # Dedup against every account, not only this one: two accounts
+    # posting identical words on the same day is exactly what
+    # all-accounts stable mode must avoid.
+    previous = recent_texts_all()
+    seed = f"{account_id}|{_now_local(now).date().isoformat()}|{kind}|{topic}"
     generate = generate or local_llm.generate
     models = ai_roles.load(db)
     model, _note = ai_roles.write_model(
@@ -566,7 +643,7 @@ def write_text(account_id: str, kind: str, topic: str,
         if ok:
             return text
         tried.append(text)
-    return evergreen_text(topic, previous, rng)
+    return evergreen_text(topic, previous, rng, seed=seed)
 
 
 # ----------------------------------------------------------------------
@@ -627,9 +704,11 @@ def _load_font(size: int):
 
 def render_card(text: str, topic: str, kind: str, out_path: Path,
                 rng: random.Random | None = None) -> Path:
-    """Render a 1080x1080 (post) / 1080x1920 (story) quote/tip card.
-    Raises when Pillow is missing or rendering fails — the caller
-    then posts text-only."""
+    """Render a 1080x1080 (post) / 1080x1920 (story) quote/tip card
+    carrying the COMPLETE text. Raises when Pillow is missing,
+    rendering fails, or the text cannot fit without clipping —
+    the caller then posts nothing and retries later (never a
+    truncated card, never plain text)."""
     from PIL import Image, ImageDraw
 
     rng = rng or random.Random()
@@ -657,7 +736,7 @@ def render_card(text: str, topic: str, kind: str, out_path: Path,
     # Fit: shrink the font until the wrapped text fits the band.
     max_width = width - 2 * margin
     max_height = height - 2 * margin - 260
-    for size in (72, 64, 56, 48, 42, 36):
+    for size in (72, 64, 56, 48, 42, 36, 32, 28, 24):
         font = _load_font(size)
         words, lines, line = body.split(), [], ""
         for word in words:
@@ -670,8 +749,12 @@ def render_card(text: str, topic: str, kind: str, out_path: Path,
         if line:
             lines.append(line)
         line_height = int(size * 1.3)
-        if len(lines) * line_height <= max_height or size == 36:
+        if len(lines) * line_height <= max_height:
             break
+    else:
+        raise ValueError(
+            "The caption is too long to fit the image card without "
+            "clipping it.")
     total = len(lines) * line_height
     y = (height - total) // 2 + 40
     for line in lines:
@@ -689,12 +772,22 @@ def image_dir(account_id: str) -> Path:
 
 def make_image(account_id: str, kind: str, text: str, topic: str,
                rng: random.Random | None = None) -> str:
-    """Render + prune old cards. Returns the path, or "" when
-    rendering failed (text-only post)."""
+    """Render + prune old cards (two attempts). Returns the path,
+    or "" when rendering failed — the caller must then post
+    NOTHING and retry later; there is no text-only fallback."""
     folder = image_dir(account_id)
     out = folder / f"{kind}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.png"
+    for _attempt in range(2):
+        try:
+            render_card(text, topic, kind, out, rng)
+            break
+        except Exception:
+            continue
+    else:
+        return ""
     try:
-        render_card(text, topic, kind, out, rng)
+        if not out.exists() or out.stat().st_size <= 0:
+            return ""
     except Exception:
         return ""
     try:
@@ -747,9 +840,22 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
     now = _now_local(now)
     cfg = get_config(account_id)
     headlines = (fetch or fetch_headlines)(cfg["topic"])
-    text = write_text(account_id, kind, cfg["topic"], headlines,
-                      generate=generate, rng=rng)
+    try:
+        text = write_text(account_id, kind, cfg["topic"], headlines,
+                          generate=generate, rng=rng, now=now)
+    except Exception as exc:  # noqa: BLE001 - no fresh complete text
+        return _record_failure(
+            account_id, kind, "", "", str(exc), now, rng, note)
+    # Picture-first: no image card, no post. Ever. A rendering
+    # failure records the error and retries later instead of
+    # silently falling back to (possibly truncated) plain text.
     image_path = make_image(account_id, kind, text, cfg["topic"], rng)
+    if not image_path:
+        return _record_failure(
+            account_id, kind, text, "",
+            "The image card could not be made, so nothing was "
+            "posted. Stable mode will retry later.",
+            now, rng, note)
     action_id = _insert_action(account_id, kind, text, image_path, now)
 
     cfg = get_config(account_id)
@@ -796,12 +902,30 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
         note(f"stable mode: {kind} unconfirmed for {account_id}: {detail}")
         return "unconfirmed"
     _finish_action(action_id, "failed", detail, now)
+    return _failure_outcome(account_id, kind, detail, now, rng, note)
+
+
+def _record_failure(account_id, kind, text, image_path, detail,
+                    now, rng, note) -> str:
+    """Record a pre-publish failure (no fresh text / no image card)
+    and apply the normal backoff/pause rules. Nothing reached
+    Facebook, so a later retry today is safe and still capped."""
+    try:
+        action_id = _insert_action(account_id, kind, text, image_path, now)
+        _finish_action(action_id, "failed", detail, now)
+    except Exception:
+        pass
+    return _failure_outcome(account_id, kind, detail, now, rng, note)
+
+
+def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
     if any(w in detail.lower() for w in _BLOCK_WORDS):
         pause_account(account_id,
                       f"Facebook needs attention ({detail}). Stable mode "
                       "is paused for a day.", now=now)
         note(f"stable mode: paused for {account_id}: {detail}")
         return "paused"
+    cfg = get_config(account_id)
     cfg["fails"] = int(cfg.get("fails") or 0) + 1
     cfg["lastError"] = detail or "publishing failed"
     if cfg["fails"] >= FAILS_BEFORE_PAUSE:
@@ -855,16 +979,30 @@ def due_kind(cfg: dict, account_id: str, now: datetime) -> str | None:
 
 def tick(run_browser, busy=None, note=None, now: datetime | None = None,
          rng: random.Random | None = None, **publish_kwargs) -> str | None:
-    """One loop pass. ``busy()`` returns a plain reason string when
-    priority work is running/queued (sourcing, chat, assist, help,
-    owner stopped chatting) — stable mode then waits. Returns the
-    account serviced, or None."""
+    """One loop pass over every enabled account this process owns
+    (hub: hub account, sidecar: its own, Chromium: all of them
+    sequentially — together that is every available account).
+    ``busy()`` returns a plain reason string when priority work is
+    running/queued — stable mode then waits. Earliest-due account
+    first; one account's failure never blocks the others (up to a
+    few attempts per tick, one successful publish per tick for
+    pacing). Returns the account published for, or None."""
     note = note or (lambda m: None)
     rng = rng or random.Random()
     now = _now_local(now)
     owned = owned_accounts()
     candidates = [a for a in enabled_accounts()
                   if owned is None or a in owned]
+
+    def _due_sort(account_id):
+        cfg = get_config(account_id)
+        dues = [d for d in (_parse(cfg.get("nextPostAt")),
+                            _parse(cfg.get("nextStoryAt"))) if d]
+        return (min(dues) if dues else now, account_id)
+
+    candidates.sort(key=_due_sort)
+    attempts = 0
+    serviced = None
     for account_id in candidates:
         cfg = get_config(account_id)
         if _is_paused(cfg, now):
@@ -891,10 +1029,21 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
             note(f"stable mode: waiting for {account_id} ({reason})")
             continue
         save_config(account_id, cfg)
-        publish_one(account_id, kind, run_browser, note=note, now=now,
-                    rng=rng, **publish_kwargs)
-        return account_id  # one account per tick, sequentially
-    return None
+        attempts += 1
+        try:
+            outcome = publish_one(
+                account_id, kind, run_browser, note=note, now=now,
+                rng=rng, **publish_kwargs)
+        except Exception as exc:  # noqa: BLE001 - isolate the account
+            note(f"stable mode: {kind} failed for {account_id}: {exc}")
+            outcome = _record_failure(
+                account_id, kind, "", "", str(exc), now, rng, note)
+        if outcome == "published":
+            return account_id  # one publish per tick, for pacing
+        serviced = serviced or account_id
+        if attempts >= 3:
+            break  # remaining accounts wait for the next tick
+    return serviced
 
 
 def run_loop(run_browser, busy=None, note=None, wait=time.sleep) -> None:

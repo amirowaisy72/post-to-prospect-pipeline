@@ -85,8 +85,11 @@ export function jobProgress(job: AgentJob): string {
   return job.status === "queued" ? "" : posts + comments;
 }
 
-/** Banner for the running job, with a Stop button. Stop finishes
- * the post in progress first, then stops. */
+/** Banner for the running job, with a Stop button. Stop is routed
+ * to the agent that owns this job's account and interrupts at the
+ * next safe checkpoint (usually a few seconds); if a browser step
+ * cannot interrupt, the job message says so plainly with recovery
+ * guidance instead of sitting silently in "Stopping…". */
 export function JobBanner({ job }: { job: AgentJob | null }) {
   const { state } = useStore();
   const [busy, setBusy] = useState(false);
@@ -95,7 +98,7 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
   const queued = job.status === "queued";
   const onStop = async () => {
     setBusy(true);
-    const r = await stopJob(state.settings.agentUrl, job.id);
+    const r = await stopJob(state.settings.agentUrl, job.id, job.accountId);
     if (!r.ok) {
       toast.error(r.error);
       setBusy(false);
@@ -111,7 +114,9 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
         </span>
         {queued && <span className="text-muted-foreground">{tr("· waiting in the queue")}</span>}
         {stopping && !queued && (
-          <span className="text-amber-600">{tr("· will stop after the current post finishes…")}</span>
+          <span className="text-amber-600">
+            {job.message ? `· ${job.message}` : tr("· stopping at the next safe point…")}
+          </span>
         )}
       </div>
       <Button variant="outline" size="sm" disabled={stopping} onClick={onStop}>
