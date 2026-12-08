@@ -71,6 +71,8 @@ __all__ = [
     "delete_reply",
     "reset_drafting",
     "purge_finished_replies",
+    "delete_account_data",
+    "account_thread_ids",
 ]
 
 _DEFAULT_PATH = Path(__file__).resolve().parent / "leadhunter.db"
@@ -273,6 +275,24 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+-- Stable mode (agent/stable_mode.py): one row per post/story the
+-- agent itself published for an account. A row is inserted as
+-- 'publishing' BEFORE the final Facebook click, so a crash in
+-- between can never cause a silent re-post: on startup a leftover
+-- 'publishing' row becomes 'unconfirmed' and the account pauses.
+CREATE TABLE IF NOT EXISTS stable_actions (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'post',   -- post | story
+    text TEXT NOT NULL DEFAULT '',
+    image_path TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'publishing',  -- publishing | published | failed | unconfirmed
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    published_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_stable_actions_account
+    ON stable_actions (account_id, created_at);
 """
 
 
@@ -1406,3 +1426,257 @@ def list_jobs(limit=50):
             "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [_decode_verification(dict(r)) for r in rows]
+
+
+# ----------------------------------------------------------------------
+# Delete one account (Manage accounts -> Delete)
+# ----------------------------------------------------------------------
+def _table_exists(conn, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?",
+        (name,),
+    ).fetchone() is not None
+
+
+def _ids(conn, sql: str, params=()) -> list:
+    return [r[0] for r in conn.execute(sql, params).fetchall() if r[0]]
+
+
+def _delete_in(conn, table: str, column: str, ids) -> int:
+    """Delete rows of ``table`` whose ``column`` is in ``ids`` (chunked).
+    Missing table / empty ids delete nothing. Returns rows removed."""
+    ids = [i for i in dict.fromkeys(ids or []) if i]
+    if not ids or not _table_exists(conn, table):
+        return 0
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        return 0
+    removed = 0
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE {column} IN ({','.join('?' * len(chunk))})",
+            chunk,
+        )
+        removed += max(0, cur.rowcount or 0)
+    return removed
+
+
+def _owned_ids(conn, account_id: str) -> dict:
+    """Every row id that belongs to one account, gathered BEFORE any
+    delete runs (child ids are found through their parents)."""
+    source_ids = _ids(
+        conn, "SELECT id FROM sources WHERE joined_by_account_id=?", (account_id,))
+    post_ids = _ids(
+        conn,
+        "SELECT id FROM posts WHERE account_id=? "
+        + (f"OR source_id IN ({','.join('?' * len(source_ids))})" if source_ids else ""),
+        (account_id, *source_ids),
+    )
+    comment_ids = []
+    if post_ids:
+        for start in range(0, len(post_ids), 400):
+            chunk = post_ids[start:start + 400]
+            comment_ids += _ids(
+                conn,
+                f"SELECT id FROM comments WHERE post_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+    reply_ids = []
+    if comment_ids:
+        for start in range(0, len(comment_ids), 400):
+            chunk = comment_ids[start:start + 400]
+            reply_ids += _ids(
+                conn,
+                f"SELECT id FROM replies WHERE comment_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+    member_ids = _ids(
+        conn, "SELECT id FROM source_members WHERE account_id=?", (account_id,))
+    if source_ids:
+        member_ids += _ids(
+            conn,
+            f"SELECT id FROM source_members WHERE source_id IN ({','.join('?' * len(source_ids))})",
+            source_ids,
+        )
+    thread_ids = _ids(
+        conn, "SELECT id FROM chat_threads WHERE account_id=?", (account_id,))
+    thread_ids += _ids(
+        conn, "SELECT thread_id FROM comment_actions WHERE account_id=?", (account_id,))
+    # A queued first message whose thread row is already gone still
+    # names its account in the payload — it belongs to the account too.
+    if _table_exists(conn, "send_queue"):
+        for row in conn.execute("SELECT thread_id, payload FROM send_queue").fetchall():
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except Exception:
+                payload = {}
+            if isinstance(payload, dict) and str(payload.get("accountId") or "") == account_id:
+                thread_ids.append(row["thread_id"])
+    message_ids = []
+    uniq_threads = list(dict.fromkeys(t for t in thread_ids if t))
+    if uniq_threads:
+        for start in range(0, len(uniq_threads), 400):
+            chunk = uniq_threads[start:start + 400]
+            message_ids += _ids(
+                conn,
+                f"SELECT id FROM chat_messages WHERE thread_id IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+    return {
+        "sources": list(dict.fromkeys(source_ids)),
+        "posts": list(dict.fromkeys(post_ids)),
+        "comments": list(dict.fromkeys(comment_ids)),
+        "replies": list(dict.fromkeys(reply_ids)),
+        "members": list(dict.fromkeys(member_ids)),
+        "threads": uniq_threads,
+        "messages": list(dict.fromkeys(message_ids)),
+    }
+
+
+def account_thread_ids(account_id: str) -> list:
+    """Chat thread ids owned by one account (for stopping its sends)."""
+    account_id = (account_id or "").strip()
+    if not account_id:
+        return []
+    with _connect() as conn:
+        return _owned_ids(conn, account_id)["threads"]
+
+
+def delete_account_data(account_id: str) -> dict:
+    """Remove EVERYTHING the agent stored for one account, in one
+    transaction, child rows first. Idempotent: deleting an account
+    the agent never knew (or already deleted) removes nothing and
+    still succeeds. Other accounts and shared tables are untouched;
+    the BitBrowser profile and the Facebook account themselves are
+    never touched — only the mapping entry goes (handled by the
+    caller in the same spirit: settings 'bitbrowser.profiles').
+
+    Returns a {table: rows removed} count dict."""
+    account_id = (account_id or "").strip()
+    counts: dict = {}
+    if not account_id:
+        return counts
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            owned = _owned_ids(conn, account_id)
+            sources, posts = owned["sources"], owned["posts"]
+            comments, replies = owned["comments"], owned["replies"]
+            members, threads, messages = owned["members"], owned["threads"], owned["messages"]
+
+            def drop(table, column, ids):
+                n = _delete_in(conn, table, column, ids)
+                if n:
+                    counts[table] = counts.get(table, 0) + n
+
+            def drop_where(table, where, params):
+                if not _table_exists(conn, table):
+                    return
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                column = where.split("=")[0].strip()
+                if column not in cols:
+                    return
+                cur = conn.execute(f"DELETE FROM {table} WHERE {where}", params)
+                n = max(0, cur.rowcount or 0)
+                if n:
+                    counts[table] = counts.get(table, 0) + n
+
+            # Analysis index rows for the owned items / sources first
+            # (they point at posts/comments/replies/members + sources).
+            if _table_exists(conn, "ix_items"):
+                for kind, ids in (("post", posts), ("comment", comments),
+                                  ("reply", replies), ("member", members)):
+                    for start in range(0, len(ids), 400):
+                        chunk = ids[start:start + 400]
+                        if not chunk:
+                            continue
+                        cur = conn.execute(
+                            "DELETE FROM ix_items WHERE kind=? AND item_id IN "
+                            f"({','.join('?' * len(chunk))})",
+                            (kind, *chunk),
+                        )
+                        if cur.rowcount:
+                            counts["ix_items"] = counts.get("ix_items", 0) + cur.rowcount
+                drop("ix_items", "source_id", sources)
+            drop("ix_scope", "source_id", sources)
+
+            # Chat children, then the threads themselves.
+            drop("chat_messages", "thread_id", threads)
+            drop("chat_events", "thread_id", threads)
+            drop("chat_reply_queue", "thread_id", threads)
+            drop("removed_messages", "thread_id", threads)
+            drop("send_queue", "thread_id", threads)
+            drop("follow_ups", "thread_id", threads)
+            drop("comment_actions", "thread_id", threads)
+            drop_where("comment_actions", "account_id=?", (account_id,))
+            drop("message_origin", "message_id", messages)
+            drop("chat_threads", "id", threads)
+            drop_where("chat_threads", "account_id=?", (account_id,))
+
+            # Scraped data, children first.
+            drop("replies", "id", replies)
+            drop("replies", "comment_id", comments)
+            drop("comments", "id", comments)
+            drop("comments", "post_id", posts)
+            drop("source_members", "id", members)
+            drop_where("source_members", "account_id=?", (account_id,))
+            drop("source_members", "source_id", sources)
+            drop("posts", "id", posts)
+            drop_where("posts", "account_id=?", (account_id,))
+            drop("posts", "source_id", sources)
+
+            # Jobs of the account / its sources / its posts.
+            drop_where("jobs", "account_id=?", (account_id,))
+            drop("jobs", "source_id", sources)
+            drop("jobs", "post_id", posts)
+            drop("sources", "id", sources)
+            drop_where("sources", "joined_by_account_id=?", (account_id,))
+
+            # Analysis + audit rows owned by the account.
+            drop_where("analysis_runs", "account_id=?", (account_id,))
+            drop_where("analysis_training", "account_id=?", (account_id,))
+            drop_where("analysis_feedback", "account_id=?", (account_id,))
+            drop_where("lead_audit", "account_id=?", (account_id,))
+            drop_where("stable_actions", "account_id=?", (account_id,))
+
+            # Per-account / per-thread settings: stable mode config,
+            # friend state, telegram report marks, accept counters.
+            setting_keys = [f"stableMode:{account_id}"]
+            for tid in threads:
+                setting_keys += [f"friend:{tid}", f"friendAuto.tried:{tid}",
+                                 f"tg_report:{tid}"]
+            # friendAccepts:<account>:<date> — match by prefix, but
+            # never another account whose id merely starts with ours.
+            prefix = f"friendAccepts:{account_id}:"
+            for row in conn.execute(
+                    "SELECT key FROM settings WHERE key LIKE ?",
+                    (prefix.replace("%", "\\%").replace("_", "\\_") + "%",)).fetchall():
+                if row[0].startswith(prefix):
+                    setting_keys.append(row[0])
+            drop("settings", "key", setting_keys)
+
+            # The BitBrowser mapping entry only — the profile itself
+            # (and the Facebook account) stay exactly as they are.
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key='bitbrowser.profiles'"
+            ).fetchone()
+            if row:
+                try:
+                    mapping = json.loads(row[0] or "{}")
+                except Exception:
+                    mapping = {}
+                if isinstance(mapping, dict) and account_id in mapping:
+                    mapping.pop(account_id, None)
+                    conn.execute(
+                        "UPDATE settings SET value=? WHERE key='bitbrowser.profiles'",
+                        (json.dumps(mapping),),
+                    )
+                    counts["bitbrowser.profiles"] = 1
+
+            drop("accounts", "id", [account_id])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return counts

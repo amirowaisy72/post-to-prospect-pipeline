@@ -364,6 +364,7 @@ export interface AgentStatus {
   lastSessionCheck: SessionCheckRecord | null;
   sendsToday: number;
   sendsTodayDate: string;
+  stableMode?: StableModeView | null;
 }
 
 export interface SessionCheckResult {
@@ -500,6 +501,9 @@ export async function bitbrowserSave(
     backend: "chromium" | "bitbrowser";
     apiUrl: string;
     profiles: Record<string, string>;
+    /** Current account ids: the agent drops mapping keys outside
+     * this list, so a deleted account can never resurrect. */
+    accountIds?: string[];
     apiKey?: string;
   },
 ): Promise<ChatResult<BitbrowserView>> {
@@ -751,6 +755,7 @@ export interface AgentEntry {
   lastError: string | null;
   startedAt: string | null;
   logFile: string;
+  stableMode?: StableModeView | null;
 }
 
 export interface AgentsView {
@@ -792,4 +797,57 @@ export async function agentLogsFor(
   accountId: string,
 ): Promise<ChatResult<{ lines: string[] }>> {
   return call(agentUrl, `/agent/agents/${encodeURIComponent(accountId)}/logs`, undefined, 8000);
+}
+
+// ---------------------------------------------------------------------
+// Stable mode + delete account
+// ---------------------------------------------------------------------
+export interface StableModeView {
+  accountId: string;
+  enabled: boolean;
+  topic: string;
+  /** off | waiting | scheduled | publishing | paused | error */
+  state: string;
+  nextPostAt: string | null;
+  nextStoryAt: string | null;
+  nextDueAt: string | null;
+  pausedUntil: string | null;
+  lastError: string;
+  lastPostAt: string | null;
+  lastStoryAt: string | null;
+  fails: number;
+}
+
+export async function stableModeGet(
+  agentUrl: string,
+  accountId: string,
+): Promise<ChatResult<StableModeView>> {
+  return call(
+    agentUrl,
+    `/agent/stable-mode?accountId=${encodeURIComponent(accountId)}`,
+    undefined,
+    10000,
+  );
+}
+
+export async function stableModeSave(
+  agentUrl: string,
+  body: { accountId: string; enabled: boolean; topic: string },
+): Promise<ChatResult<StableModeView>> {
+  return call(agentUrl, "/agent/stable-mode", jsonPost(body), 15000);
+}
+
+/** Delete one account on the agent first (hub only). The app only
+ * deletes locally when this succeeds. Stopping sidecars can take a
+ * while, hence the long timeout. */
+export async function deleteAccountAgent(
+  agentUrl: string,
+  accountId: string,
+): Promise<ChatResult<{ ok: boolean; accountId: string }>> {
+  return call(
+    agentUrl,
+    `/agent/accounts/${encodeURIComponent(accountId)}/delete`,
+    jsonPost({}),
+    120000,
+  );
 }

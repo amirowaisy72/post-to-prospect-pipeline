@@ -3305,6 +3305,312 @@ class FacebookWorker:
             _note(ctx, f"post comment failed: {exc}")
             return False, str(exc)
 
+    # ---- Stable mode: the agent's own post / story (stable_mode.py) ----
+    def _stable_snap(self, page, tag, ctx):
+        try:
+            import sourcing_engine
+
+            sourcing_engine.snapshot(page, tag, lambda m: _note(ctx, m))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _stable_dry_run() -> bool:
+        """Internal supervised-check flag: stop before the final
+        click. Default is live."""
+        import os
+
+        return (os.environ.get("LEADHUNTER_STABLE_DRY_RUN") or "").strip().lower() in (
+            "1", "true", "yes")
+
+    def _stable_gate(self, page, url, ctx, label) -> str:
+        """Load a page for stable mode. '' when usable, else a plain
+        detail naming checkpoint / logged_out / blocked so the
+        caller pauses the account. Never raises."""
+        if not self._load(page, url, ctx, label):
+            try:
+                state = self.check_session(page, ctx)
+            except Exception:
+                state = "empty"
+            if state in ("checkpoint", "logged_out", "blocked"):
+                self._stable_snap(page, f"stable-{label}-{state}", ctx)
+                return f"{state}: Facebook session is not usable"
+            return "page did not load"
+        marker = self.detect_block(page)
+        if marker:
+            self._stable_snap(page, f"stable-{label}-blocked", ctx)
+            return f"blocked: {marker}"
+        self.dismiss_known_popups(page, ctx)
+        return ""
+
+    def _stable_first_visible(self, page, selectors):
+        for selector in selectors:
+            try:
+                loc = page.locator(selector).first
+                if loc.count() > 0 and loc.is_visible():
+                    return loc
+            except Exception:
+                continue
+        return None
+
+    def _stable_wait_visible(self, page, selectors, tries=20):
+        for _ in range(tries):
+            loc = self._stable_first_visible(page, selectors)
+            if loc is not None:
+                return loc
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        return None
+
+    def _stable_attach_image(self, page, image_path, ctx, button_selectors) -> bool:
+        """Attach an image: the hidden file input first, the
+        file-chooser flow as fallback. True when a preview shows."""
+        attached = False
+        try:
+            inputs = page.locator('input[type="file"]')
+            if inputs.count() > 0:
+                inputs.first.set_input_files(image_path)
+                attached = True
+        except Exception:
+            attached = False
+        if not attached:
+            button = self._stable_first_visible(page, button_selectors)
+            if button is None:
+                return False
+            try:
+                with page.expect_file_chooser(timeout=8000) as chooser:
+                    button.click(timeout=5000)
+                chooser.value.set_files(image_path)
+                attached = True
+            except Exception:
+                # The click may have opened a hidden input instead.
+                try:
+                    inputs = page.locator('input[type="file"]')
+                    if inputs.count() > 0:
+                        inputs.first.set_input_files(image_path)
+                        attached = True
+                except Exception:
+                    attached = False
+        if not attached:
+            return False
+        # Wait for the preview before typing / posting.
+        for _ in range(20):
+            try:
+                if page.locator(
+                        'div[role="dialog"] img, img[src^="blob:"]').count() > 0:
+                    return True
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        return False
+
+    def create_post(self, page, text: str, image_path: str = "",
+                    ctx: dict | None = None) -> tuple[bool, str]:
+        """Publish one post on the account's own profile, with the
+        account's default audience (never changed here). Returns
+        (ok, detail); an unconfirmed publish says so plainly and is
+        never resent by the caller. Never raises."""
+        ctx = ctx or {"note": lambda m: None, "should_stop": lambda: False}
+        try:
+            gate = self._stable_gate(
+                page, f"{self.base_url}/me", ctx, "stable-post")
+            if gate:
+                return False, gate
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:
+                time.sleep(2)
+            if not self._click_first_visible(page, (
+                '[aria-label^="What\'s on your mind"]',
+                'div[role="button"]:has-text("What\'s on your mind")',
+                '[aria-label="Create a post"]',
+                'div[role="button"]:has-text("Create post")',
+            )):
+                self._stable_snap(page, "stable-post-no-composer", ctx)
+                return False, "post composer not found (nothing posted)"
+            box = self._stable_wait_visible(page, (
+                'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
+                'div[role="dialog"] [contenteditable="true"]',
+                '[contenteditable="true"][aria-label^="What\'s on your mind"]',
+            ))
+            if box is None:
+                self._stable_snap(page, "stable-post-no-textbox", ctx)
+                return False, "post textbox did not open (nothing posted)"
+            if image_path:
+                if not self._stable_attach_image(page, image_path, ctx, (
+                        'div[role="dialog"] [aria-label="Photo/video"]',
+                        'div[role="dialog"] div[role="button"]:has-text("Photo/video")',
+                        '[aria-label="Photo/video"]',
+                )):
+                    self._stable_snap(page, "stable-post-no-preview", ctx)
+                    return False, "image preview did not appear (nothing posted)"
+                box = self._stable_wait_visible(page, (
+                    'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
+                    'div[role="dialog"] [contenteditable="true"]',
+                )) or box
+            try:
+                box.click(timeout=4000)
+            except Exception:
+                pass
+            self._human_type(page, text)
+            try:
+                page.wait_for_timeout(800)
+            except Exception:
+                time.sleep(0.8)
+            if self._stable_dry_run():
+                self._stable_snap(page, "stable-post-dry-run", ctx)
+                return False, "dry run: stopped before the final Post click (nothing posted)"
+            post_selectors = (
+                'div[role="dialog"] div[role="button"][aria-label="Post"]',
+                'div[role="dialog"] div[role="button"]:text-is("Post")',
+                'div[role="dialog"] button:text-is("Post")',
+            )
+            if not self._wait_for_visible(page, post_selectors, timeout_ms=5000):
+                self._stable_snap(page, "stable-post-no-button", ctx)
+                return False, "Post button not found (nothing posted)"
+            if not self._click_first_visible(page, post_selectors):
+                self._stable_snap(page, "stable-post-no-button", ctx)
+                return False, "Post button not found (nothing posted)"
+            probe = re.sub(r"\s+", " ", text or "").strip()[:60].lower()
+            for _ in range(30):
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    time.sleep(0.5)
+                try:
+                    body = (page.inner_text("body") or "").lower()
+                except Exception:
+                    body = ""
+                if "your post is now" in body or "post published" in body:
+                    return True, "post published"
+                dialog_box = self._stable_first_visible(page, (
+                    'div[role="dialog"] [contenteditable="true"]',))
+                if dialog_box is None:
+                    return True, "post published (composer closed)"
+                if probe and probe in body and "create post" not in body:
+                    return True, "post published"
+            self._stable_snap(page, "stable-post-unconfirmed", ctx)
+            return False, ("sent but not confirmed - open Facebook and "
+                           "check before retrying")
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"stable post failed: {exc}")
+            self._stable_snap(page, "stable-post-failed", ctx)
+            return False, str(exc)
+
+    def create_story(self, page, text: str, image_path: str = "",
+                     ctx: dict | None = None) -> tuple[bool, str]:
+        """Publish one story (image card preferred; the card already
+        carries the text). Default audience, never changed here.
+        Returns (ok, detail); unconfirmed is never resent."""
+        ctx = ctx or {"note": lambda m: None, "should_stop": lambda: False}
+        try:
+            gate = self._stable_gate(
+                page, f"{self.base_url}/stories/create", ctx, "stable-story")
+            if gate:
+                return False, gate
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:
+                time.sleep(2)
+            if image_path:
+                if not self._stable_attach_image(page, image_path, ctx, (
+                        '[aria-label="Create a photo story"]',
+                        'div[role="button"]:has-text("Create a photo story")',
+                        'div[role="button"]:has-text("Upload photo")',
+                        'div[role="button"]:has-text("Add photo")',
+                )):
+                    # The create page may need its entry button first.
+                    entry = self._stable_first_visible(page, (
+                        '[aria-label="Create story"]',
+                        'div[role="button"]:has-text("Create story")',
+                    ))
+                    if entry is not None:
+                        entry.click(timeout=5000)
+                        try:
+                            page.wait_for_timeout(1500)
+                        except Exception:
+                            time.sleep(1.5)
+                    if not self._stable_attach_image(page, image_path, ctx, (
+                            '[aria-label="Create a photo story"]',
+                            'div[role="button"]:has-text("Create a photo story")',
+                            'div[role="button"]:has-text("Upload photo")',
+                            'div[role="button"]:has-text("Add photo")',
+                    )):
+                        self._stable_snap(page, "stable-story-no-preview", ctx)
+                        return False, "story image preview did not appear (nothing posted)"
+            else:
+                entry = self._stable_wait_visible(page, (
+                    '[aria-label="Create a text story"]',
+                    'div[role="button"]:has-text("Create a text story")',
+                    'div[role="button"]:has-text("Text story")',
+                ))
+                if entry is not None:
+                    entry.click(timeout=5000)
+                    try:
+                        page.wait_for_timeout(1200)
+                    except Exception:
+                        time.sleep(1.2)
+                box = self._stable_wait_visible(page, (
+                    '[contenteditable="true"][role="textbox"]',
+                    'textarea',
+                    '[contenteditable="true"]',
+                ), tries=10)
+                if box is None:
+                    self._stable_snap(page, "stable-story-no-textbox", ctx)
+                    return False, "story textbox did not open (nothing posted)"
+                try:
+                    box.click(timeout=4000)
+                except Exception:
+                    pass
+                self._human_type(page, text)
+            if self._stable_dry_run():
+                self._stable_snap(page, "stable-story-dry-run", ctx)
+                return False, "dry run: stopped before the final Share click (nothing posted)"
+            share_selectors = (
+                'div[role="button"][aria-label="Share to story"]',
+                'div[role="button"]:text-is("Share to story")',
+                'button:text-is("Share to story")',
+                'div[role="button"][aria-label="Share"]',
+                'div[role="button"]:text-is("Share")',
+            )
+            if not self._wait_for_visible(page, share_selectors, timeout_ms=8000):
+                self._stable_snap(page, "stable-story-no-share", ctx)
+                return False, "Share to story button not found (nothing posted)"
+            if not self._click_first_visible(page, share_selectors):
+                self._stable_snap(page, "stable-story-no-share", ctx)
+                return False, "Share to story button not found (nothing posted)"
+            for _ in range(30):
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    time.sleep(0.5)
+                try:
+                    body = (page.inner_text("body") or "").lower()
+                    url = (page.url or "").lower()
+                except Exception:
+                    body, url = "", ""
+                if "your story" in body and ("shared" in body or "published" in body):
+                    return True, "story published"
+                if "/stories/create" not in url and url:
+                    return True, "story published (left the story composer)"
+                if self._stable_first_visible(page, (
+                        'div[role="button"][aria-label="Share to story"]',
+                        'div[role="button"]:text-is("Share to story")',
+                )) is None and "create a photo story" in body:
+                    return True, "story published"
+            self._stable_snap(page, "stable-story-unconfirmed", ctx)
+            return False, ("sent but not confirmed - open Facebook and "
+                           "check before retrying")
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"stable story failed: {exc}")
+            self._stable_snap(page, "stable-story-failed", ctx)
+            return False, str(exc)
+
     def accept_message_request(self, page, thread_url: str, ctx) -> bool:
         """Open a Message Request so we can reply (best effort)."""
         try:

@@ -64,6 +64,7 @@ import friend_auto
 import friend_request
 import browser as _browser_mod
 import help_requests
+import stable_mode
 import selfheal
 import jobs
 import sourcing_engine
@@ -160,6 +161,7 @@ async def _lifespan(_app: FastAPI):
                 _agents.reconcile_background("hub start")
         else:
             _agents.start_hub_watchdog()
+        _ensure_stable_thread()
     except Exception as exc:  # noqa: BLE001
         agent_log(f"restoring the send queue failed: {exc}")
     yield
@@ -232,6 +234,8 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/sources/{id}/join"),
     ("POST", "/sources/{id}/check-status"),
     ("GET", "/agent/status"),
+    ("GET", "/agent/stable-mode"),
+    ("POST", "/agent/stable-mode"),
     ("POST", "/agent/session-check"),
     ("POST", "/agent/browser-relaunch"),
     ("POST", "/agent/reload"),
@@ -908,6 +912,7 @@ def health():
     _ensure_join_recheck()
     _ensure_help_watcher()
     _ensure_friend_thread()
+    _ensure_stable_thread()
     if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
         _ensure_comment_thread()
     return {
@@ -2112,6 +2117,62 @@ def _ensure_friend_thread():
     _friend_thread.start()
 
 
+_stable_thread = None
+
+
+def _stable_busy_reason() -> str:
+    """Why stable mode must wait right now ('' = it may publish).
+    Priority work always wins: sourcing jobs, chat sends/queue,
+    queued browser work, assist, a help request, or the owner
+    having stopped chatting."""
+    if chat.stopped_by_owner():
+        return "chatting is stopped by you"
+    if help_requests.get_help():
+        return "waiting for your help"
+    if assist.active():
+        return "you are using the browser window"
+    if _running_job_id is not None or _job_queue:
+        return "a sourcing job is running or queued"
+    with _sync_all_lock:
+        if _sync_all.get("running"):
+            return "Sync All is running"
+    if _chat_start_busy or chat.start_queue_size() > 0:
+        return "chat work is queued"
+    try:
+        if db.list_ready_replies():
+            return "chat replies are waiting to send"
+        if db.list_comment_actions(("approved",)):
+            return "approved comments are waiting to post"
+    except Exception:
+        pass
+    try:
+        if BROWSER.pending_priority_work() > 0:
+            return "priority browser work is queued"
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_stable_thread():
+    """Stable mode loop (see stable_mode.py): one tick a minute,
+    browser work at background priority, ownership enforced inside
+    the loop (sidecar = own account, hub = hub account only)."""
+    global _stable_thread
+    if _stable_thread is not None and _stable_thread.is_alive():
+        return
+
+    def _run(acc, fn):
+        return BROWSER.run_with_page(
+            _browser_account(acc), False, fn, priority=PRIORITY_BACKGROUND)
+
+    _stable_thread = threading.Thread(
+        target=stable_mode.run_loop,
+        args=(_run,),
+        kwargs={"busy": _stable_busy_reason, "note": agent_log},
+        daemon=True,
+    )
+    _stable_thread.start()
+
 @app.get("/chat/friend-settings")
 def friend_settings_get():
     return {"send": friend_auto.enabled("send"), "accept": friend_auto.enabled("accept")}
@@ -2439,6 +2500,7 @@ def agent_status_endpoint(accountId: str = ""):
         "lastSessionCheck": _LAST_SESSION_CHECK or None,
         "sendsToday": chat.count_sent_today(account_id),
         "sendsTodayDate": today,
+        "stableMode": stable_mode.status_view((accountId or "").strip()),
     }
 
 
@@ -2525,8 +2587,16 @@ async def agent_bitbrowser_set(request: Request):
             raw = body.get("profiles")
             if not isinstance(raw, dict):
                 raise ValueError("BitBrowser profiles must be an object mapping account names to profile ids.")
+            # Only accounts that still exist in the app may be
+            # mapped: a deleted / orphan account id sent by a stale
+            # page must never resurrect its mapping (and sidecar).
+            known = body.get("accountIds")
+            known_ids = ({str(a).strip() for a in known if str(a).strip()}
+                         if isinstance(known, list) else None)
             clean = {}
             for account, profile_id in raw.items():
+                if known_ids is not None and str(account or "").strip() not in known_ids:
+                    continue
                 account = str(account or "").strip()
                 profile_id = profile_id if profile_id is None else str(profile_id or "").strip()
                 if not account:
@@ -2660,6 +2730,217 @@ def agents_logs_endpoint(account_id: str):
     except Exception as exc:  # noqa: BLE001 - unreadable log, not a crash
         return JSONResponse(status_code=502, content={"detail": f"Could not read the agent log: {exc}"})
     return {"lines": lines[-50:]}
+
+
+@app.post("/agent/self/stop")
+def agent_self_stop_endpoint():
+    """A sidecar stops itself when the hub asks (adopted sidecars
+    have no process handle on the hub). The browser closes first,
+    then the process exits. The hub never stops itself this way."""
+    if not _agents.is_sidecar():
+        return JSONResponse(
+            status_code=404,
+            content={"detail": "Only a sidecar stops itself this way."},
+        )
+    agent_log("hub asked this sidecar to stop - stopping")
+
+    def _exit():
+        try:
+            BROWSER.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Timer(0.3, _exit).start()
+    return {"ok": True, "stopping": True}
+
+
+def _stable_guard(account_id: str):
+    """Stable-mode config for another agent's account is refused
+    here (the router forwards sidecar accounts first)."""
+    if _agents.is_sidecar() and account_id != _agents.own_account_id():
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "That account belongs to another agent."},
+        )
+    if (_agents.multi_agent_active()
+            and account_id in _agents.sidecar_accounts()):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "That account is run by its own agent."},
+        )
+    return None
+
+
+@app.get("/agent/stable-mode")
+def stable_mode_get(accountId: str = ""):
+    account_id = (accountId or "").strip()
+    if not account_id:
+        return JSONResponse(
+            status_code=400, content={"detail": "accountId is required"})
+    guard = _stable_guard(account_id)
+    if guard is not None:
+        return guard
+    return stable_mode.status_view(account_id)
+
+
+@app.post("/agent/stable-mode")
+async def stable_mode_set(request: Request):
+    """Save stable mode for one account. Body: {accountId, enabled,
+    topic}. A topic is required (and length-capped) when enabling."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    account_id = str(body.get("accountId") or "").strip()
+    if not account_id:
+        return JSONResponse(
+            status_code=400, content={"detail": "accountId is required"})
+    guard = _stable_guard(account_id)
+    if guard is not None:
+        return guard
+    try:
+        view = stable_mode.set_enabled(
+            account_id, bool(body.get("enabled")),
+            str(body.get("topic") or ""))
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    _ensure_stable_thread()
+    agent_log(
+        f"stable mode {'on' if view['enabled'] else 'off'} for "
+        f"{account_id}" + (f" (topic: {view['topic']})" if view["enabled"] else ""))
+    return view
+
+
+def _delete_account_conflict(account_id: str) -> str:
+    """Plain reason this account cannot be deleted right now
+    because work for it is actively running in THIS (hub) process
+    and cannot safely be stopped mid-flight. '' = safe to delete.
+    Sidecar work is not a conflict: the sidecar is stopped first."""
+    import bitbrowser as _bb
+
+    mapped = _bb.get_profiles()
+    if _agents.multi_agent_active() and account_id in _agents.sidecar_accounts():
+        return ""  # its sidecar is stopped + verified before deleting
+    # A stable-mode publish in flight may already be on Facebook.
+    try:
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM stable_actions "
+                "WHERE account_id=? AND state='publishing'",
+                (account_id,),
+            ).fetchone()
+        if row and row["n"]:
+            return ("Stable mode is publishing for this account right "
+                    "now. Wait a minute, then delete it.")
+    except Exception:
+        pass
+    with _lock:
+        running_id = _running_job_id
+        queued_ids = [q[0] for q in _job_queue]
+    for job_id in ([running_id] if running_id else []) + queued_ids:
+        job = db.get_job(job_id) or {}
+        if (job.get("account_id") or "") == account_id:
+            return ("A sourcing job for this account is running or "
+                    "queued. Stop it first, then delete the account.")
+    with _sync_all_lock:
+        if _sync_all.get("running") and any(
+                s.get("accountId") == account_id
+                for s in _sync_all.get("sources") or []):
+            return ("Sync All is running for this account. Stop it "
+                    "first, then delete the account.")
+    if _chat_start_busy and _chat_start_thread_id:
+        row = db.get_chat_thread(_chat_start_thread_id) or {}
+        if (row.get("account_id") or "") == account_id:
+            return ("A chat message for this account is being sent "
+                    "right now. Wait for it, then delete the account.")
+    try:
+        import analysis_engine
+
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM analysis_runs WHERE account_id=? "
+                "AND status IN ('running','stop-requested')",
+                (account_id,),
+            ).fetchall()
+        if any(r["id"] in analysis_engine._ACTIVE for r in rows):
+            return ("An AI analysis for this account is running. Stop "
+                    "it first, then delete the account.")
+    except Exception:
+        pass
+    return ""
+
+
+def _delete_account(account_id: str) -> tuple[int, dict]:
+    """Delete one account from the agent (hub only). Idempotent.
+    The Facebook account and the BitBrowser profile themselves are
+    never deleted — only LeadHunter's data and the mapping entry."""
+    import bitbrowser as _bb
+
+    account_id = (account_id or "").strip()
+    if not account_id:
+        return 400, {"detail": "accountId is required"}
+    conflict = _delete_account_conflict(account_id)
+    if conflict:
+        return 409, {"detail": conflict}
+    mapped = _bb.get_profiles()
+    multi = _agents.multi_agent_active()
+    was_mapped = account_id in mapped
+    # Removing a mapping reshuffles sidecar ports (they derive from
+    # the sorted mapping), so every sidecar stops + is verified
+    # dead BEFORE the mapping changes; the remaining ones are
+    # reconciled afterwards on their new ports. Adopted sidecars
+    # (no process handle) are stopped for real too.
+    if multi and was_mapped:
+        for sidecar_account in _agents.sidecar_accounts():
+            if not _agents.stop_and_forget(sidecar_account):
+                _agents.reconcile_background("delete aborted - restart sidecars")
+                return 409, {"detail": (
+                    "That account's agent would not stop, so nothing "
+                    "was deleted. Stop it on the Agents page, then "
+                    "try again.")}
+    thread_ids = db.account_thread_ids(account_id)
+    # This process may hold the account's watch / queued sends /
+    # browser session (hub, unmapped, or Chromium account).
+    if chat.watch_account_id() == account_id:
+        chat.clear_watch()
+    for thread_id in thread_ids:
+        chat.mark_thread_forgotten(thread_id)
+        try:
+            message_ids = [m.get("id") for m in db.list_chat_messages(thread_id)]
+        except Exception:
+            message_ids = []
+        for message_id in message_ids:
+            if message_id:
+                chat.clear_send_stage(message_id)
+    browser_account = _browser_account(account_id)
+    try:
+        if BROWSER.browser_state(browser_account) != "not-started":
+            BROWSER.close(browser_account)
+    except Exception as exc:  # noqa: BLE001 - deletion still proceeds
+        agent_log(f"closing the browser for deleted account failed: {exc}")
+    counts = db.delete_account_data(account_id)
+    if multi and was_mapped:
+        # Remaining mapped accounts get their agents back (the next
+        # mapped account is now hub-owned when the hub's was deleted).
+        _agents.reconcile_background("account deleted")
+    agent_log(f"account deleted: {account_id} ({counts})")
+    return 200, {
+        "ok": True,
+        "accountId": account_id,
+        "deleted": counts,
+        "hubAccountId": _agents.hub_account_id(),
+    }
+
+
+@app.post("/agent/accounts/{account_id}/delete")
+async def agent_account_delete_endpoint(account_id: str):
+    """Delete one account everywhere in LeadHunter (hub only, never
+    forwarded to a sidecar). The app calls this FIRST and only
+    deletes locally when it succeeds."""
+    not_hub = _require_hub()
+    if not_hub is not None:
+        return not_hub
+    status, content = await asyncio.to_thread(_delete_account, account_id)
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.post("/agent/session-check")

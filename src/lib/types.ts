@@ -198,6 +198,7 @@ export interface Settings {
 
 export type ActivityType =
   | "account-created"
+  | "account-deleted"
   | "source-added"
   | "source-collected"
   | "source-deleted"
