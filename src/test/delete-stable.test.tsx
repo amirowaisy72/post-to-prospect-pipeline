@@ -308,6 +308,8 @@ describe("Agents page — stable mode", () => {
         accountId: "acc-1",
         enabled: true,
         topic: "stock market learning",
+        nextPostAt: "",
+        nextStoryAt: "",
       });
     });
   });

@@ -1,4 +1,4 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { Star } from "lucide-react";
 
 import { AccountStatusBadge } from "@/components/badges";
@@ -13,6 +13,9 @@ import { useStore } from "@/lib/store";
 export function AppHeader() {
   const { state, activeAccount, setActiveAccount } = useStore();
   const t = useT();
+  const navigate = useNavigate();
+  const pathname = useRouterState({ select: (r) => r.location.pathname });
+  const workingAsAll = pathname === "/all-accounts";
 
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-card/90 px-3 backdrop-blur sm:px-5">
@@ -22,11 +25,24 @@ export function AppHeader() {
         <span className="hidden text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:inline">
           {t("Working as")}
         </span>
-        <Select value={state.activeAccountId} onValueChange={setActiveAccount}>
+        <Select
+          value={workingAsAll ? "__all__" : state.activeAccountId}
+          onValueChange={(id) => {
+            if (id === "__all__") {
+              void navigate({ to: "/all-accounts" });
+              return;
+            }
+            setActiveAccount(id);
+            if (workingAsAll) void navigate({ to: "/agents" });
+          }}
+        >
           <SelectTrigger className="h-9 w-[210px] min-w-0 max-w-full bg-card font-semibold" aria-label={t("Active account")}>
             <SelectValue placeholder={t("Pick account")} />
           </SelectTrigger>
           <SelectContent>
+            {state.accounts.length > 0 && (
+              <SelectItem value="__all__">{t("Working as all")}</SelectItem>
+            )}
             {state.accounts.map((a) => (
               <SelectItem key={a.id} value={a.id}>
                 <span className="flex items-center gap-2">
@@ -37,7 +53,11 @@ export function AppHeader() {
             ))}
           </SelectContent>
         </Select>
-        {activeAccount && (
+        {workingAsAll ? (
+          <span className="hidden text-xs text-muted-foreground 2xl:inline">
+            {state.accounts.length} {t("accounts")}
+          </span>
+        ) : activeAccount && (
           <span className="hidden items-center gap-2 2xl:flex">
             <AccountStatusBadge status={activeAccount.status} />
             <span className="text-xs text-muted-foreground">{t("as {name}", { name: activeAccount.facebookName })}</span>
