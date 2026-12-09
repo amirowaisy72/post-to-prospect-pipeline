@@ -76,6 +76,8 @@ function statusLabel(status: CentralDisplayStatus | "not-started"): string {
       return tr("Waiting");
     case "waiting-bitbrowser":
       return tr("Waiting for BitBrowser");
+    case "waiting-admin":
+      return tr("BitBrowser: run as administrator");
     case "retrying":
       return tr("Retrying");
     case "retrying-bitbrowser":
@@ -109,6 +111,7 @@ function statusVariant(status: CentralDisplayStatus | "not-started") {
       return "destructive" as const;
     case "waiting":
     case "waiting-bitbrowser":
+    case "waiting-admin":
     case "retrying":
     case "retrying-bitbrowser":
     case "paused":
@@ -189,8 +192,16 @@ function CentralRunPanel({
             queued: counts.queued,
             failed: counts.failed,
           })}
+          {counts.stopped > 0 ? ` · ${counts.stopped} ${tr("Stopped")}` : ""}
+          {counts.paused > 0 ? ` · ${counts.paused} ${tr("Paused")}` : ""}
+          {counts.interrupted > 0 ? ` · ${counts.interrupted} ${tr("Interrupted")}` : ""}
         </span>
       </div>
+      {run.phase === "waiting-next-round" && run.nextRoundAt && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Waiting for the next round")} · {new Date(run.nextRoundAt).toLocaleString()}
+        </p>
+      )}
       {(run.currentAccountId || run.nextAccountId) && (
         <p className="text-sm text-muted-foreground">
           {run.currentAccountId &&
@@ -444,7 +455,8 @@ function outreachText(account: OrchestrationAccount | undefined): {
 }
 
 function AllAccounts() {
-  const { state } = useStore();
+  const { state, setWorkingAsAll } = useStore();
+  useEffect(() => { if (!state.workingAsAll) setWorkingAsAll(true); }, [state.workingAsAll, setWorkingAsAll]);
   const agentUrl = state.settings.agentUrl;
   const activeAccounts = state.accounts.filter((a) => a.status === "active");
   const accountIds = activeAccounts.map((a) => a.id);

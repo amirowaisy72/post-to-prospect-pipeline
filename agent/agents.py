@@ -613,14 +613,28 @@ def probe(entry: dict) -> dict:
         status, self_body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
         if status != 200:
             raise RuntimeError(f"agent answered {status} on port {port}")
-        _, activity = http_json(
-            "GET", f"http://127.0.0.1:{port}/agent/activity", timeout=_PROBE_TIMEOUT)
+        activity_url = f"http://127.0.0.1:{port}/agent/activity"
+        if entry.get("role") == "hub" and account_id:
+            activity_url += f"?accountId={account_id}"
+        act_status, activity = http_json(
+            "GET", activity_url, timeout=_PROBE_TIMEOUT)
+        if act_status != 200 or "state" not in activity:
+            activity = {"state": "unknown", "detail": "activity unavailable",
+                        "watching": False}
         _, agent_status = http_json(
             "GET", f"http://127.0.0.1:{port}/agent/status?accountId={account_id}",
             timeout=_PROBE_TIMEOUT)
     except Exception as exc:
         entry["status"] = "failed"
         entry["lastError"] = f"Agent is not answering on port {port}: {exc}"
+        entry["activity"] = {"state": "unknown", "detail": "activity unavailable", "watching": False}
+        entry["browser"] = "unknown"
+        entry["sendsToday"] = 0
+        try:
+            import stable_mode as _stable
+            entry["stableMode"] = _stable.status_view(account_id) if account_id else None
+        except Exception:
+            entry["stableMode"] = None
         return entry
     entry["status"] = "running"
     entry["pid"] = int(self_body.get("pid") or entry.get("pid") or 0) or entry.get("pid")

@@ -157,6 +157,7 @@ def build_router(db, post_view, is_busy, run_browser=None) -> APIRouter:
             posts.append(
                 {
                     "id": d["id"],
+                    "accountId": d.get("account_id") or "",
                     "postUrl": d.get("post_url") or "",
                     "author": {
                         "name": d.get("author_name") or "",

@@ -65,7 +65,7 @@ function PostDetailPage() {
   const totalReplies = post.comments.reduce((n, c) => n + c.replies.length, 0);
 
   const sync = async () => {
-    const r = await startSync(agentUrl, { accountId: state.activeAccountId, postId: post.id, postUrl: post.postUrl });
+    const r = await startSync(agentUrl, { accountId: post.accountId || state.activeAccountId, postId: post.id, postUrl: post.postUrl });
     if (!r.ok) {
       toast.error(r.error);
       return;

@@ -628,7 +628,7 @@ class TestStableEndpoints:
         r = http.get("/agent/status", params={"accountId": "A"})
         assert r.json()["stableMode"]["enabled"] is True
 
-    def test_router_forwards_stable_mode_to_sidecar(self, client, monkeypatch):
+    def test_hub_saves_stable_mode_in_shared_db_without_sidecar_round_trip(self, client, monkeypatch):
         main, http = client
         bitbrowser.set_backend(BACKEND_BITBROWSER)
         bitbrowser.set_profiles({"A": "pa", "B": "pb"})
@@ -644,8 +644,10 @@ class TestStableEndpoints:
         assert r.status_code == 200
         r = http.get("/agent/stable-mode", params={"accountId": "B"})
         assert r.status_code == 200
-        assert forwarded == [(8002, "POST", "/agent/stable-mode"),
-                             (8002, "GET", "/agent/stable-mode")]
+        # Shared DB: hub persists for sidecar accounts directly, so a
+        # slow/dead sidecar cannot fail the save.
+        assert forwarded == []
+        assert r.json()["topic"] == "x"
 
     def test_probe_carries_stable_mode(self, monkeypatch):
         stable = {"enabled": True, "topic": "gardening", "state": "scheduled"}

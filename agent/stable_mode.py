@@ -153,7 +153,7 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         state = "paused"
     elif state in ("off", "paused"):
         state = "scheduled"
-    due = [d for d in (cfg["nextPostAt"], cfg["nextStoryAt"]) if d]
+    due = [d for d in (_parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])) if d]
     return {
         "accountId": account_id,
         "enabled": cfg["enabled"],
@@ -163,7 +163,7 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         "nextStoryAt": cfg["nextStoryAt"],
         "manualPost": bool(cfg.get("manualPost")),
         "manualStory": bool(cfg.get("manualStory")),
-        "nextDueAt": min(due) if due else None,
+        "nextDueAt": _iso(min(due)) if due else None,
         "pausedUntil": cfg["pausedUntil"],
         "lastError": cfg["lastError"],
         "lastPostAt": cfg["lastPostAt"],
@@ -187,6 +187,13 @@ def _parse(ts) -> datetime | None:
     except Exception:
         return None
     return d if d.tzinfo else d.replace(tzinfo=datetime.now().astimezone().tzinfo)
+
+
+def _local_date(dt: datetime, now: datetime):
+    """Calendar date of dt in now's timezone. Manual times arrive as
+    UTC ISO from the browser: 02:14 PKT is 21:14 UTC the previous
+    day, and comparing raw .date() discarded it as 'yesterday'."""
+    return dt.astimezone(now.tzinfo).date() if dt.tzinfo else dt.date()
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -217,11 +224,11 @@ def random_daytime(day: datetime, rng: random.Random) -> datetime:
     return start + timedelta(minutes=rng.randint(0, span_minutes - 1))
 
 
-def _done_today(account_id: str, kind: str, now: datetime) -> bool:
+def _done_today(account_id: str, kind: str, now: datetime, day: str | None = None) -> bool:
     """A post/story already published (or left unconfirmed) today
     counts against the one-per-day cap — unconfirmed is never
     followed by a second attempt the same day."""
-    day = now.date().isoformat()
+    day = day or now.date().isoformat()
     try:
         with db._connect() as conn:
             row = conn.execute(
@@ -243,11 +250,15 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
     for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
         manual_field = "manualPost" if kind == "post" else "manualStory"
         due = _parse(cfg.get(field))
-        if cfg.get(manual_field) and due is not None and due.date() >= now.date():
+        if cfg.get(manual_field) and due is not None and _local_date(due, now) >= now.date():
             continue
-        if cfg.get(manual_field) and (due is None or due.date() < now.date()):
+        if cfg.get(manual_field) and due is not None and due <= now and (now - due).total_seconds() <= 12 * 3600 and not _done_today(account_id, kind, now, _local_date(due, now).isoformat()) and not _done_today(account_id, kind, now):
+            continue  # overdue manual time (restart/midnight): run it now
+        if cfg.get(manual_field) and (due is None or _local_date(due, now) < now.date()):
             cfg[manual_field] = False
-        if due is not None and due.date() >= now.date():
+            if due is not None and due <= now:
+                cfg["lastError"] = f"Manual {kind} time was missed while the agent was off."
+        if due is not None and _local_date(due, now) >= now.date():
             continue
         if _done_today(account_id, kind, now):
             cfg[field] = _iso(random_daytime(now + timedelta(days=1), rng))
@@ -303,7 +314,7 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
             raise ValueError(f"Next {kind} time is not a valid date/time.")
         if parsed < now - timedelta(minutes=1):
             raise ValueError(f"Next {kind} time must be in the future.")
-        if parsed.date() == now.date() and _done_today(account_id, kind, now):
+        if _local_date(parsed, now) == now.date() and _done_today(account_id, kind, now):
             raise ValueError(
                 f"Today's {kind} is already done — choose tomorrow or later."
             )
@@ -362,7 +373,7 @@ def pause_account(account_id: str, reason: str, hours: float = PAUSE_HOURS,
 # ----------------------------------------------------------------------
 # Crash safety: leftover 'publishing' rows
 # ----------------------------------------------------------------------
-def recover_publishing(now: datetime | None = None) -> list[dict]:
+def recover_publishing(now: datetime | None = None, account_ids=None) -> list[dict]:
     """Startup: a row still 'publishing' means the agent stopped
     between inserting it and confirming on Facebook. It becomes
     'unconfirmed', the account pauses, and it is NEVER retried —
@@ -373,6 +384,8 @@ def recover_publishing(now: datetime | None = None) -> list[dict]:
         with db._connect() as conn:
             rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM stable_actions WHERE state='publishing'").fetchall()]
+            if account_ids is not None:
+                rows = [r for r in rows if r.get("account_id") in set(account_ids)]
             for row in rows:
                 conn.execute(
                     "UPDATE stable_actions SET state='unconfirmed', detail=? WHERE id=?",
@@ -919,6 +932,15 @@ def _record_failure(account_id, kind, text, image_path, detail,
 
 
 def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
+    if "administrator" in detail.lower() or "bitbrowser-admin" in detail.lower():
+        cfg = get_config(account_id)
+        cfg["state"] = "waiting"
+        cfg["lastError"] = ("BitBrowser must be relaunched as administrator, "
+                            "then stable mode will retry automatically.")
+        cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(now + timedelta(minutes=5))
+        save_config(account_id, cfg)
+        note(f"stable mode: waiting for BitBrowser administrator mode for {account_id}")
+        return "waiting"
     if any(w in detail.lower() for w in _BLOCK_WORDS):
         pause_account(account_id,
                       f"Facebook needs attention ({detail}). Stable mode "
@@ -1013,6 +1035,8 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
         if kind is None:
             if cfg["state"] in ("waiting", "error", "publishing"):
                 cfg["state"] = "scheduled"
+                if str(cfg.get("lastError") or "").startswith("Due now — waiting"):
+                    cfg["lastError"] = ""
                 save_config(account_id, cfg)
             elif (cfg.get("nextPostAt"), cfg.get("nextStoryAt")) != before:
                 save_config(account_id, cfg)
@@ -1025,9 +1049,12 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
                 reason = ""
         if reason:
             cfg["state"] = "waiting"
+            cfg["lastError"] = f"Due now — waiting because {reason}."
             save_config(account_id, cfg)
             note(f"stable mode: waiting for {account_id} ({reason})")
             continue
+        if str(cfg.get("lastError") or "").startswith("Due now — waiting"):
+            cfg["lastError"] = ""
         save_config(account_id, cfg)
         attempts += 1
         try:
@@ -1054,7 +1081,7 @@ def run_loop(run_browser, busy=None, note=None, wait=time.sleep) -> None:
         if not _STARTED:
             _STARTED = True
             try:
-                for row in recover_publishing():
+                for row in recover_publishing(account_ids=owned_accounts()):
                     note("stable mode: a "
                          f"{row['kind']} for {row['account_id']} was left "
                          "unconfirmed - paused, never retried")

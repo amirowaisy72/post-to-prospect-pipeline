@@ -127,8 +127,12 @@ function Agents() {
       setView(r.value);
       setViewError(null);
       for (const entry of r.value.agents) {
-        if (entry.accountId && entry.stableMode) {
-          mergeStable(entry.accountId, entry.stableMode);
+        if (entry.accountId) {
+          // Stable config is shared-DB/hub-served: read it directly
+          // so the schedule form still works when a sidecar is down.
+          const sr = await stableModeGet(agentUrlRef.current, entry.accountId);
+          if (sr.ok) mergeStable(entry.accountId, sr.value);
+          else if (entry.stableMode) mergeStable(entry.accountId, entry.stableMode);
         } else if (!entry.accountId && entry.role === "hub") {
           // Single-account / Chromium: the hub entry has no account
           // id — stable mode belongs to the default/active account.

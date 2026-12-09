@@ -40,6 +40,7 @@ export function createSeedState(): AppState {
   return {
     activeAccountId: "",
     defaultAccountId: "",
+    workingAsAll: false,
     accounts: [],
     sources: [],
     posts: [],

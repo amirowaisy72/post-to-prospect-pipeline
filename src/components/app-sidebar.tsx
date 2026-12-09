@@ -45,7 +45,7 @@ const workflow = [
 export function AppSidebar() {
   const pathname = useRouterState({ select: (r) => r.location.pathname });
   const t = useT();
-  const { state } = useStore();
+  const { state, setWorkingAsAll } = useStore();
   const { leads, threads } = useActiveAccountData();
   // Only leads whose chat has not started yet.
   const newLeads = leads.filter((l) => isOpenLead(state, l)).length;
@@ -74,7 +74,7 @@ export function AppSidebar() {
               {workflow.map((item) => (
                 <SidebarMenuItem key={item.url}>
                   <SidebarMenuButton asChild isActive={pathname === item.url} tooltip={t(item.title)}>
-                    <Link to={item.url}>
+                    <Link to={item.url} onClick={() => { if (item.url === "/all-accounts") setWorkingAsAll(true); }}>
                       <item.icon />
                       <span>{t(item.title)}</span>
                     </Link>

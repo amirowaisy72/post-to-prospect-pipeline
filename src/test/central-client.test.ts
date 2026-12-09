@@ -82,6 +82,37 @@ describe("central display status", () => {
     expect(centralIsActive(undefined)).toBe(false);
   });
 
+  it("Done + Stopped overrides stale Running; next-round rest reads Waiting", () => {
+    const stale = run({
+      running: true,
+      status: "running",
+      accounts: [account("done"), { ...account("stopped"), accountId: "acc-2" }],
+    });
+    expect(centralRunDisplayStatus(stale)).toBe("stopped");
+    expect(centralIsActive(stale)).toBe(false);
+    const resting = run({
+      running: true,
+      phase: "waiting-next-round",
+      nextRoundAt: "2026-12-09T01:00:00.000Z",
+      accounts: [account("done"), { ...account("stopped"), accountId: "acc-2" }],
+    });
+    expect(centralRunDisplayStatus(resting)).toBe("waiting");
+    expect(centralIsActive(resting)).toBe(true);
+    const admin = run({
+      accounts: [account("waiting", "relaunch client in administrator mode", "bitbrowser-admin")],
+    });
+    expect(centralAccountDisplayStatus(admin.accounts[0]!)).toBe("waiting-admin");
+    expect(centralRunDisplayStatus(admin)).toBe("waiting-admin");
+    expect(centralRunDisplayStatus(run({ accounts: [account("started"), { ...account("stopped"), accountId: "acc-2" }] }))).toBe("stopped");
+    for (const status of ["paused", "stopped", "done"]) {
+      expect(centralAccountDisplayStatus(account(status, "run as administrator", "bitbrowser-admin"))).toBe(status);
+    }
+    const stalePaused = run({ paused: true, running: false, accounts: [account("done"), { ...account("stopped"), accountId: "acc-2" }] });
+    expect(centralIsActive(stalePaused)).toBe(false);
+    expect(centralRunDisplayStatus(stalePaused)).toBe("stopped");
+    expect(centralCounts(stalePaused)).toMatchObject({ total: 2, done: 1, stopped: 1 });
+  });
+
   it("counts waiting BitBrowser accounts as waiting, not failed", () => {
     const counts = centralCounts(
       run({

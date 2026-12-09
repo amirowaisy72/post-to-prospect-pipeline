@@ -189,6 +189,7 @@ describe("Working as all dashboard", () => {
     expect(screen.getByLabelText("Who are you looking for?")).toBeInTheDocument();
     const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "{}") as AppState;
     expect(saved.activeAccountId).toBe("acc-1");
+    expect(saved.workingAsAll).toBe(true);
   });
 
   it("starts central sourcing, scraping and hunting for all active accounts", async () => {

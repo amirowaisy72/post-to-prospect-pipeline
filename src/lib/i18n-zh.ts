@@ -976,6 +976,8 @@ export const ZH: Record<string, string> = {
   "Telegram report (all accounts): {state}, {configured}.": "Telegram 报告（所有账户）：{state}，{configured}。",
   "Today's unique post and story, outreach strategy, friend requests, priority replies and Telegram report for each account. “Not reported yet” means the agent has not provided that status.": "每个账户今天的唯一帖子和快拍、触达策略、好友请求、优先回复和 Telegram 报告。“尚未报告”表示代理尚未提供该状态。",
   "Waiting": "等待中",
+  "BitBrowser: run as administrator": "BitBrowser：请以管理员身份运行",
+  "Waiting for the next round": "正在等待下一轮",
   "Waiting for BitBrowser": "正在等待 BitBrowser",
   "Waiting for BitBrowser to become reachable — this is not a failure; it will retry by itself. You can pause or stop it here.": "正在等待 BitBrowser 恢复可达——这不是失败；它会自动重试。你可以在这里暂停或停止。",
   "configured": "已配置",

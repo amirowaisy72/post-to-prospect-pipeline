@@ -275,7 +275,7 @@ function RejectedList({
   if (items.length === 0) return null;
   const add = async (r: RejectedSource) => {
     const res = await addManualSource(state.settings.agentUrl, {
-      accountId: state.activeAccountId,
+      accountId: job.accountId || state.activeAccountId,
       name: r.name,
       url: r.url,
       memberCount: r.memberCount,
@@ -347,7 +347,7 @@ function RowActions({
   const [checkBusy, setCheckBusy] = useState(false);
   const checkStatus = async () => {
     setCheckBusy(true);
-    const r = await checkSourceStatus(state.settings.agentUrl, source.id, state.activeAccountId);
+    const r = await checkSourceStatus(state.settings.agentUrl, source.id, source.accountId || state.activeAccountId);
     setCheckBusy(false);
     if (!r.ok) toast.error(r.error);
     else {
@@ -357,7 +357,7 @@ function RowActions({
   };
   const syncAll = async () => {
     setSyncBusy(true);
-    const r = await startSyncSource(state.settings.agentUrl, { accountId: state.activeAccountId, sourceId: source.id });
+    const r = await startSyncSource(state.settings.agentUrl, { accountId: source.accountId || state.activeAccountId, sourceId: source.id });
     setSyncBusy(false);
     if (!r.ok) toast.error(r.error);
     else {
@@ -368,7 +368,7 @@ function RowActions({
   const join = async (withAnswers?: string[]) => {
     setJoinBusy(true);
     const r = await joinSource(state.settings.agentUrl, source.id, {
-      accountId: state.activeAccountId,
+      accountId: source.accountId || state.activeAccountId,
       joinCap: outreachSettings(state.settings).joinCap,
       ...(withAnswers ? { answers: withAnswers } : {}),
     });
@@ -536,7 +536,7 @@ function ScrapeDialog({
     const n = Math.max(1, Math.min(200, Math.floor(Number(limit)) || 20));
     setBusy(true);
     const r = await startScrape(state.settings.agentUrl, {
-      accountId: state.activeAccountId,
+      accountId: source.accountId || state.activeAccountId,
       source,
       limit: n,
     });
@@ -591,7 +591,7 @@ function MembersScanDialog({
   useEffect(() => {
     if (!source) return;
     setQuery(source.membersQuery ?? "");
-    void getMembersSettings(agentUrl, state.activeAccountId).then((r) => {
+    void getMembersSettings(agentUrl, source.accountId || state.activeAccountId).then((r) => {
       if (r.ok) {
         setCap(String(r.value.dailyCap));
         setToday(r.value.scannedToday);
@@ -609,7 +609,7 @@ function MembersScanDialog({
     const n = Math.max(1, Math.min(capN, Math.floor(Number(limit)) || 15));
     setBusy(true);
     await setMembersCap(agentUrl, capN);
-    const r = await startMembersScan(agentUrl, { accountId: state.activeAccountId, sourceId: source.id, query: query.trim(), limit: n });
+    const r = await startMembersScan(agentUrl, { accountId: source.accountId || state.activeAccountId, sourceId: source.id, query: query.trim(), limit: n });
     setBusy(false);
     if (!r.ok) {
       toast.error(r.error);
