@@ -22,9 +22,15 @@ def temp_db(tmp_path):
     db.init_db(tmp_path / "progress1813.db")
     central.clear()
     chat.clear_watch()
+    main._sync_all.update(running=False, stopRequested=False,
+                          paused=False, total=0, index=0, limit=20,
+                          sources=[])
     yield
     central.clear()
     chat.clear_watch()
+    main._sync_all.update(running=False, stopRequested=False,
+                          paused=False, total=0, index=0, limit=20,
+                          sources=[])
     bitbrowser.set_backend(bitbrowser.BACKEND_CHROMIUM)
     bitbrowser.set_profiles({})
 
@@ -88,3 +94,79 @@ def test_activity_header_lists_bt1_and_bt2_busy(monkeypatch):
     assert view["busyAccounts"] == ["BT1", "BT2"]
     assert view["agentsOnline"] == 2
     assert view["agentsTotal"] == 2
+
+
+def test_central_scraping_progress_per_account_and_totals(monkeypatch):
+    """Screenshot state: BT1/BT2 Running, phase queued, detail
+    Running., Attempt 1, and no separate progress. Each poll must
+    reconcile sources/posts/phase from the owning Sync All view."""
+    central._RUNS["scraping"] = {
+        "id": "run-scrape", "kind": "scraping", "state": "running",
+        "running": True, "paused": False, "stopRequested": False,
+        "mode": "natural", "round": 1, "rounds": 0,
+        "completedRounds": 0, "startedAt": "2026-12-09T18:20:00+05:00",
+        "finishedAt": None, "phase": "working", "nextRoundAt": None,
+        "meta": {"limit": 20},
+        "accounts": [
+            {"accountId": "BT1", "status": "running",
+             "detail": "Running.", "phase": "queued", "attempts": 1,
+             "jobId": None, "runId": None,
+             "updatedAt": "2026-12-09T18:20:00+05:00"},
+            {"accountId": "BT2", "status": "running",
+             "detail": "Running.", "phase": "queued", "attempts": 1,
+             "jobId": None, "runId": None,
+             "updatedAt": "2026-12-09T18:20:00+05:00"},
+        ],
+    }
+    central._LIVE.add("run-scrape")
+    main._sync_all.update(
+        running=True, stopRequested=False, paused=False, total=4,
+        index=3, limit=20,
+        sources=[
+            {"id": "s1", "accountId": "BT1", "status": "done",
+             "postsScraped": 18, "newPosts": 18, "jobId": "j1"},
+            {"id": "s2", "accountId": "BT1", "status": "done",
+             "postsScraped": 12, "newPosts": 12, "jobId": "j2"},
+            {"id": "s3", "accountId": "BT1", "status": "running",
+             "postsScraped": 7, "newPosts": 0, "jobId": "j3"},
+            {"id": "s4", "accountId": "BT1", "status": "pending",
+             "postsScraped": 0, "newPosts": 0, "jobId": None},
+        ])
+    sidecar = {"view": {
+        "running": True, "paused": False, "stopRequested": False,
+        "total": 3, "completed": 1, "limit": 20,
+        "sources": [
+            {"id": "s5", "accountId": "BT2", "status": "done",
+             "postsScraped": 20, "newPosts": 20, "jobId": "j5"},
+            {"id": "s6", "accountId": "BT2", "status": "running",
+             "postsScraped": 5, "newPosts": 0, "jobId": "j6"},
+            {"id": "s7", "accountId": "BT2", "status": "pending",
+             "postsScraped": 0, "newPosts": 0, "jobId": None},
+        ]}}
+    monkeypatch.setattr(
+        main, "_central_port",
+        lambda account_id: 8002 if account_id == "BT2" else None)
+    monkeypatch.setattr(
+        agents, "http_json",
+        lambda method, url, body=None, timeout=5: (200, sidecar["view"]))
+
+    run = main._central_view()["scraping"]
+    assert [(a["sourcesChecked"], a["sourcesTotal"],
+             a["postsScraped"], a["postsTarget"], a["phase"])
+            for a in run["accounts"]] == [
+        (2, 4, 37, 80, "scraping sources"),
+        (1, 3, 25, 60, "scraping sources"),
+    ]
+    assert run["progress"] == {
+        "checked": 3, "found": 62, "target": 7,
+        "targetPerAccount": None, "sourcesChecked": 3,
+        "sourcesTotal": 7, "postsScraped": 62, "postsTarget": 140}
+
+    # Live update on the next poll.
+    main._sync_all["sources"][2]["postsScraped"] = 11
+    sidecar["view"]["completed"] = 2
+    sidecar["view"]["sources"][1].update(status="done", postsScraped=9)
+    sidecar["view"]["sources"][2].update(status="running", postsScraped=2)
+    run = main._central_view()["scraping"]
+    assert run["progress"]["sourcesChecked"] == 4
+    assert run["progress"]["postsScraped"] == 72

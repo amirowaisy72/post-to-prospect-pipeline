@@ -12,7 +12,7 @@ import {
   Save,
   Square,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { EmptyState, PageHeader } from "@/components/page-header";
 import { AgentHelpCard } from "@/components/agent-help-card";
@@ -123,6 +123,7 @@ function AgentControl() {
 
   const [status, setStatus] = useState<AgentStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const busyStatusFailures = useRef(0);
   const [logs, setLogs] = useState<string[]>([]);
   const [checkResult, setCheckResult] = useState<ChatResult<SessionCheckResult> | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
@@ -154,9 +155,17 @@ function AgentControl() {
   const refreshAll = async () => {
     const s = await refreshAgentStatus();
     if (s.ok) {
+      busyStatusFailures.current = 0;
       setStatus(s.value);
       setStatusError(null);
+    } else if (/agent is busy|did not answer|took too long|not answering/i.test(s.error)
+      && !isAgentDownError(s.error)) {
+      // Transient busy status must not contradict Agents online.
+      // Keep checking silently; only persistent failure is shown.
+      busyStatusFailures.current += 1;
+      if (busyStatusFailures.current >= 3) setStatusError(s.error);
     } else {
+      busyStatusFailures.current = 0;
       if (isAgentDownError(s.error)) setStatus(null);
       setStatusError(s.error);
     }

@@ -6,7 +6,7 @@ sidecar scrape is running. No network/browser/BitBrowser is touched.
 """
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ if str(AGENT_DIR) not in sys.path:
 
 import agents  # noqa: E402
 import bitbrowser  # noqa: E402
+import central  # noqa: E402
 import chat  # noqa: E402
 import db  # noqa: E402
 import facebook  # noqa: E402
@@ -343,3 +344,267 @@ def test_composer_failure_retries_not_day_pause():
     assert not cfg["pausedUntil"]
     assert "retry automatically" in cfg["lastError"]
     assert cfg["nextPostAt"] > NOW.isoformat()
+
+
+class _GatePage:
+    def __init__(self, alive=True):
+        self.url = "https://www.facebook.com/stories/create"
+        self.reloads = 0
+        self._alive = alive
+
+    def is_closed(self):
+        return not self._alive
+
+    @property
+    def context(self):
+        page = self
+
+        class Browser:
+            @staticmethod
+            def is_connected():
+                return page._alive
+
+        class Context:
+            browser = Browser()
+
+        return Context()
+
+    def reload(self, wait_until=None, timeout=None):
+        self.reloads += 1
+        raise RuntimeError("navigation timeout")
+
+
+def _gate_worker(load_results, states=None):
+    worker = facebook.FacebookWorker.__new__(facebook.FacebookWorker)
+    worker.base_url = "https://www.facebook.com"
+    loads = []
+    results = list(load_results)
+    state_values = list(states or ["empty"] * 20)
+    worker._load = lambda page, url, ctx, label, timeout_ms=20000: (
+        loads.append((url, timeout_ms)),
+        results.pop(0) if results else False)[1]
+    worker.check_session = lambda page, ctx=None: (
+        state_values.pop(0) if state_values else "empty")
+    worker.check_session_with_retry = lambda page, ctx=None: (
+        state_values.pop(0) if state_values else "empty")
+    worker._wait_ready = lambda page, ctx=None: False
+    worker.detect_block = lambda page: ""
+    worker.dismiss_known_popups = lambda page, ctx=None: 0
+    worker._stable_snap = lambda page, tag, ctx: None
+    return worker, loads
+
+
+def test_stable_gate_reload_home_profile_fallback_same_run():
+    page = _GatePage()
+    worker, loads = _gate_worker(
+        [False, True, True], states=["empty", "empty"])
+    gate = worker._stable_gate(
+        page, "https://www.facebook.com/stories/create", CTX, "stable-story")
+    assert gate == ""
+    assert page.reloads == 1
+    assert [url for url, _timeout in loads] == [
+        "https://www.facebook.com/stories/create",
+        "https://www.facebook.com",
+        "https://www.facebook.com/stories/create",
+    ]
+    assert all(timeout == 45000 for _url, timeout in loads)
+
+
+def test_stable_gate_profile_fallback_and_dead_profile():
+    page = _GatePage()
+    worker, loads = _gate_worker(
+        [False, False, True, True],
+        states=["empty", "empty", "empty"])
+    assert worker._stable_gate(
+        page, "https://www.facebook.com/stories/create", CTX,
+        "stable-story") == ""
+    assert [url for url, _timeout in loads][-2:] == [
+        "https://www.facebook.com/me",
+        "https://www.facebook.com/stories/create",
+    ]
+
+    dead = _GatePage(alive=False)
+    worker, loads = _gate_worker([True])
+    gate = worker._stable_gate(
+        dead, "https://www.facebook.com/me", CTX, "stable-post")
+    assert "profile is not alive" in gate
+    assert loads == []
+
+
+def test_stable_post_gate_page_load_falls_back_home():
+    page = _Page()
+    worker = _worker(page)
+    urls = []
+    gates = ["page did not load", ""]
+    worker._stable_gate = lambda p, url, ctx, label: (
+        urls.append(url), gates.pop(0) if gates else "")[1]
+    worker._stable_attach_image = lambda p, path, ctx, sels: True
+    ok, _detail = worker.create_post(
+        page, "Complete caption here.", "/tmp/card.png", CTX)
+    assert ok
+    assert urls == [
+        "https://www.facebook.com/me", "https://www.facebook.com"]
+
+
+def test_live_story_page_load_after_post_retries_in_5_not_15_and_clears(monkeypatch):
+    pkt = timezone(timedelta(hours=5))
+    last_post = datetime(2026, 12, 9, 18, 20, tzinfo=pkt)
+    failed_at = datetime(2026, 12, 9, 18, 34, tzinfo=pkt)
+    cfg = stable_mode.get_config("BT2")
+    cfg.update(
+        enabled=True, topic="Stock market learning", state="scheduled",
+        nextPostAt=datetime(2026, 12, 10, 12, 0, tzinfo=pkt).isoformat(),
+        nextStoryAt=datetime(2026, 12, 9, 18, 21, tzinfo=pkt).isoformat(),
+        lastPostAt=last_post.isoformat(), lastStoryAt=None, fails=1)
+    stable_mode.save_config("BT2", cfg)
+
+    outcome = stable_mode._failure_outcome(
+        "BT2", "story", "page did not load", failed_at,
+        __import__("random").Random(1), lambda m: None)
+    cfg = stable_mode.get_config("BT2")
+    assert outcome == "waiting"
+    assert cfg["nextStoryAt"] == (failed_at + timedelta(minutes=5)).isoformat()
+    assert cfg["nextStoryAt"] != datetime(
+        2026, 12, 9, 18, 49, tzinfo=pkt).isoformat()
+    assert "preparing today's story" in cfg["lastError"]
+    assert "Nothing was posted" in cfg["lastError"]
+    view = stable_mode.status_view("BT2", now=failed_at)
+    assert view["nextDueKind"] == "story"
+    assert view["lastPostAt"] == last_post.isoformat()
+
+    # Successful retry clears the page-load error and fail count.
+    cfg["state"] = "publishing"
+    stable_mode.save_config("BT2", cfg)
+    # Exercise publish_one's success bookkeeping through a fake worker.
+    monkeypatch.setattr(stable_mode, "make_image", lambda *a, **k: "/tmp/card.png")
+    monkeypatch.setattr(
+        stable_mode, "write_text", lambda *a, **k: "Complete story caption.")
+    outcome = stable_mode.publish_one(
+        "BT2", "story", lambda account, fn: (True, "story published"),
+        now=failed_at + timedelta(minutes=5),
+        fetch=lambda topic: [])
+    cfg = stable_mode.get_config("BT2")
+    assert outcome == "published"
+    assert cfg["lastError"] == "" and cfg["lastErrorAt"] is None
+    assert cfg["fails"] == 0
+    assert cfg["lastStoryAt"] == (
+        failed_at + timedelta(minutes=5)).isoformat()
+
+
+def test_hunting_progress_per_account_total_and_no_stale_queued(monkeypatch):
+    central.clear()
+    # Exact screenshot shape: BT1 running but phase/detail queued,
+    # BT2 waiting in queue, no progress shown.
+    central._RUNS["hunting"] = {
+        "id": "hunt1", "kind": "hunting", "state": "running",
+        "running": True, "paused": False, "stopRequested": False,
+        "mode": "natural", "round": 1, "rounds": 0,
+        "startedAt": NOW.isoformat(), "finishedAt": None,
+        "phase": "working", "meta": {"quantity": 20},
+        "accounts": [
+            {"accountId": "BT1", "status": "running", "detail": "queued",
+             "phase": "queued", "runId": "run-bt1", "attempts": 1,
+             "checked": 0, "found": 0, "target": None,
+             "updatedAt": NOW.isoformat()},
+            {"accountId": "BT2", "status": "waiting",
+             "detail": "Waiting for the current analysis to finish.",
+             "phase": "queued", "runId": None, "attempts": 1,
+             "checked": 0, "found": 0, "target": None,
+             "updatedAt": NOW.isoformat()},
+        ],
+    }
+    central._LIVE.add("hunt1")
+    import analysis_engine
+    monkeypatch.setattr(
+        analysis_engine, "run_view",
+        lambda db_, run_id: {
+            "id": run_id, "accountId": "BT1", "status": "running",
+            "quantity": 20, "matchCount": 3,
+            "progress": {"stage": "checking", "checked": 42,
+                         "toCheck": 100, "matches": 3,
+                         "message": "AI check: 42 / 100 · matches 3"}})
+    view = main._central_view()["hunting"]
+    bt1, bt2 = view["accounts"]
+    assert bt1["phase"] == "checking people"
+    assert bt1["detail"] == "Checking people."
+    assert bt1["peopleChecked"] == 42 and bt1["peopleTotal"] == 100
+    assert bt1["matchesFound"] == 3 and bt1["matchesTarget"] == 20
+    assert bt2["phase"] == "waiting for current analysis"
+    assert view["progress"]["peopleChecked"] == 42
+    assert view["progress"]["peopleTotal"] == 100
+    assert view["progress"]["matchesFound"] == 3
+    # Live update on next poll.
+    monkeypatch.setattr(
+        analysis_engine, "run_view",
+        lambda db_, run_id: {
+            "id": run_id, "accountId": "BT1", "status": "running",
+            "quantity": 20, "matchCount": 4,
+            "progress": {"checked": 55, "toCheck": 100, "matches": 4}})
+    view = main._central_view()["hunting"]
+    assert view["progress"]["peopleChecked"] == 55
+    assert view["progress"]["matchesFound"] == 4
+    central.clear()
+
+
+class _StoryPreviewPage(_Page):
+    """Share to Story preview: first two clicks swallowed, third works
+    only after scrolling; button uses capital-S variant."""
+
+    def __init__(self):
+        super().__init__(correct_input=True)
+        self.url = "https://www.facebook.com/stories/create"
+        self.share_clicks = 0
+        self.scrolled = False
+        self.mouse = type("Mouse", (), {"wheel": lambda *a: None})()
+
+    def evaluate(self, script):
+        self.scrolled = True
+        return None
+
+    def visible(self, selector):
+        if "Share to" in selector or 'text-is("Share")' in selector:
+            return not self.shared
+        return super().visible(selector)
+
+    def inner_text(self, selector):
+        if self.shared:
+            return "Your story has been shared"
+        return "Preview Share to Story Discard"
+
+
+def test_story_share_preview_swallowed_clicks_retry_scroll_complete():
+    page = _StoryPreviewPage()
+    worker = _worker(page)
+    worker._stable_attach_image = lambda p, path, ctx, sels: True
+    worker._stable_preview_present = lambda p, baseline=None: True
+    worker._wait_for_visible = lambda p, sels, timeout_ms=5000: True
+    worker._stable_first_visible = lambda p, sels: (
+        None if page.shared else _Locator(p, sels[0]))
+
+    def click_share(p, sels):
+        page.share_clicks += 1
+        if page.share_clicks >= 3 and page.scrolled:
+            page.shared = True
+            page.url = "https://www.facebook.com/"
+        return True
+
+    worker._click_first_visible = click_share
+    ok, detail = worker.create_story(
+        page, "Complete story caption.", "/tmp/card.png", CTX)
+    assert (ok, detail) == (True, "story published")
+    assert page.share_clicks == 3 and page.scrolled
+
+
+def test_story_share_stuck_preview_is_retryable_not_unconfirmed():
+    page = _StoryPreviewPage()
+    worker = _worker(page)
+    worker._stable_attach_image = lambda p, path, ctx, sels: True
+    worker._stable_preview_present = lambda p, baseline=None: True
+    worker._wait_for_visible = lambda p, sels, timeout_ms=5000: True
+    worker._stable_first_visible = lambda p, sels: _Locator(p, sels[0])
+    worker._click_first_visible = lambda p, sels: True
+    ok, detail = worker.create_story(
+        page, "Complete story caption.", "/tmp/card.png", CTX)
+    assert not ok
+    assert detail == "Share to story did not complete (nothing posted)"
+    assert stable_mode.is_composer_error(detail)

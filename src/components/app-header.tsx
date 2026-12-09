@@ -16,6 +16,8 @@ export function AppHeader() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (r) => r.location.pathname });
   const workingAsAll = state.workingAsAll === true || pathname === "/all-accounts";
+  const selectorAccounts = state.accounts.filter((a) =>
+    !(state.staleAccountIds ?? []).includes(a.id));
 
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-card/90 px-3 backdrop-blur sm:px-5">
@@ -41,10 +43,10 @@ export function AppHeader() {
             <SelectValue placeholder={t("Pick account")} />
           </SelectTrigger>
           <SelectContent>
-            {state.accounts.length > 0 && (
+            {selectorAccounts.length > 0 && (
               <SelectItem value="__all__">{t("Working as all")}</SelectItem>
             )}
-            {state.accounts.map((a) => (
+            {selectorAccounts.map((a) => (
               <SelectItem key={a.id} value={a.id}>
                 <span className="flex items-center gap-2">
                   {a.name}
@@ -56,7 +58,7 @@ export function AppHeader() {
         </Select>
         {workingAsAll ? (
           <span className="hidden text-xs text-muted-foreground 2xl:inline">
-            {state.accounts.length} {t("accounts")}
+            {selectorAccounts.length} {t("accounts")}
           </span>
         ) : activeAccount && (
           <span className="hidden items-center gap-2 2xl:flex">

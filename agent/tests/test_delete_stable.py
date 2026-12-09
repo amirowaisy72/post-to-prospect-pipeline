@@ -602,7 +602,7 @@ class TestStableLoop:
         assert cfg["state"] == "waiting"
         assert cfg["fails"] == 2
         assert cfg["lastErrorAt"] == NOW.isoformat()
-        assert cfg["nextPostAt"] == (NOW + timedelta(minutes=5)).isoformat()
+        assert cfg["nextPostAt"] == (NOW + timedelta(minutes=2)).isoformat()
         assert stable_mode.clear_transient_bitbrowser_errors(["A"], now=NOW) == ["A"]
         cfg = stable_mode.get_config("A")
         assert cfg["lastError"] == "" and cfg["lastErrorAt"] is None
@@ -829,7 +829,7 @@ class _FakePage:
 
 def _worker(page, session="ok"):
     w = facebook.FacebookWorker.__new__(facebook.FacebookWorker)
-    w._load = lambda p, url, ctx, label: session == "ok"
+    w._load = lambda p, url, ctx, label, timeout_ms=20000: session == "ok"
     w.check_session = lambda p, ctx=None: session
     w.detect_block = lambda p: None
     w.dismiss_known_popups = lambda p, ctx=None: 0

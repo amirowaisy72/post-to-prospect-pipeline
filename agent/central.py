@@ -207,6 +207,33 @@ def view() -> dict:
             entry.setdefault("checked", 0)
             entry.setdefault("found", 0)
             entry.setdefault("target", None)
+            entry.setdefault("sourcesChecked", 0)
+            entry.setdefault("sourcesTotal", None)
+            entry.setdefault("postsScraped", 0)
+            entry.setdefault("postsTarget", None)
+            entry.setdefault("peopleChecked", int(entry.get("checked") or 0)
+                             if run.get("kind") == "hunting" else 0)
+            entry.setdefault("peopleTotal", entry.get("target")
+                             if run.get("kind") == "hunting" else None)
+            entry.setdefault("matchesFound", int(entry.get("found") or 0)
+                             if run.get("kind") == "hunting" else 0)
+            entry.setdefault("matchesTarget", None)
+            # Never show stale queued wording for work already running
+            # or waiting on the sequential hunting model.
+            if entry.get("status") == "running" and entry.get("phase") in (
+                    None, "", "queued", "running"):
+                entry["phase"] = (
+                    "checking people" if run.get("kind") == "hunting"
+                    else "working")
+            if entry.get("status") == "running" and str(
+                    entry.get("detail") or "").strip().lower() in (
+                    "queued", "waiting its turn.", "running."):
+                entry["detail"] = (
+                    "Checking people." if run.get("kind") == "hunting"
+                    else "Working.")
+            if entry.get("status") == "waiting" and entry.get("phase") in (
+                    None, "", "queued"):
+                entry["phase"] = "waiting"
         run["progress"] = {
             "checked": sum(int(a.get("checked") or 0)
                            for a in run.get("accounts", [])),
@@ -217,6 +244,30 @@ def view() -> dict:
             "targetPerAccount": next(
                 (a.get("target") for a in run.get("accounts", [])
                  if a.get("target")), None),
+            "sourcesChecked": sum(
+                int(a.get("sourcesChecked") or 0)
+                for a in run.get("accounts", [])),
+            "sourcesTotal": sum(
+                int(a.get("sourcesTotal") or 0)
+                for a in run.get("accounts", [])) or None,
+            "postsScraped": sum(
+                int(a.get("postsScraped") or 0)
+                for a in run.get("accounts", [])),
+            "postsTarget": sum(
+                int(a.get("postsTarget") or 0)
+                for a in run.get("accounts", [])) or None,
+            "peopleChecked": sum(
+                int(a.get("peopleChecked") or 0)
+                for a in run.get("accounts", [])),
+            "peopleTotal": sum(
+                int(a.get("peopleTotal") or 0)
+                for a in run.get("accounts", [])) or None,
+            "matchesFound": sum(
+                int(a.get("matchesFound") or 0)
+                for a in run.get("accounts", [])),
+            "matchesTarget": sum(
+                int(a.get("matchesTarget") or 0)
+                for a in run.get("accounts", [])) or None,
         }
         stamps = [a.get("updatedAt") for a in run.get("accounts", [])
                   if a.get("updatedAt")]
@@ -304,7 +355,15 @@ def _set(kind: str, account_id: str, run_id: str = "", **fields) -> None:
 def note(kind: str, account_id: str, status: str | None = None,
          detail: str | None = None, run_id: str = "",
          checked: int | None = None, found: int | None = None,
-         target: int | None = None, phase: str | None = None) -> None:
+         target: int | None = None, phase: str | None = None,
+         sources_checked: int | None = None,
+         sources_total: int | None = None,
+         posts_scraped: int | None = None,
+         posts_target: int | None = None,
+         people_checked: int | None = None,
+         people_total: int | None = None,
+         matches_found: int | None = None,
+         matches_target: int | None = None) -> None:
     """Public status/progress update (waiters / preflight in main.py)."""
     fields = {}
     if status:
@@ -319,6 +378,25 @@ def note(kind: str, account_id: str, status: str | None = None,
         fields["target"] = max(0, int(target or 0)) or None
     if phase is not None:
         fields["phase"] = str(phase)
+    if sources_checked is not None:
+        fields["sourcesChecked"] = max(0, int(sources_checked or 0))
+    if sources_total is not None:
+        fields["sourcesTotal"] = max(0, int(sources_total or 0)) or None
+    if posts_scraped is not None:
+        fields["postsScraped"] = max(0, int(posts_scraped or 0))
+    if posts_target is not None:
+        fields["postsTarget"] = max(0, int(posts_target or 0)) or None
+    if people_checked is not None:
+        fields["peopleChecked"] = max(0, int(people_checked or 0))
+        fields["checked"] = fields["peopleChecked"]
+    if people_total is not None:
+        fields["peopleTotal"] = max(0, int(people_total or 0)) or None
+        fields["target"] = fields["peopleTotal"]
+    if matches_found is not None:
+        fields["matchesFound"] = max(0, int(matches_found or 0))
+        fields["found"] = fields["matchesFound"]
+    if matches_target is not None:
+        fields["matchesTarget"] = max(0, int(matches_target or 0)) or None
     if fields:
         _set(kind, account_id, run_id, **fields)
 
@@ -486,6 +564,28 @@ class _Control:
                       phase: str | None = None) -> None:
         note(self.kind, self.account_id, run_id=self.run_id,
              checked=checked, found=found, target=target, phase=phase)
+
+    def note_scraping_progress(
+            self, *, sources_checked: int, sources_total: int | None,
+            posts_scraped: int, posts_target: int | None = None,
+            phase: str | None = None) -> None:
+        note(self.kind, self.account_id, run_id=self.run_id,
+             checked=sources_checked, found=posts_scraped,
+             target=sources_total, phase=phase,
+             sources_checked=sources_checked,
+             sources_total=sources_total,
+             posts_scraped=posts_scraped,
+             posts_target=posts_target)
+
+    def note_hunting_progress(
+            self, *, people_checked: int, people_total: int | None,
+            matches_found: int, matches_target: int | None = None,
+            phase: str | None = None) -> None:
+        note(self.kind, self.account_id, run_id=self.run_id,
+             checked=people_checked, found=matches_found,
+             target=people_total, phase=phase,
+             people_checked=people_checked, people_total=people_total,
+             matches_found=matches_found, matches_target=matches_target)
 
 
 def _call_waiter(waiter, account_id, content, kind, run_id=""):
@@ -827,6 +927,14 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                 "found": 0,
                 "target": (int((meta or {}).get("maxNew") or 0) or None)
                 if kind == "sourcing" else None,
+                "sourcesChecked": 0,
+                "sourcesTotal": None,
+                "postsScraped": 0,
+                "postsTarget": None,
+                "peopleChecked": 0,
+                "peopleTotal": None,
+                "matchesFound": 0,
+                "matchesTarget": None,
                 "phase": "queued",
                 "parallel": account_id in parallel,
                 "updatedAt": _now(),
@@ -914,6 +1022,8 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                             detail=str(content.get("detail") or "Running."),
                             jobId=content.get("jobId"),
                             runId=content.get("id") or content.get("runId"),
+                            phase=("checking people" if kind == "hunting"
+                                   else "working"),
                             waitingFor=None, retryAt=None,
                         )
                         if is_stopped(kind, run["id"]) and stopper is not None:
@@ -933,7 +1043,9 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                         _set(kind, account_id, run["id"], status="running",
                              detail=detail,
                              jobId=content.get("jobId"),
-                             runId=content.get("id") or content.get("runId"))
+                             runId=content.get("id") or content.get("runId"),
+                             phase=("checking people" if kind == "hunting"
+                                    else "working"))
                         return True, content
             admin = is_admin_mode_error(detail)
             if admin:
@@ -1030,7 +1142,12 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                                 entry.update(
                                     status="queued", detail="Waiting its turn.",
                                     jobId=None, runId=None, attempts=0,
-                                    updatedAt=_now())
+                                    checked=0, found=0,
+                                    sourcesChecked=0, sourcesTotal=None,
+                                    postsScraped=0, postsTarget=None,
+                                    peopleChecked=0, peopleTotal=None,
+                                    matchesFound=0, matchesTarget=None,
+                                    phase="queued", updatedAt=_now())
                     _persist_locked()
                 if is_stopped(kind, run["id"]):
                     break

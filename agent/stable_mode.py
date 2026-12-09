@@ -143,6 +143,9 @@ _TRANSIENT_BITBROWSER_PATTERNS = (
     "serviceapi",
     "bitbrowser.cn",
     "network/dns",
+    "bitbrowser profile is not alive",
+    "page closed",
+    "browser disconnected",
 )
 
 
@@ -175,7 +178,8 @@ def is_composer_error(message: str) -> bool:
         "post composer not found", "post textbox did not open",
         "caption incomplete", "image preview did not appear",
         "story image preview did not appear", "post button not found",
-        "share to story button not found"))
+        "share to story button not found",
+        "share to story did not complete"))
 
 
 def is_transient_bitbrowser_error(message: str) -> bool:
@@ -274,11 +278,14 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         state = "paused"
     elif state in ("off", "paused"):
         state = "scheduled"
-    due = [d for d in (_parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])) if d]
+    due = [(d, kind) for kind, d in (
+        ("post", _parse(cfg["nextPostAt"])),
+        ("story", _parse(cfg["nextStoryAt"]))) if d]
     if cfg["enabled"] and state == "error" and due and (
             is_page_load_error(cfg["lastError"])
             or is_transient_bitbrowser_error(cfg["lastError"])):
         state = "waiting"
+    next_due, next_due_kind = min(due) if due else (None, None)
     return {
         "accountId": account_id,
         "enabled": cfg["enabled"],
@@ -288,7 +295,8 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         "nextStoryAt": cfg["nextStoryAt"],
         "manualPost": bool(cfg.get("manualPost")),
         "manualStory": bool(cfg.get("manualStory")),
-        "nextDueAt": _iso(min(due)) if due else None,
+        "nextDueAt": _iso(next_due),
+        "nextDueKind": next_due_kind,
         "pausedUntil": cfg["pausedUntil"],
         "lastError": plain_stable_error(cfg["lastError"]),
         "lastErrorAt": cfg["lastErrorAt"],
@@ -1088,14 +1096,19 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
         cfg = get_config(account_id)
         cfg["state"] = "waiting"
         plain = detail
-        if any(word in detail.lower() for word in (
+        if "profile is not alive" in detail.lower():
+            plain = (f"BitBrowser profile was not alive while preparing "
+                     f"today's {kind}. Nothing was posted. Keep BitBrowser "
+                     "open and signed in; stable mode will retry "
+                     "automatically in 2 minutes.")
+        elif any(word in detail.lower() for word in (
                 "enotfound", "getaddrinfo", "serviceapi", "bitbrowser.cn")):
             plain = ("BitBrowser could not reach its service (network/DNS). "
                      "Check the internet connection, keep BitBrowser open "
                      "and signed in; stable mode will retry automatically.")
         _set_last_error(cfg, plain, now)
         cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(
-            now + timedelta(minutes=5))
+            now + timedelta(minutes=2))
         cfg["manualPost" if kind == "post" else "manualStory"] = False
         save_config(account_id, cfg)
         note(f"stable mode: waiting for BitBrowser to answer for {account_id}")
@@ -1103,12 +1116,17 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
     if is_page_load_error(detail):
         cfg = get_config(account_id)
         cfg["fails"] = int(cfg.get("fails") or 0) + 1
-        delay = (5, 15, 30, 60)[min(cfg["fails"] - 1, 3)]
+        # Same-run reload/home/profile recovery already happened in
+        # FacebookWorker._stable_gate. If Facebook still did not
+        # load, retry soon: 2m, then 5m/10m/15m — never make a
+        # transient second failure wait a full 15 minutes.
+        delay = (2, 5, 10, 15)[min(cfg["fails"] - 1, 3)]
         retry = now + timedelta(minutes=delay)
         cfg["state"] = "waiting"
         _set_last_error(
             cfg,
-            "Facebook page did not load. Stable mode will retry "
+            f"Facebook page did not load while preparing today's "
+            f"{kind}. Nothing was posted. Stable mode will retry "
             f"automatically at {retry:%H:%M}; if it keeps happening, "
             "open this account in BitBrowser and check Facebook "
             "loads and is signed in.", now)

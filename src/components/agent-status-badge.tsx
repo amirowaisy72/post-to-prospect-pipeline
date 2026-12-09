@@ -85,16 +85,20 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
         };
     }, [base, accountId]);
 
+    const visibleIds = new Set(state.accounts
+        .filter((a) => !(state.staleAccountIds ?? []).includes(a.id))
+        .map((a) => a.id));
     const nameFor = (id?: string) => {
-        if (!id) return "";
+        if (!id || !visibleIds.has(id)) return "";
         const a = state.accounts.find((x) => x.id === id);
-        return a ? a.name : id;
+        return a ? a.name : "";
     };
 
     let dot = "bg-muted-foreground";
     let label = problem || "Checking agent…";
     if (act) {
-        const unreachable = act.unreachableAccounts ?? [];
+        const unreachable = (act.unreachableAccounts ?? [])
+            .filter((id) => visibleIds.has(id));
         if (act.state === "busy") {
             dot = "bg-amber-500 animate-pulse";
             const busyIds = act.busyAccounts?.length
@@ -102,26 +106,39 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
                 : act.busyAccountId
                   ? [act.busyAccountId]
                   : [];
-            const who = busyIds.map((id) => nameFor(id)).filter(Boolean).join(" + ");
-            label = `Agents busy${who ? ` · ${who}` : ""}${act.detail ? ` · ${act.detail}` : ""}`;
+            const who = [...new Set(busyIds.map((id) => nameFor(id)).filter(Boolean))].join(" + ");
+            const detail = (act.detail ?? "")
+                .split(" · ")
+                .filter((part) => !/^acc-[a-z0-9]+:/i.test(part)
+                    || visibleIds.has(part.split(":")[0]!))
+                .map((part) => {
+                    const match = part.match(/^(acc-[a-z0-9]+):\s*(.*)$/i);
+                    return match ? `${nameFor(match[1])}: ${match[2]}` : part;
+                })
+                .join(" · ");
+            label = `Agents busy${who ? ` · ${who}` : ""}${detail ? ` · ${detail}` : ""}`;
         } else if (unreachable.length > 0 && (act.agentsOnline ?? 0) === 0) {
             dot = "bg-red-500";
             label = `${nameFor(unreachable[0]) || "Agent"} not answering`;
         } else if (act.watching) {
             dot = "bg-green-500";
-            const total = act.agentsTotal ?? 0;
-            const watching = act.watchingAccounts?.length ?? 0;
+            const total = Math.min(act.agentsTotal ?? 0, visibleIds.size || act.agentsTotal || 0);
+            const watching = (act.watchingAccounts ?? [])
+                .filter((id) => visibleIds.has(id)).length;
+            const online = Math.min(act.agentsOnline ?? total, total);
             label =
                 (allAccounts || act.staleAccount) && total > 1
-                    ? `Agents online ${act.agentsOnline ?? total}/${total} · idle · watching chats ${watching}/${total}`
+                    ? `Agents online ${online}/${total} · idle · watching chats ${watching}/${total}`
                     : "Agent online · idle · watching chats";
             if (unreachable.length > 0)
                 label += ` · ${unreachable.length} not answering`;
         } else {
             dot = "bg-green-500";
+            const total = Math.min(act.agentsTotal ?? 0, visibleIds.size || act.agentsTotal || 0);
+            const online = Math.min(act.agentsOnline ?? total, total);
             label =
-                (allAccounts || act.staleAccount) && (act.agentsTotal ?? 0) > 1
-                    ? `Agents online ${act.agentsOnline ?? act.agentsTotal}/${act.agentsTotal} · idle · not watching chats`
+                (allAccounts || act.staleAccount) && total > 1
+                    ? `Agents online ${online}/${total} · idle · not watching chats`
                     : "Agent online · idle · not watching chats";
             if (act.detail) label += ` · ${act.detail}`;
             if (unreachable.length > 0)

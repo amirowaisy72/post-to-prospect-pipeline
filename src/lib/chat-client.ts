@@ -778,7 +778,10 @@ export interface AgentActivity {
 
 export interface AgentEntry {
   accountId: string;
+  accountName?: string;
   facebookName: string;
+  accountStatus?: string;
+  accountCreatedAt?: string;
   profileId: string;
   port: number;
   role: "hub" | "sidecar";
@@ -847,6 +850,7 @@ export interface StableModeView {
   manualPost?: boolean;
   manualStory?: boolean;
   nextDueAt: string | null;
+  nextDueKind?: "post" | "story" | null;
   pausedUntil: string | null;
   lastError: string;
   lastErrorAt?: string | null;
@@ -960,6 +964,16 @@ export interface CentralAccountStatus {
   checked?: number | null;
   found?: number | null;
   target?: number | null;
+  /** Scraping progress: sources completed/total and posts scraped. */
+  sourcesChecked?: number | null;
+  sourcesTotal?: number | null;
+  postsScraped?: number | null;
+  postsTarget?: number | null;
+  /** Hunting progress: people checked/total and matches found. */
+  peopleChecked?: number | null;
+  peopleTotal?: number | null;
+  matchesFound?: number | null;
+  matchesTarget?: number | null;
   updatedAt?: string | null;
 }
 
@@ -1001,6 +1015,14 @@ export interface CentralRun {
     found: number;
     target?: number | null;
     targetPerAccount?: number | null;
+    sourcesChecked?: number;
+    sourcesTotal?: number | null;
+    postsScraped?: number;
+    postsTarget?: number | null;
+    peopleChecked?: number;
+    peopleTotal?: number | null;
+    matchesFound?: number;
+    matchesTarget?: number | null;
   } | null;
 }
 

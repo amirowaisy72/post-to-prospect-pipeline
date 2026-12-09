@@ -392,15 +392,19 @@ describe("Agent Control page", () => {
           startedAt: null, logFile: "", stableMode: null,
         })),
       });
-      if (path.includes("/agent/status")) return jsonResponse({
-        ...STATUS, staleAccount: true, accountId: "acc-1",
-      });
+      if (path.includes("/agent/status")) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return jsonResponse({
+          detail: "The agent is busy and did not answer this request — work may already be running. Check Agents/Data Sourcing before retrying.",
+        }, 503);
+      }
       return (base as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
     }));
     await renderAt("/agent-control");
     expect(await screen.findByText(/Agents online 2\/2/)).toBeInTheDocument();
     expect(await screen.findByText("Online")).toBeInTheDocument();
     expect(screen.queryByText("Agent offline")).toBeNull();
+    expect(screen.queryByText("Agent busy")).toBeNull();
     expect(screen.queryByText(/Chat agent is not running/)).toBeNull();
   });
 

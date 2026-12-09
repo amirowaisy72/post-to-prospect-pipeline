@@ -319,6 +319,14 @@ export interface AppState {
   defaultAccountId: string;
   /** Working-as-all mode: persists across tabs/reload until one account is chosen. */
   workingAsAll?: boolean;
+  /** Browser-local accounts the agent no longer serves/maps. Their
+   * records and data are retained, but they are hidden from the
+   * Working-as selector until mapped/served again. */
+  staleAccountIds?: string[];
+  /** Local account ids present at first agent reconciliation. New
+   * accounts created later are not marked stale merely because they
+   * have not been mapped yet. */
+  agentKnownAccountIds?: string[];
   threads: ChatThread[];
   chatMessages: ChatMessage[];
   chatScript: ChatScript;
