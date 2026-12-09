@@ -3364,49 +3364,100 @@ class FacebookWorker:
                 time.sleep(0.5)
         return None
 
-    def _stable_attach_image(self, page, image_path, ctx, button_selectors) -> bool:
-        """Attach an image: the hidden file input first, the
-        file-chooser flow as fallback. True when a preview shows."""
-        attached = False
+    def _stable_image_sources(self, page):
+        sources = []
         try:
-            inputs = page.locator('input[type="file"]')
-            if inputs.count() > 0:
-                inputs.first.set_input_files(image_path)
-                attached = True
-        except Exception:
-            attached = False
-        if not attached:
-            button = self._stable_first_visible(page, button_selectors)
-            if button is None:
-                return False
-            try:
-                with page.expect_file_chooser(timeout=8000) as chooser:
-                    button.click(timeout=5000)
-                chooser.value.set_files(image_path)
-                attached = True
-            except Exception:
-                # The click may have opened a hidden input instead.
+            imgs = page.locator(
+                'div[role="dialog"] img, img[src^="blob:"], '
+                'img[src^="data:image"]')
+            for i in range(min(imgs.count(), 30)):
                 try:
-                    inputs = page.locator('input[type="file"]')
-                    if inputs.count() > 0:
-                        inputs.first.set_input_files(image_path)
-                        attached = True
+                    item = imgs.nth(i) if hasattr(imgs, "nth") else imgs.first
+                    src = item.get_attribute("src") if hasattr(
+                        item, "get_attribute") else None
                 except Exception:
-                    attached = False
-        if not attached:
-            return False
-        # Wait for the preview before typing / posting.
-        for _ in range(20):
-            try:
-                if page.locator(
-                        'div[role="dialog"] img, img[src^="blob:"]').count() > 0:
-                    return True
-            except Exception:
-                pass
+                    src = None
+                sources.append(src or f"image-{i}")
+        except Exception:
+            pass
+        return sources
+
+    def _stable_preview_present(self, page, baseline=None) -> bool:
+        baseline = baseline if baseline is not None else getattr(
+            self, "_stable_preview_baseline", [])
+        current = self._stable_image_sources(page)
+        if any(src not in baseline for src in current):
+            return True
+        # Attachment controls only appear for an uploaded item; the
+        # profile avatar alone must never count as a poster preview.
+        return self._stable_first_visible(page, (
+            'div[role="dialog"] [aria-label="Remove photo"]',
+            'div[role="dialog"] [aria-label="Remove attachment"]',
+            '[aria-label="Remove photo"]',
+            '[aria-label="Remove attachment"]',
+        )) is not None
+
+    def _stable_wait_preview(self, page, baseline, tries=10) -> bool:
+        for _ in range(tries):
+            if self._stable_preview_present(page, baseline):
+                return True
             try:
                 page.wait_for_timeout(500)
             except Exception:
                 time.sleep(0.5)
+        return self._stable_preview_present(page, baseline)
+
+    def _stable_attach_image(self, page, image_path, ctx, button_selectors) -> bool:
+        """Attach an image and require a NEW preview (not avatar)."""
+        baseline = self._stable_image_sources(page)
+        self._stable_preview_baseline = baseline
+        if self._stable_preview_present(page, baseline):
+            return True
+        selectors = (
+            'div[role="dialog"] input[type="file"][accept*="image"]',
+            'div[role="dialog"] input[type="file"]',
+            'input[type="file"][accept*="image"]',
+            'input[type="file"]',
+        )
+        tried = set()
+        for selector in selectors:
+            try:
+                inputs = page.locator(selector)
+                count = min(inputs.count(), 10)
+            except Exception:
+                continue
+            for i in range(count):
+                if (selector, i) in tried:
+                    continue
+                tried.add((selector, i))
+                try:
+                    item = inputs.nth(i) if hasattr(inputs, "nth") else inputs.first
+                    item.set_input_files(image_path)
+                except Exception:
+                    continue
+                if self._stable_wait_preview(page, baseline, tries=6):
+                    return True
+        button = self._stable_first_visible(page, button_selectors)
+        if button is not None:
+            try:
+                with page.expect_file_chooser(timeout=8000) as chooser:
+                    button.click(timeout=5000)
+                chooser.value.set_files(image_path)
+                if self._stable_wait_preview(page, baseline, tries=20):
+                    return True
+            except Exception:
+                pass
+            # Click may have exposed the correct hidden input.
+            for selector in selectors:
+                try:
+                    inputs = page.locator(selector)
+                    if inputs.count() > 0:
+                        item = inputs.nth(0) if hasattr(inputs, "nth") else inputs.first
+                        item.set_input_files(image_path)
+                        if self._stable_wait_preview(page, baseline, tries=10):
+                            return True
+                except Exception:
+                    continue
         return False
 
     @staticmethod
@@ -3440,6 +3491,71 @@ class FacebookWorker:
             pass
         return any(want in norm(c) for c in candidates)
 
+    def _stable_find_textbox(self, page, tries=12):
+        selectors = (
+            'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
+            'div[role="dialog"] [role="textbox"]',
+            'div[role="dialog"] div[contenteditable="true"]',
+            'div[role="dialog"] [contenteditable="true"]',
+            'div[role="dialog"] div[contenteditable]',
+            '[contenteditable="true"][aria-label^="What\'s on your mind"]',
+        )
+        for attempt in range(tries):
+            box = self._stable_first_visible(page, selectors)
+            if box is not None:
+                return box
+            if attempt in (2, 6):
+                # Empty Create post dialog: click its prompt/body to
+                # materialise/focus the editor variant Facebook uses.
+                self._click_first_visible(page, (
+                    'div[role="dialog"] [aria-label^="What\'s on your mind"]',
+                    'div[role="dialog"] div[role="button"]:has-text("What\'s on your mind")',
+                    'div[role="dialog"] p',
+                    'div[role="dialog"]',
+                ))
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        return (self._stable_first_visible(page, selectors)
+                or self._stable_wait_visible(page, selectors, tries=1))
+
+    def _stable_ensure_caption(self, page, box, text: str) -> bool:
+        """Type, verify, and repair a truncated caption before Post."""
+        for attempt in range(3):
+            try:
+                box.click(timeout=4000)
+            except Exception:
+                pass
+            if attempt == 0:
+                self._human_type(page, text)
+            else:
+                keyboard = getattr(page, "keyboard", None)
+                try:
+                    if keyboard is not None:
+                        keyboard.press("Control+A")
+                        keyboard.press("Backspace")
+                        if hasattr(keyboard, "insert_text"):
+                            keyboard.insert_text(text)
+                        else:
+                            self._human_type(page, text)
+                    elif hasattr(box, "fill"):
+                        box.fill(text)
+                    else:
+                        self._human_type(page, text)
+                except Exception:
+                    try:
+                        self._human_type(page, text)
+                    except Exception:
+                        pass
+            try:
+                page.wait_for_timeout(800)
+            except Exception:
+                time.sleep(0.8)
+            if self._stable_caption_present(page, box, text):
+                return True
+        return False
+
     def create_post(self, page, text: str, image_path: str = "",
                     ctx: dict | None = None) -> tuple[bool, str]:
         """Publish one post on the account's own profile, with the
@@ -3448,30 +3564,53 @@ class FacebookWorker:
         never resent by the caller. Never raises."""
         ctx = ctx or {"note": lambda m: None, "should_stop": lambda: False}
         try:
-            gate = self._stable_gate(
-                page, f"{self.base_url}/me", ctx, "stable-post")
-            if gate:
-                return False, gate
-            try:
-                page.wait_for_timeout(2000)
-            except Exception:
-                time.sleep(2)
-            if not self._click_first_visible(page, (
+            box = None
+            textbox_selectors = (
+                'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
+                'div[role="dialog"] [contenteditable="true"]',
+                '[contenteditable="true"][aria-label^="What\'s on your mind"]',
+            )
+            opener_selectors = (
                 '[aria-label^="What\'s on your mind"]',
                 'div[role="button"]:has-text("What\'s on your mind")',
                 '[aria-label="Create a post"]',
                 'div[role="button"]:has-text("Create post")',
-            )):
-                self._stable_snap(page, "stable-post-no-composer", ctx)
-                return False, "post composer not found (nothing posted)"
-            box = self._stable_wait_visible(page, (
-                'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
-                'div[role="dialog"] [contenteditable="true"]',
-                '[contenteditable="true"][aria-label^="What\'s on your mind"]',
-            ))
+                '[aria-label="Create post"]',
+                'div[role="button"]:has-text("Write something")',
+            )
+            for url in (f"{self.base_url}/me", self.base_url,
+                        f"{self.base_url}/me"):
+                gate = self._stable_gate(page, url, ctx, "stable-post")
+                if gate:
+                    return False, gate
+                try:
+                    page.wait_for_timeout(2000)
+                except Exception:
+                    time.sleep(2)
+                try:
+                    self.dismiss_known_popups(page, ctx)
+                except Exception:
+                    pass
+                box = self._stable_find_textbox(page, tries=2)
+                if box is not None:
+                    break
+                if self._click_first_visible(page, opener_selectors):
+                    box = self._stable_find_textbox(page, tries=16)
+                    if box is not None:
+                        break
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                try:
+                    page.mouse.wheel(0, 600)
+                except Exception:
+                    pass
             if box is None:
-                self._stable_snap(page, "stable-post-no-textbox", ctx)
-                return False, "post textbox did not open (nothing posted)"
+                self._stable_snap(page, "stable-post-no-composer", ctx)
+                if self._stable_first_visible(page, ('div[role="dialog"]',)):
+                    return False, "post textbox did not open (nothing posted)"
+                return False, "post composer not found (nothing posted)"
             if image_path:
                 if not self._stable_attach_image(page, image_path, ctx, (
                         'div[role="dialog"] [aria-label="Photo/video"]',
@@ -3484,19 +3623,13 @@ class FacebookWorker:
                     'div[role="dialog"] div[contenteditable="true"][role="textbox"]',
                     'div[role="dialog"] [contenteditable="true"]',
                 )) or box
-            try:
-                box.click(timeout=4000)
-            except Exception:
-                pass
-            self._human_type(page, text)
-            try:
-                page.wait_for_timeout(800)
-            except Exception:
-                time.sleep(0.8)
-            if not self._stable_caption_present(page, box, text):
+            if not self._stable_ensure_caption(page, box, text):
                 self._stable_snap(page, "stable-post-caption-incomplete", ctx)
                 return False, ("caption incomplete in composer (nothing posted) - "
                                "retryable: the full caption text was not present before Post")
+            if image_path and hasattr(self, "_stable_preview_baseline") and not self._stable_preview_present(page):
+                self._stable_snap(page, "stable-post-no-preview", ctx)
+                return False, "image preview did not appear (nothing posted)"
             if self._stable_dry_run():
                 self._stable_snap(page, "stable-post-dry-run", ctx)
                 return False, "dry run: stopped before the final Post click (nothing posted)"
@@ -3603,6 +3736,9 @@ class FacebookWorker:
                 except Exception:
                     pass
                 self._human_type(page, text)
+            if image_path and hasattr(self, "_stable_preview_baseline") and not self._stable_preview_present(page):
+                self._stable_snap(page, "stable-story-no-preview", ctx)
+                return False, "story image preview did not appear (nothing posted)"
             if self._stable_dry_run():
                 self._stable_snap(page, "stable-story-dry-run", ctx)
                 return False, "dry run: stopped before the final Share click (nothing posted)"

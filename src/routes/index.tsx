@@ -17,6 +17,7 @@ import { AccountStatusBadge } from "@/components/badges";
 import { PageHeader } from "@/components/page-header";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { isAgentDownError } from "@/lib/agent-error";
 import { dashboardStats, type DashboardStats } from "@/lib/chat-client";
 import { fmtAgo } from "@/lib/format";
 import { useT } from "@/lib/i18n";
@@ -61,7 +62,7 @@ function Dashboard() {
       setStats(r.value);
       setOffline(false);
     } else {
-      setOffline(true);
+      setOffline(isAgentDownError(r.error));
     }
   }, [agentUrl]);
   useEffect(() => {

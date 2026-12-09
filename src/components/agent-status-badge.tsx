@@ -13,6 +13,7 @@ interface Act {
     agentsOnline?: number;
     agentsTotal?: number;
     online?: boolean;
+    staleAccount?: boolean;
 }
 
 export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolean }) {
@@ -65,8 +66,11 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
                     setProblem("Checking agent…");
                     if (timeouts.current >= 3) setAct(null);
                 } else {
-                    setProblem("Agent offline");
-                    setAct(null);
+                    timeouts.current += 1;
+                    setProblem(
+                        timeouts.current >= 3 ? "Agent offline" : "Checking agent…",
+                    );
+                    if (timeouts.current >= 3) setAct(null);
                 }
             } finally {
                 window.clearTimeout(timer);
@@ -93,8 +97,13 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
         const unreachable = act.unreachableAccounts ?? [];
         if (act.state === "busy") {
             dot = "bg-amber-500 animate-pulse";
-            const who = nameFor(act.busyAccountId || act.busyAccounts?.[0]);
-            label = `Agent busy${who ? ` · ${who}` : ""}${act.detail ? ` · ${act.detail}` : ""}`;
+            const busyIds = act.busyAccounts?.length
+                ? act.busyAccounts
+                : act.busyAccountId
+                  ? [act.busyAccountId]
+                  : [];
+            const who = busyIds.map((id) => nameFor(id)).filter(Boolean).join(" + ");
+            label = `Agents busy${who ? ` · ${who}` : ""}${act.detail ? ` · ${act.detail}` : ""}`;
         } else if (unreachable.length > 0 && (act.agentsOnline ?? 0) === 0) {
             dot = "bg-red-500";
             label = `${nameFor(unreachable[0]) || "Agent"} not answering`;
@@ -103,7 +112,7 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
             const total = act.agentsTotal ?? 0;
             const watching = act.watchingAccounts?.length ?? 0;
             label =
-                allAccounts && total > 1
+                (allAccounts || act.staleAccount) && total > 1
                     ? `Agents online ${act.agentsOnline ?? total}/${total} · idle · watching chats ${watching}/${total}`
                     : "Agent online · idle · watching chats";
             if (unreachable.length > 0)
@@ -111,7 +120,7 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
         } else {
             dot = "bg-green-500";
             label =
-                allAccounts && (act.agentsTotal ?? 0) > 1
+                (allAccounts || act.staleAccount) && (act.agentsTotal ?? 0) > 1
                     ? `Agents online ${act.agentsOnline ?? act.agentsTotal}/${act.agentsTotal} · idle · not watching chats`
                     : "Agent online · idle · not watching chats";
             if (act.detail) label += ` · ${act.detail}`;

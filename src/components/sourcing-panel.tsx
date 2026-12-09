@@ -123,7 +123,7 @@ export function SourcesPanel() {
             {tr("No account yet —")} <Link to="/accounts" className="font-medium text-primary hover:underline">{tr("create an account")}</Link> {tr("first.")}
           </div>
         )}
-        {!online && (
+        {!online && !job && (
           <div className="mx-6 mb-4 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
             {tr("The agent is not running — start run-agent.bat.")}
           </div>
@@ -535,6 +535,7 @@ function ScrapeDialog({
     if (!source) return;
     const n = Math.max(1, Math.min(200, Math.floor(Number(limit)) || 20));
     setBusy(true);
+    toast.info(`Scraping starting: ${source.name}`);
     const r = await startScrape(state.settings.agentUrl, {
       accountId: source.accountId || state.activeAccountId,
       source,
@@ -564,7 +565,7 @@ function ScrapeDialog({
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>{tr("Cancel")}</Button>
-          <Button onClick={go} disabled={busy}>{tr("Start scraping")}</Button>
+          <Button onClick={go} disabled={busy}>{busy ? tr("Starting…") : tr("Start scraping")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -27,13 +27,18 @@ export function useLiveJob(): {
   const [online, setOnline] = useState(true);
   const [finished, setFinished] = useState<AgentJob | null>(null);
   const lastId = useRef<string | null>(null);
+  const failures = useRef(0);
 
   const poll = useCallback(async () => {
     const r = await listJobs(agentUrl);
     if (!r.ok) {
-      setOnline(false);
+      failures.current += 1;
+      // A live scraping job proves the agent is running; one slow
+      // or dropped poll must not flip the page to agent-down.
+      if (!lastId.current && failures.current >= 3) setOnline(false);
       return;
     }
+    failures.current = 0;
     setOnline(true);
     // Prefer the job that is running now over one waiting in the queue.
     const live =

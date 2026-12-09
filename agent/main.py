@@ -209,6 +209,9 @@ async def _lifespan(_app: FastAPI):
             restored = chat.restore_queue()  # queued first messages survive a restart / power cut
         if restored:
             _ensure_start_queue_thread()
+        if _restore_own_watch():
+            agent_log("chat watcher restored for this account")
+        _ensure_watch_supervisor()
         if not _agents.is_sidecar():
             audit.start(db)  # people still waiting for their audit (local AI only)
             if _agents.multi_agent_active():
@@ -396,6 +399,36 @@ async def _account_router(request: Request, call_next):
         if account_id != _agents.hub_account_id():
             from starlette.responses import JSONResponse as _JSONResponse
 
+            # Stale browser selection (old Master/deleted account):
+            # polling and watch-arming must settle calmly, never spam
+            # 409s or false watcher failures. Shared-DB reads/stop
+            # still run locally so a live BT2 job can always stop.
+            stale = {"staleAccount": True, "accountId": account_id}
+            if (method, path) == ("POST", "/chat/watch"):
+                return _JSONResponse(content={
+                    **stale, "watching": False, "threads": 0,
+                    "detail": "stale account — watcher not started"})
+            if (method, path) == ("GET", "/chat/threads"):
+                return _JSONResponse(content={
+                    **stale, "threads": [], "watching": False,
+                    "stopped": False})
+            if (method, path) == ("GET", "/chat/limits"):
+                return _JSONResponse(content={
+                    **stale, "paused": False, "until": None, "reason": "",
+                    "queued": 0, "newChatsToday": 0, "commentsToday": 0})
+            if (method, path) == ("GET", "/agent/logs"):
+                return _JSONResponse(content={**stale, "lines": []})
+            if (method, path) == ("POST", "/agent/unwatch"):
+                return _JSONResponse(content={**stale, "watching": False})
+            if (method, path) in {
+                    ("GET", "/chat/messages"),
+                    ("GET", "/agent/status"),
+                    ("GET", "/chat/friend-settings"),
+                    ("GET", "/members/settings"),
+                    ("POST", "/stop"),
+                    ("POST", "/agent/jobs/pause")} or (
+                    method == "GET" and _route_matches(path, "/jobs/{id}")):
+                return await call_next(request)
             return _JSONResponse(status_code=409, content={
                 "detail": "That account is not linked to an agent. "
                           "Link its BitBrowser profile in Agent Control first."})
@@ -954,6 +987,15 @@ def _chat_watch_loop():
                     "watch list is for another agent's account - stopping this watch")
                 chat.clear_watch()
                 return
+            if chat.watched_count() == 0:
+                # Armed watcher with no approved chats yet: stay
+                # truthfully "watching" without opening Messenger
+                # every poll or competing for the browser.
+                for _ in range(chat.WATCH_POLL_SECONDS):
+                    if not chat.is_watching() or chat.stop_requested():
+                        return
+                    time.sleep(1)
+                continue
             account = _browser_account(chat.watch_account_id())
 
             def _pass(page):
@@ -975,6 +1017,48 @@ def _ensure_watch_thread():
         return
     _watch_thread = threading.Thread(target=_chat_watch_loop, daemon=True)
     _watch_thread.start()
+
+
+def _own_watch_account() -> str:
+    if _agents.is_sidecar():
+        return _agents.own_account_id()
+    if _agents.multi_agent_active():
+        return _agents.hub_account_id()
+    return chat.watch_account_id()
+
+
+def _restore_own_watch() -> bool:
+    """Auto-start this process account's persisted watcher."""
+    if chat.stopped_by_owner():
+        return False
+    account_id = _own_watch_account()
+    restored = chat.restore_watch(account_id) if account_id else False
+    if restored or chat.is_watching():
+        _ensure_watch_thread()
+        _ensure_drafter_thread()
+        return True
+    return False
+
+
+_watch_supervisor_thread = None
+
+
+def _watch_supervisor_loop():
+    while True:
+        try:
+            _restore_own_watch()
+        except Exception as exc:  # noqa: BLE001 - retry next pass
+            agent_log(f"chat watcher restore failed: {exc}")
+        time.sleep(30)
+
+
+def _ensure_watch_supervisor():
+    global _watch_supervisor_thread
+    if _watch_supervisor_thread is not None and _watch_supervisor_thread.is_alive():
+        return
+    _watch_supervisor_thread = threading.Thread(
+        target=_watch_supervisor_loop, daemon=True)
+    _watch_supervisor_thread.start()
 
 
 _start_queue_thread = None
@@ -2605,6 +2689,13 @@ async def chat_watch_endpoint(request: Request):
         return JSONResponse(
             status_code=400, content={"detail": "accountId is required"}
         )
+    if _agents.multi_agent_active() and account_id not in (
+            _agents.hub_account_id(), *_agents.sidecar_accounts()):
+        return {"watching": False, "threads": 0, "staleAccount": True,
+                "detail": "stale account — watcher not started"}
+    if _agents.is_sidecar() and account_id != _agents.own_account_id():
+        return {"watching": False, "threads": 0, "staleAccount": True,
+                "detail": "stale account — watcher not started"}
     threads = body.get("threads") or []
     if not isinstance(threads, list):
         return JSONResponse(
@@ -3556,13 +3647,22 @@ def agent_status_endpoint(accountId: str = ""):
     headed, browser state, watching + watched threads, last session
     check, sends today for the account. Never launches a browser —
     the browser field only reports the cached page."""
-    account_id = _browser_account(accountId)
+    requested = (accountId or "").strip()
+    stale = bool(
+        requested and _agents.multi_agent_active()
+        and requested not in _agents.mapped_accounts())
+    # Working as all with a stale active account: report the hub
+    # agent truthfully instead of Agent offline/not linked.
+    account_id = _browser_account(
+        _agents.hub_account_id() if stale else accountId)
     today = datetime.now(timezone.utc).date().isoformat()
     profile = profile_dir(account_id)
     import bitbrowser as _bb
 
     return {
         "online": True,
+        "staleAccount": stale,
+        "accountId": account_id,
         "profile": str(profile),
         "profileExists": profile.exists(),
         "headed": BROWSER.headed(account_id),
@@ -3575,7 +3675,7 @@ def agent_status_endpoint(accountId: str = ""):
         "lastSessionCheck": _LAST_SESSION_CHECK or None,
         "sendsToday": chat.count_sent_today(account_id),
         "sendsTodayDate": today,
-        "stableMode": stable_mode.status_view((accountId or "").strip()),
+        "stableMode": stable_mode.status_view(account_id),
     }
 
 
@@ -3841,7 +3941,13 @@ _CENTRAL_KINDS = ("sourcing", "scraping", "hunting")
 def _central_account_ids(body: dict) -> list[str]:
     raw = body.get("accountIds")
     if isinstance(raw, list) and raw:
-        return [str(a).strip() for a in raw if str(a).strip()]
+        ids = [str(a).strip() for a in raw if str(a).strip()]
+        if _agents.multi_agent_active():
+            mapped = set(_agents.mapped_accounts())
+            # Drop stale browser accounts (old Master) so they cannot
+            # sit in front of BT1/BT2 in the central queue.
+            ids = [a for a in ids if a in mapped]
+        return ids
     mapped = _agents.mapped_accounts()
     if mapped:
         return mapped
@@ -3850,9 +3956,14 @@ def _central_account_ids(body: dict) -> list[str]:
 
 
 def _central_parallel(ids: list[str]) -> set[str]:
+    """Every mapped account starts its own duty concurrently.
+
+    Hub and sidecars are separate processes/profiles; duplicate
+    sources remain prevented by the shared source claim, and starts
+    are still staggered for safety pacing."""
     if not _agents.multi_agent_active():
         return set()
-    return set(ids) & set(_agents.sidecar_accounts())
+    return set(ids) & set(_agents.mapped_accounts())
 
 
 def _central_port(account_id: str) -> int | None:
@@ -3930,8 +4041,8 @@ def _central_options(body: dict, kind: str = "") -> dict:
         "mode": "natural" if natural else "once",
         "rounds": int(_num("rounds", 0, 0, 100)) if natural else 1,
         "intervalSeconds": interval,
-        "paceSeconds": _num("paceSeconds", 15, 0, 600),
-        "staggerSeconds": _num("staggerSeconds", 10, 0, 300),
+        "paceSeconds": _num("paceSeconds", 2, 0, 600),
+        "staggerSeconds": _num("staggerSeconds", 2, 0, 300),
         "maxAttempts": int(_num("maxAttempts", 5, 1, 10)),
         "retryDelaySeconds": _num("retryDelaySeconds", 10, 1, 120),
         "dailyCap": int(_num("dailyCap", 6 if natural else 0, 0, 50)),
@@ -4295,6 +4406,7 @@ def _central_start(kind: str, body: dict):
 
             run = central.start(
                 kind, ids, starter, waiter=waiter,
+                parallel_ids=_central_parallel(ids),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
                 pauser=_central_pauser(kind),
@@ -5259,8 +5371,13 @@ def agent_activity_endpoint(accountId: str = ""):
                          "watching": False, "watchingThreads": 0,
                          "accountId": account_id, "online": False}
         else:
-            return JSONResponse(status_code=409, content={
-                "detail": "That account is not linked to an agent."})
+            # Stale browser-local account (e.g. old "Master" in the
+            # default browser): a calm 200 aggregate hint, never a
+            # repeated 409 in the agent log. The UI switches to
+            # Working as all and shows the Agents online count.
+            aggregate = agent_activity_endpoint("")
+            return {**aggregate, "accountId": account_id,
+                    "staleAccount": True}
         return {**entry,
                 "watchingAccounts": [account_id] if entry.get("watching") else [],
                 "busyAccounts": [account_id] if entry.get("state") == "busy" else [],
@@ -5297,7 +5414,9 @@ def agent_activity_endpoint(accountId: str = ""):
     busy = busy_entries[0] if busy_entries else None
     return {
         "state": "busy" if busy else "idle",
-        "detail": (busy or {}).get("detail") or next(
+        "detail": " · ".join(
+            f"{e.get('accountId')}: {e.get('detail')}"
+            for e in busy_entries if e.get("detail")) or next(
             (e.get("detail") for e in entries if e.get("detail")), ""),
         "busyAccountId": (busy or {}).get("accountId") or "",
         "busyAccounts": [e["accountId"] for e in busy_entries if e.get("accountId")],

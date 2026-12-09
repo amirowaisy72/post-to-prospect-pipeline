@@ -2,6 +2,8 @@
  * AI Analysis client: talks to the local agent (analysis_api.py).
  * Never throws: every call returns { ok, value } or { ok:false, error }.
  */
+import { agentDownOrBusy } from "./agent-error";
+
 export type AnResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 export interface AnalysisProgress {
@@ -222,7 +224,7 @@ async function call<T>(agentUrl: string, path: string, init?: RequestInit, timeo
     // A timeout is NOT "agent down": the agent is busy (e.g. the local AI model is still
     // loading or answering on a slow PC). Say so, instead of sending the user to run-agent.bat.
     if (err instanceof DOMException && err.name === "AbortError") return { ok: false, error: SLOW };
-    return { ok: false, error: DOWN };
+    return { ok: false, error: await agentDownOrBusy(base, DOWN) };
   } finally {
     window.clearTimeout(timer);
   }

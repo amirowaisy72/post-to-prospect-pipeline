@@ -18,6 +18,7 @@ import {
   stableModeGet,
   stableModeSave,
 } from "@/lib/chat-client";
+import { isAgentDownError } from "@/lib/agent-error";
 import { fmtAgo, fmtDate } from "@/lib/format";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
@@ -275,8 +276,8 @@ function Agents() {
           </div>
 
           {viewError && !view ? (
-            <EmptyState title={tr("Agent offline")}>
-              {viewError} {tr("Check the agent window (run-agent.bat) — if it is closed, start it again.")}
+            <EmptyState title={tr(isAgentDownError(viewError) ? "Agent offline" : "Agent busy")}>
+              {viewError} {isAgentDownError(viewError) && tr("Check the agent window (run-agent.bat) — if it is closed, start it again.")}
             </EmptyState>
           ) : !view ? (
             <EmptyState title={tr("Checking agents…")} />

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { isAgentDownError } from "@/lib/agent-error";
 import { dashboardEvents, type DashboardEvent } from "@/lib/chat-client";
 import { fmtAgo } from "@/lib/format";
 import { useT } from "@/lib/i18n";
@@ -34,7 +35,7 @@ function ActivityPage() {
       setData(r.value);
       setOffline(false);
       if (r.value.page !== page) setPage(r.value.page);
-    } else setOffline(true);
+    } else setOffline(isAgentDownError(r.error));
   }, [agentUrl, page]);
   useEffect(() => {
     void load();

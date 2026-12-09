@@ -6,6 +6,7 @@
  * UI shows honestly. The Gemini key travels in POST bodies over
  * localhost only — never in a URL.
  */
+import { agentDownOrBusy, CHAT_AGENT_DOWN } from "./agent-error";
 import type { LiveChatThread } from "./leadhunter-service";
 import type { ChatScript } from "./types";
 
@@ -78,7 +79,7 @@ export interface ChatWatchInput {
   reviewReplies?: boolean;
 }
 
-const AGENT_DOWN = "Chat agent is not running — start it with run-agent.bat.";
+const AGENT_DOWN = CHAT_AGENT_DOWN;
 
 async function call<T>(
   agentUrl: string,
@@ -107,7 +108,9 @@ async function call<T>(
       ok: false,
       error: timedOut
         ? "The agent took too long to answer — it may still be working. Check Agents before retrying."
-        : AGENT_DOWN,
+        : path === "/agent/stable-mode"
+          ? AGENT_DOWN
+          : await agentDownOrBusy(base, AGENT_DOWN),
     };
   } finally {
     window.clearTimeout(timer);
@@ -879,7 +882,7 @@ export async function stableModeSave(
   if (first.ok) return first;
   // A dropped/timed-out response must not lose a manual schedule:
   // the save is idempotent, so retry the exact same body once.
-  if (!first.error.includes("not running") && !first.error.includes("took too long")) {
+  if (!first.error.includes("not running") && !first.error.includes("took too long") && !first.error.includes("busy")) {
     return first;
   }
   await new Promise((resolve) => window.setTimeout(resolve, 800));

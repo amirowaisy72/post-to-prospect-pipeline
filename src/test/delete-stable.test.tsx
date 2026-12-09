@@ -317,14 +317,16 @@ describe("Agents page — stable mode", () => {
   it("the 10s poll does not clobber a dirty topic", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     let agentsCalls = 0;
+    let stableCalls = 0;
     const fetchMock = baseFetch((url, init) => {
       if (url.endsWith("/agent/agents")) {
         agentsCalls += 1;
         return jsonResponse(agentsView());
       }
       if (url.includes("/agent/stable-mode") && (init?.method ?? "GET") === "GET") {
+        stableCalls += 1;
         return jsonResponse(
-          stableView({ topic: agentsCalls > 1 ? "server topic" : "gardening" }),
+          stableView({ topic: stableCalls > 1 ? "server topic" : "gardening" }),
         );
       }
       return null;
