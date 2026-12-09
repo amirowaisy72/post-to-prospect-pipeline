@@ -56,9 +56,21 @@ describe("agent status badge watcher accuracy", () => {
       new Response(JSON.stringify({ detail: "sidecar unreachable" }), { status: 502 }),
     ));
     render(<AgentStatusBadge allAccounts />);
-    expect(await screen.findByText(/Checking agent/)).toBeTruthy();
+    expect(await screen.findByText(/sidecar unreachable/)).toBeTruthy();
     expect(screen.queryByText(/Agent free/)).toBeNull();
     expect(screen.queryByText(/Agent offline/)).toBeNull();
+  });
+
+  it("success then 502 clears stale watching", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => (++calls === 1
+      ? json({ state: "idle", detail: "", watching: true })
+      : new Response(JSON.stringify({ detail: "sidecar unreachable" }), { status: 502 }))));
+    const { rerender } = render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText(/watching/)).toBeTruthy();
+    rerender(<AgentStatusBadge />);
+    expect(await screen.findByText(/sidecar unreachable/)).toBeTruthy();
+    expect(screen.queryByText(/watching/)).toBeNull();
   });
 
   it("aggregate busy names the busy account", async () => {

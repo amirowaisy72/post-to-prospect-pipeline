@@ -1064,8 +1064,9 @@ export function centralAccountDisplayStatus(
   const detail = account.detail || "";
   const waitingFor = account.waitingFor || "";
   if (
-    /bitbrowser-admin/i.test(waitingFor) ||
-    /administrator mode|run as administrator/i.test(detail)
+    ["waiting", "retrying", "queued", "starting", "failed"].includes(status) &&
+    (/bitbrowser-admin/i.test(waitingFor) ||
+      /administrator mode|run as administrator/i.test(detail))
   ) {
     return "waiting-admin";
   }
@@ -1088,7 +1089,6 @@ const ACTIVE_DISPLAY: ReadonlySet<string> = new Set([
   "queued",
   "starting",
   "running",
-  "started",
   "waiting",
   "retrying",
   "waiting-bitbrowser",
@@ -1103,7 +1103,6 @@ const ACTIVE_DISPLAY: ReadonlySet<string> = new Set([
  * disables starting a second run of the same kind. */
 export function centralIsActive(run: CentralRun | undefined | null): boolean {
   if (!run) return false;
-  if (run.paused) return true;
   const accounts = run.accounts ?? [];
   if (accounts.length > 0) {
     if (accounts.some((a) => ACTIVE_DISPLAY.has(centralAccountDisplayStatus(a))))
@@ -1132,11 +1131,11 @@ export function centralRunDisplayStatus(
   run: CentralRun | undefined | null,
 ): CentralDisplayStatus | "not-started" {
   if (!run) return "not-started";
-  if (run.paused) return "paused";
   const accounts = run.accounts ?? [];
   const displays = accounts.map((a) => centralAccountDisplayStatus(a));
   if (accounts.length > 0) {
-    if (displays.some((d) => ["running", "started", "starting"].includes(d)))
+    if (run.paused && displays.some((d) => ACTIVE_DISPLAY.has(d))) return "paused";
+    if (displays.some((d) => ["running", "starting"].includes(d)))
       return "running";
     if (displays.some((d) => d === "stopping")) return "stopping";
     if (displays.some((d) => d === "waiting-admin")) return "waiting-admin";
@@ -1148,7 +1147,7 @@ export function centralRunDisplayStatus(
       return displays.includes("waiting-bitbrowser")
         ? "waiting-bitbrowser"
         : "waiting";
-    if (run.paused || displays.some((d) => d === "paused")) return "paused";
+    if (displays.some((d) => d === "paused") || (run.paused && displays.some((d) => ACTIVE_DISPLAY.has(d)))) return "paused";
     if (displays.some((d) => d === "queued")) return "queued";
     if (
       run.phase === "waiting-next-round" &&
@@ -1156,7 +1155,7 @@ export function centralRunDisplayStatus(
       displays.some((d) => d === "done" || d === "started")
     )
       return "waiting";
-    if (displays.every((d) => d === "done" || d === "skipped")) return "done";
+    if (displays.every((d) => ["done", "skipped", "started"].includes(d))) return "done";
     if (displays.some((d) => d === "interrupted")) return "interrupted";
     if (displays.some((d) => d === "stopped")) return "stopped";
     if (displays.some((d) => d === "failed")) return "failed";
@@ -1175,6 +1174,8 @@ export interface CentralCounts {
   queued: number;
   failed: number;
   stopped: number;
+  paused: number;
+  interrupted: number;
 }
 
 export function centralCounts(run: CentralRun | undefined | null): CentralCounts {
@@ -1186,16 +1187,20 @@ export function centralCounts(run: CentralRun | undefined | null): CentralCounts
     queued: 0,
     failed: 0,
     stopped: 0,
+    paused: 0,
+    interrupted: 0,
   };
   for (const account of run?.accounts ?? []) {
     counts.total += 1;
     const d = centralAccountDisplayStatus(account);
     if (d === "done" || d === "skipped") counts.done += 1;
-    else if (["running", "started", "starting"].includes(d)) counts.running += 1;
+    else if (["running", "starting"].includes(d)) counts.running += 1;
     else if (d.includes("waiting") || d.includes("retrying")) counts.waiting += 1;
     else if (d === "queued") counts.queued += 1;
     else if (d === "failed") counts.failed += 1;
-    else if (d === "stopped" || d === "stopping" || d === "paused") counts.stopped += 1;
+    else if (d === "paused") counts.paused += 1;
+    else if (d === "interrupted") counts.interrupted += 1;
+    else if (d === "stopped" || d === "stopping") counts.stopped += 1;
   }
   return counts;
 }

@@ -60,7 +60,7 @@ function SourcePostsPage() {
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const sync = async (p: PostSummary) => {
     const r = await startSync(agentUrl, {
-      accountId: state.activeAccountId,
+      accountId: p.accountId || state.activeAccountId,
       postId: p.id,
       postUrl: p.postUrl,
     });

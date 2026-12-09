@@ -128,6 +128,23 @@ def test_manual_stable_time_utc_early_morning_local():
     assert stable_mode.due_kind(
         cfg, "acc-b", datetime(2026, 12, 9, 2, 16, tzinfo=pkt)) == "post"
 
+    class Worker:
+        calls = []
+        def create_post(self, page, text, image_path, ctx):
+            self.calls.append((text, image_path))
+            return True, "post published"
+        def create_story(self, page, text, image_path, ctx):
+            return True, "story published"
+
+    worker = Worker()
+    out = stable_mode.tick(
+        lambda acc, fn: fn(object()), busy=lambda: "",
+        now=datetime(2026, 12, 9, 2, 16, tzinfo=pkt),
+        generate=lambda *a, **k: ("", "down"), fetch=lambda topic: [],
+        worker_factory=lambda: worker)
+    assert out == "acc-b"
+    assert worker.calls and worker.calls[0][1].endswith(".png")
+
 
 def test_stable_save_for_sidecar_account_via_hub_shared_db(monkeypatch):
     bitbrowser.set_backend(bitbrowser.BACKEND_BITBROWSER)
@@ -172,6 +189,8 @@ def test_source_claim_prevents_duplicate_scrape():
         {"source_id": "s2"},
         {"source_url": "https://www.facebook.com/groups/stocktalk"})
     assert key1 == key2
+    assert main._source_claim_key({}, {"source_url": "https://m.facebook.com/groups/stocktalk?ref=share"}) == key1
+    assert main._source_claim_key({}, {"source_url": "https://www.facebook.com/profile.php?id=111"}) != main._source_claim_key({}, {"source_url": "https://www.facebook.com/profile.php?id=222"})
     assert db.claim_source(key1, "acc-a", job1)[0] is True
     claimed, owner = db.claim_source(key2, "acc-b", job2)
     assert claimed is False and owner["account_id"] == "acc-a"
@@ -227,6 +246,93 @@ def test_bitbrowser_admin_mode_error_and_central_retry():
     central.start(
         "sourcing", ["acc-a"], lambda a: (202, {"jobId": f"j{attempts['n']}"}),
         waiter=waiter,
-        options={"mode": "once", "maxAttempts": 3, "retryDelaySeconds": 0.01})
+        options={"mode": "once", "maxAttempts": 1, "retryDelaySeconds": 0.01})
     assert _wait(lambda: central.view()["sourcing"]["state"] == "done")
     assert attempts["n"] == 2
+
+
+def test_sync_all_skipped_duplicate_is_never_scraped(monkeypatch):
+    main._sync_all.update(
+        running=True, stopRequested=False, paused=False, total=1, index=0,
+        sources=[{"id": "dup", "name": "Dup", "type": "group",
+                  "url": "https://www.facebook.com/groups/stocktalk",
+                  "accountId": "acc-a", "status": "skipped",
+                  "message": "Skipped — duplicate", "newPosts": 0,
+                  "jobId": None}])
+    monkeypatch.setattr(
+        main, "_start_job",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("scraped duplicate")))
+    main._sync_all_worker(20)
+    assert main._sync_all["sources"][0]["status"] == "skipped"
+    assert main._sync_all["running"] is False
+
+
+def test_late_waiter_cannot_clobber_restarted_run(monkeypatch):
+    monkeypatch.setattr(central, "STOP_SETTLE_SECONDS", 0.05)
+    release = threading.Event()
+    def waiter(a, c, control=None):
+        if c.get("jobId") == "old":
+            release.wait(5)
+            return False, "old waiter failed"
+        return True, "Done."
+    central.start("sourcing", ["acc-b"], lambda a: (202, {"jobId": "old"}),
+                  waiter=waiter, options={"mode": "once", "maxAttempts": 1})
+    assert _wait(lambda: central.view()["sourcing"]["accounts"][0]["status"] == "running")
+    central.mark_account_stopped("sourcing", "acc-b", "old")
+    assert _wait(lambda: central.view()["sourcing"]["accounts"][0]["status"] == "stopped")
+    central.start("sourcing", ["acc-b"], lambda a: (202, {"jobId": "new"}),
+                  waiter=waiter, options={"mode": "once", "maxAttempts": 1})
+    assert _wait(lambda: central.view()["sourcing"]["accounts"][0]["status"] == "done")
+    release.set()
+    time.sleep(0.2)
+    entry = central.view()["sourcing"]["accounts"][0]
+    assert entry["status"] == "done" and entry["jobId"] == "new"
+
+
+def test_persisted_not_running_stopping_and_stale_paused_recover():
+    db.set_setting("centralRuns:v1", json.dumps({"sourcing": {
+        "id": "old", "kind": "sourcing", "state": "running", "running": False,
+        "paused": True, "stopRequested": True, "_workerAlive": True,
+        "accounts": [
+            {"accountId": "acc-a", "status": "done", "detail": "Done."},
+            {"accountId": "acc-b", "status": "stopping", "detail": "Stopping",
+             "accountStopped": True, "jobId": "jb", "waitingFor": "bitbrowser-admin"},
+        ]}}))
+    central._RUNS.clear(); central._LIVE.clear(); central._LOADED = False
+    run = central.recover()["sourcing"]
+    assert run["running"] is False and run["paused"] is False
+    assert run["accounts"][1]["status"] == "stopped"
+    assert run["accounts"][1]["accountStopped"] is False
+    assert run["accounts"][1]["waitingFor"] is None
+
+
+def test_queued_scrape_claims_source_at_enqueue(monkeypatch):
+    monkeypatch.setattr(main, "_running_job_id", "busy-job")
+    main._job_queue.clear()
+    job_id, _ = main._start_job(
+        "scrape", {"source_url": "https://www.facebook.com/groups/stocktalk"},
+        {"source_id": "s1", "account_id": "acc-a"})
+    assert db.get_job(job_id)["status"] == "queued"
+    other = db.create_job("scrape", source_id="s2", account_id="acc-b")
+    key = main._source_claim_key({}, {"source_url": "https://m.facebook.com/groups/stocktalk"})
+    assert db.claim_source(key, "acc-b", other)[0] is False
+    main._job_queue.clear()
+    db.release_source_claim(job_id)
+
+
+def test_stable_overdue_manual_after_midnight_runs_and_recovery_scoped():
+    import stable_mode
+    from datetime import datetime, timedelta, timezone
+    pkt = timezone(timedelta(hours=5))
+    now = datetime(2026, 12, 9, 0, 30, tzinfo=pkt)
+    stable_mode.set_enabled("acc-a", True, "stocks", now=now - timedelta(hours=3),
+                            next_post_at="2026-12-08T23:14:00+05:00")
+    cfg = stable_mode.schedule_next(stable_mode.get_config("acc-a"), "acc-a", now, __import__("random").Random(1))
+    assert cfg["manualPost"] is True
+    assert stable_mode.due_kind(cfg, "acc-a", now) == "post"
+    # recovery scoped: other account publishing untouched
+    with db._connect() as conn:
+        conn.execute("INSERT INTO stable_actions (id,account_id,kind,text,image_path,state,detail,created_at) VALUES ('x1','acc-b','post','t','','publishing','','2026-12-09T00:00:00')")
+    assert stable_mode.recover_publishing(now=now, account_ids=["acc-a"]) == []
+    with db._connect() as conn:
+        assert conn.execute("SELECT state FROM stable_actions WHERE id='x1'").fetchone()[0] == "publishing"

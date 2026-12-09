@@ -27,6 +27,7 @@ export interface AgentSource {
 
 export interface PostSummary {
   id: string;
+  accountId?: string;
   postUrl: string;
   author: { name: string; url: string };
   text: string;

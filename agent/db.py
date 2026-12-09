@@ -1442,6 +1442,13 @@ def update_job(job_id, **fields):
             f"UPDATE jobs SET {assignments} WHERE id=?",
             (*updates.values(), job_id),
         )
+        try:
+            from datetime import timedelta
+            conn.execute(
+                "UPDATE source_claims SET expires_at=? WHERE job_id=?",
+                ((datetime.now(timezone.utc) + timedelta(seconds=7200)).isoformat(), job_id))
+        except Exception:
+            pass
 
 
 def get_job(job_id):
@@ -1485,8 +1492,9 @@ def claim_source(source_key, account_id, job_id, ttl_seconds=7200):
                 expiry = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
             except Exception:
                 expiry = now
-            live = owner is not None and owner["status"] in (
-                "queued", "running", "stop-requested") and expiry > now
+            live = expiry > now and owner is not None and (
+                owner["status"] in ("queued", "running", "stop-requested")
+                or owner["status"] == "stopped")
             if live:
                 return False, dict(row)
         conn.execute(
@@ -1503,6 +1511,16 @@ def claim_source(source_key, account_id, job_id, ttl_seconds=7200):
 def release_source_claim(job_id):
     with _connect() as conn:
         conn.execute("DELETE FROM source_claims WHERE job_id=?", (job_id,))
+
+
+def retain_source_claim(job_id, seconds=45):
+    """Keep a force-settled job's claim briefly: its browser step may
+    still be running, so another account must not scrape yet."""
+    from datetime import datetime, timedelta, timezone
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE source_claims SET expires_at=? WHERE job_id=?",
+            ((datetime.now(timezone.utc) + timedelta(seconds=max(1, int(seconds)))).isoformat(), job_id))
 
 
 def source_claim_for(source_key):

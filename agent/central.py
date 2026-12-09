@@ -76,7 +76,7 @@ def _persist_locked() -> None:
     try:
         import db
 
-        db.set_setting(_SETTING_RUNS, json.dumps(_RUNS))
+        db.set_setting(_SETTING_RUNS, json.dumps({k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in _RUNS.items()}))
     except Exception:
         pass
 
@@ -108,9 +108,11 @@ def _ensure_loaded_locked() -> None:
         # forever. Its job ids stay visible, and starting again is
         # clean (main.py reuses a still-running job instead of
         # duplicating it).
-        if run.get("running") and run.get("id") not in _LIVE:
+        if run.get("id") not in _LIVE and (run.get("running") or any(e.get("status") in _ACTIVE_STATUSES for e in run["accounts"])):
             run["running"] = False
             run["paused"] = False
+            run["stopRequested"] = False
+            run.pop("_workerAlive", None)
             run["phase"] = "finished"
             run["nextRoundAt"] = None
             run["finishedAt"] = run.get("finishedAt") or _now()
@@ -232,17 +234,23 @@ def _refresh_locked(run: dict) -> None:
             else "done")
         run["phase"] = "finished"
         run["nextRoundAt"] = None
+    if not run["running"]:
+        run["paused"] = False
+    for entry in run["accounts"]:
+        if entry.get("status") in ("paused", "stopped", "done", "failed", "skipped", "interrupted"):
+            entry["waitingFor"] = None
+            entry["retryAt"] = None
     if not run["running"] and not run.get("finishedAt"):
         run["finishedAt"] = _now()
     if run["running"]:
         run["finishedAt"] = None
 
 
-def _set(kind: str, account_id: str, **fields) -> None:
+def _set(kind: str, account_id: str, run_id: str = "", **fields) -> None:
     with _LOCK:
         _ensure_loaded_locked()
         run = _RUNS.get(kind)
-        if not run:
+        if not run or (run_id and run.get("id") != run_id):
             return
         for entry in run["accounts"]:
             if entry["accountId"] == account_id:
@@ -254,7 +262,7 @@ def _set(kind: str, account_id: str, **fields) -> None:
 
 
 def note(kind: str, account_id: str, status: str | None = None,
-         detail: str | None = None) -> None:
+         detail: str | None = None, run_id: str = "") -> None:
     """Public status update (waiters / preflight in main.py)."""
     fields = {}
     if status:
@@ -262,7 +270,7 @@ def note(kind: str, account_id: str, status: str | None = None,
     if detail is not None:
         fields["detail"] = str(detail)
     if fields:
-        _set(kind, account_id, **fields)
+        _set(kind, account_id, run_id, **fields)
 
 
 def _entry(kind: str, account_id: str) -> dict:
@@ -274,21 +282,25 @@ def _entry(kind: str, account_id: str) -> dict:
     return {"accountId": account_id}
 
 
-def is_paused(kind: str) -> bool:
+def is_paused(kind: str, run_id: str = "") -> bool:
     with _LOCK:
         _ensure_loaded_locked()
         run = _RUNS.get(kind) or {}
+        if run_id and run.get("id") != run_id:
+            return False
         return bool(run.get("paused")) and not run.get("stopRequested")
 
 
-def is_stopped(kind: str) -> bool:
+def is_stopped(kind: str, run_id: str = "") -> bool:
     with _LOCK:
         _ensure_loaded_locked()
         run = _RUNS.get(kind) or {}
+        if run_id and run.get("id") != run_id:
+            return True  # superseded run: old worker must stop writing
         return bool(run.get("stopRequested"))
 
 
-def is_account_stopped(kind: str, account_id: str) -> bool:
+def is_account_stopped(kind: str, account_id: str, run_id: str = "") -> bool:
     """True when this account was stopped individually (e.g. Stop in
     Data Sourcing) inside a central run: it must not restart in a
     later natural round."""
@@ -297,8 +309,14 @@ def is_account_stopped(kind: str, account_id: str) -> bool:
         run = _RUNS.get(kind) or {}
         if run:
             _refresh_locked(run)
-        if run.get("id") not in _LIVE or not run.get("running"):
+        if run_id and run.get("id") != run_id:
+            return True
+        if run.get("id") not in _LIVE:
             return False
+        if not run_id and not run.get("running"):
+            return False
+        # accountStopped stays authoritative for its own run even
+        # after the entry settles terminal (late waiter guard).
     entry = _entry(kind, account_id)
     return bool(entry.get("accountStopped"))
 
@@ -340,7 +358,7 @@ def _force_settle_stopping(kind: str, run_id: str, account_id: str,
                     job_id, status="stopped",
                     finished_at=_now(),
                     message="Stopped — the agent did not confirm in time.")
-                db.release_source_claim(job_id)
+                db.retain_source_claim(job_id, STOP_SETTLE_SECONDS)
         except Exception:
             pass
 
@@ -398,21 +416,23 @@ def mark_account_stopped(kind: str, account_id: str, job_id: str = "",
 class _Control:
     """Handed to waiters that accept a third argument."""
 
-    def __init__(self, kind: str, account_id: str):
+    def __init__(self, kind: str, account_id: str, run_id: str = ""):
         self.kind = kind
         self.account_id = account_id
+        self.run_id = run_id
 
     def paused(self) -> bool:
-        return is_paused(self.kind)
+        return is_paused(self.kind, self.run_id)
 
     def stopped(self) -> bool:
-        return is_stopped(self.kind)
+        return is_stopped(self.kind, self.run_id)
 
     def note(self, detail: str, status: str | None = None) -> None:
-        note(self.kind, self.account_id, status=status, detail=detail)
+        note(self.kind, self.account_id, status=status, detail=detail,
+             run_id=self.run_id)
 
 
-def _call_waiter(waiter, account_id, content, kind):
+def _call_waiter(waiter, account_id, content, kind, run_id=""):
     try:
         params = inspect.signature(waiter).parameters
         accepts_control = len(params) >= 3 or any(
@@ -420,7 +440,7 @@ def _call_waiter(waiter, account_id, content, kind):
     except (TypeError, ValueError):
         accepts_control = False
     if accepts_control:
-        return waiter(account_id, content, _Control(kind, account_id))
+        return waiter(account_id, content, _Control(kind, account_id, run_id))
     return waiter(account_id, content)
 
 
@@ -471,31 +491,31 @@ def _is_transient(status: int, detail: str) -> bool:
 
 
 def _sleep_while(kind: str, seconds: float, sleep, *,
-                 honor_pause: bool = True) -> bool:
+                 honor_pause: bool = True, run_id: str = "") -> bool:
     """Sleep in small slices so pause/stop stay responsive and no
     tight loop ever spins. Returns False when stopped."""
     remaining = max(0.0, float(seconds or 0))
     while True:
-        if is_stopped(kind):
+        if is_stopped(kind, run_id):
             return False
         if honor_pause:
-            while is_paused(kind):
-                if is_stopped(kind):
+            while is_paused(kind, run_id):
+                if is_stopped(kind, run_id):
                     return False
                 sleep(0.25)
         if remaining <= 0:
-            return not is_stopped(kind)
+            return not is_stopped(kind, run_id)
         step = min(0.25, remaining)
         sleep(step)
         remaining -= step
 
 
-def _wait_if_paused(kind: str, sleep) -> bool:
-    while is_paused(kind):
-        if is_stopped(kind):
+def _wait_if_paused(kind: str, sleep, run_id: str = "") -> bool:
+    while is_paused(kind, run_id):
+        if is_stopped(kind, run_id):
             return False
         sleep(0.25)
-    return not is_stopped(kind)
+    return not is_stopped(kind, run_id)
 
 
 # ----------------------------------------------------------------------
@@ -751,25 +771,25 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
         transient timeout waits and retries — it never fails
         immediately while another account starts."""
         if daily_cap and _cap_count(kind, account_id) >= daily_cap:
-            _set(kind, account_id, status="skipped",
+            _set(kind, account_id, run["id"], status="skipped",
                  detail=f"Daily limit reached ({daily_cap} starts today).")
             return False, {}
         attempt = 0
         while True:
-            if is_account_stopped(kind, account_id):
-                _set(kind, account_id, status="stopped",
+            if is_account_stopped(kind, account_id, run["id"]):
+                _set(kind, account_id, run["id"], status="stopped",
                      detail="Stopped from Data Sourcing.")
                 return False, {}
-            if is_stopped(kind):
-                _set(kind, account_id, status="stopped",
+            if is_stopped(kind, run["id"]):
+                _set(kind, account_id, run["id"], status="stopped",
                      detail="Stopped before it started.")
                 return False, {}
-            if not _wait_if_paused(kind, sleep):
-                _set(kind, account_id, status="stopped",
+            if not _wait_if_paused(kind, sleep, run["id"]):
+                _set(kind, account_id, run["id"], status="stopped",
                      detail="Stopped before it started.")
                 return False, {}
             attempt += 1
-            _set(kind, account_id, status="starting",
+            _set(kind, account_id, run["id"], status="starting",
                  detail="Checking the account is ready…" if attempt == 1
                  else f"Retrying (attempt {attempt} of {max_attempts})…",
                  attempts=attempt)
@@ -792,7 +812,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                             runId=content.get("id") or content.get("runId"),
                             waitingFor=None, retryAt=None,
                         )
-                        if is_stopped(kind) and stopper is not None:
+                        if is_stopped(kind, run["id"]) and stopper is not None:
                             # Stop arrived while starting: stop the
                             # work that was just created.
                             try:
@@ -806,7 +826,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                     # A job that is already running for this account
                     # is reused, never duplicated.
                     if content.get("jobId") or content.get("id"):
-                        _set(kind, account_id, status="running",
+                        _set(kind, account_id, run["id"], status="running",
                              detail=detail,
                              jobId=content.get("jobId"),
                              runId=content.get("id") or content.get("runId"))
@@ -814,15 +834,19 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
             admin = is_admin_mode_error(detail)
             if admin:
                 detail, retryable = ADMIN_MODE_DETAIL, True
-            if not retryable or attempt >= max_attempts:
-                _set(kind, account_id,
-                     status="waiting" if admin else "failed",
-                     detail=detail,
-                     waitingFor="bitbrowser-admin" if admin else None)
+            # Administrator mode is an action-required wait, not a
+            # failure budget: keep retrying (stoppable, paced) until
+            # BitBrowser is relaunched correctly. Exhausting attempts
+            # left a permanently waiting run that claimed it would
+            # retry automatically but never did.
+            if not admin and (not retryable or attempt >= max_attempts):
+                _set(kind, account_id, run["id"], status="failed", detail=detail,
+                     waitingFor=None)
                 return False, content
-            delay = min(retry_delay * (2 ** (attempt - 1)), 120.0) \
-                if retry_delay else 0.0
-            _set(kind, account_id, status="waiting",
+            base_delay = retry_delay if retry_delay else (30.0 if admin else 0.0)
+            delay = min(base_delay * (2 ** min(attempt - 1, 3)), 120.0) \
+                if base_delay else 0.0
+            _set(kind, account_id, run["id"], status="waiting",
                  detail=(f"Waiting to retry — {detail} "
                          f"(attempt {attempt} of {max_attempts})"),
                  waitingFor=("bitbrowser-admin" if admin else
@@ -830,36 +854,39 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                              else "agent"),
                  retryAt=(datetime.now(timezone.utc)
                           + timedelta(seconds=delay)).isoformat())
-            if not _sleep_while(kind, delay, sleep):
-                _set(kind, account_id, status="stopped",
+            if not _sleep_while(kind, delay, sleep, run_id=run["id"]):
+                _set(kind, account_id, run["id"], status="stopped",
                      detail="Stopped while waiting to retry.")
                 return False, {}
 
     def _run_account(account_id: str, monitor: bool) -> None:
-        for outer_attempt in range(1, max_attempts + 1):
+        outer_attempt = 0
+        while True:
+            outer_attempt += 1
             ok, content = _start_one(account_id)
             if not ok:
                 return
             if waiter is None or not monitor:
-                if is_stopped(kind):
-                    _set(kind, account_id, status="stopped", detail="Stopped.")
+                if is_stopped(kind, run["id"]):
+                    _set(kind, account_id, run["id"], status="stopped", detail="Stopped.")
                 else:
-                    _set(kind, account_id, status="started",
+                    _set(kind, account_id, run["id"], status="started",
                          detail=str(content.get("detail") or "Started."))
                 return
             try:
-                done, detail = _call_waiter(waiter, account_id, content, kind)
+                done, detail = _call_waiter(waiter, account_id, content, kind, run["id"])
             except Exception as exc:  # noqa: BLE001
                 done, detail = False, str(exc)
-            if is_stopped(kind) or is_account_stopped(kind, account_id):
-                _set(kind, account_id, status="stopped",
+            if is_stopped(kind, run["id"]) or is_account_stopped(kind, account_id, run["id"]):
+                _set(kind, account_id, run["id"], status="stopped",
                      detail=str(detail or "Stopped."))
                 return
             admin = is_admin_mode_error(str(detail or ""))
             transient = admin or _is_transient(503, str(detail or ""))
-            if not done and transient and outer_attempt < max_attempts:
-                delay = min((retry_delay if retry_delay else 5.0) * (2 ** (outer_attempt - 1)), 120.0)
-                _set(kind, account_id, status="waiting",
+            if not done and transient and (admin or outer_attempt < max_attempts):
+                base_delay = retry_delay if retry_delay else (30.0 if admin else 5.0)
+                delay = min(base_delay * (2 ** min(outer_attempt - 1, 3)), 120.0)
+                _set(kind, account_id, run["id"], status="waiting",
                      detail=(f"Waiting to retry — "
                              f"{ADMIN_MODE_DETAIL if admin else detail} "
                              f"(attempt {outer_attempt} of {max_attempts})"),
@@ -867,16 +894,14 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                      retryAt=(datetime.now(timezone.utc)
                               + timedelta(seconds=delay)).isoformat(),
                      jobId=None, runId=None)
-                if not _sleep_while(kind, delay, sleep):
-                    _set(kind, account_id, status="stopped",
+                if not _sleep_while(kind, delay, sleep, run_id=run["id"]):
+                    _set(kind, account_id, run["id"], status="stopped",
                          detail="Stopped while waiting to retry.")
                     return
                 continue
-            _set(kind, account_id,
-                 status=("done" if done else
-                         "waiting" if admin else "failed"),
-                 detail=ADMIN_MODE_DETAIL if admin and not done else str(detail or ""),
-                 waitingFor="bitbrowser-admin" if admin and not done else None)
+            _set(kind, account_id, run["id"],
+                 status="done" if done else "failed",
+                 detail=str(detail or ""), waitingFor=None)
             return
 
     def _worker() -> None:
@@ -903,7 +928,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                                     jobId=None, runId=None, attempts=0,
                                     updatedAt=_now())
                     _persist_locked()
-                if is_stopped(kind):
+                if is_stopped(kind, run["id"]):
                     break
                 # Rotation: each round starts at a different account
                 # so the same account is not always first.
@@ -914,10 +939,10 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                 for i, account_id in enumerate(parallel_order):
                     def _parallel(a=account_id, delay=stagger * i):
                         if delay:
-                            _set(kind, a, status="waiting",
+                            _set(kind, a, run["id"], status="waiting",
                                  detail="Waiting its turn (paced start).")
-                            if not _sleep_while(kind, delay, sleep):
-                                _set(kind, a, status="stopped",
+                            if not _sleep_while(kind, delay, sleep, run_id=run["id"]):
+                                _set(kind, a, run["id"], status="stopped",
                                      detail="Stopped before it started.")
                                 return
                         _run_account(a, monitor_parallel)
@@ -927,10 +952,10 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                     threads.append(thread)
                 sequential = [a for a in order if a not in parallel]
                 for i, account_id in enumerate(sequential):
-                    if is_stopped(kind):
+                    if is_stopped(kind, run["id"]):
                         break
                     if i and pace:
-                        if not _sleep_while(kind, pace, sleep):
+                        if not _sleep_while(kind, pace, sleep, run_id=run["id"]):
                             break
                     _run_account(account_id, True)
                 for thread in threads:
@@ -940,7 +965,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                     if current and current.get("id") == run["id"]:
                         current["completedRounds"] = round_no
                         _persist_locked()
-                if is_stopped(kind):
+                if is_stopped(kind, run["id"]):
                     break
                 if rounds and round_no >= rounds:
                     break
@@ -962,7 +987,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                             + timedelta(seconds=interval)).isoformat()
                         _refresh_locked(current)
                         _persist_locked()
-                if not _sleep_while(kind, interval, sleep):
+                if not _sleep_while(kind, interval, sleep, run_id=run["id"]):
                     break
         finally:
             with _LOCK:

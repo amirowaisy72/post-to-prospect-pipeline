@@ -46,7 +46,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import ai_roles
 import agents as _agents
@@ -473,7 +473,7 @@ def _force_settle_job(job_id: str, message: str) -> None:
             finished_at=datetime.now(timezone.utc).isoformat(),
             message=message)
         try:
-            db.release_source_claim(job_id)
+            db.retain_source_claim(job_id, STOP_FORCE_SECONDS)
         except Exception:
             pass
 
@@ -714,8 +714,17 @@ def _source_claim_key(job: dict, payload: dict) -> str:
         url = str(source.get("url") or "")
     if url:
         parsed = urlparse(url.strip())
+        host = parsed.netloc.lower()
+        for prefix in ("www.", "m.", "mbasic."):
+            if host.startswith(prefix):
+                host = host[len(prefix):]
+                break
         path = parsed.path.rstrip("/").lower()
-        return f"url:{parsed.netloc.lower()}{path}"
+        # profile.php?id=... identifies the page; other query
+        # params (ref/share tracking) do not.
+        page_id = (parse_qs(parsed.query).get("id") or [""])[0]
+        suffix = f"?id={page_id}" if page_id else ""
+        return f"url:{host}{path}{suffix}"
     return f"id:{job.get('source_id')}" if job.get("source_id") else ""
 
 
@@ -862,6 +871,18 @@ def _start_job(kind, payload, job_row):
             started_at=datetime.now(timezone.utc).isoformat(),
         )
         _stop_flags[job_id] = False
+        if kind in ("scrape", "sync"):
+            claim_key = _source_claim_key(
+                {"source_id": job_row.get("source_id")}, payload)
+            if claim_key:
+                claimed, _owner = db.claim_source(
+                    claim_key, job_account, job_id)
+                if not claimed:
+                    db.update_job(
+                        job_id, status="skipped",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                        message="Skipped — another account is already scraping this source.")
+                    return job_id, False
         if _running_job_id is not None:
             db.update_job(job_id, status="queued")
             _job_queue.append((job_id, kind, payload))
@@ -1407,6 +1428,8 @@ def _sync_all_worker(limit: int):
     owner starts meanwhile simply queue up."""
     try:
         for i, item in enumerate(list(_sync_all["sources"])):
+            if item.get("status") == "skipped":
+                continue  # duplicate source row: never scrape twice
             while _sync_all.get("paused") and not _sync_all["stopRequested"]:
                 time.sleep(0.5)
             with _sync_all_lock:
@@ -1785,12 +1808,36 @@ def list_jobs_endpoint():
                     stop_age = (datetime.now(timezone.utc) - requested).total_seconds()
                 except Exception:
                     stop_age = None
-                if stop_age is None or stop_age >= STOP_FORCE_SECONDS:
+                if stop_age is None:
+                    for field in ("updated_at", "started_at"):
+                        try:
+                            stamp = datetime.fromisoformat(str(stale.get(field) or "").replace("Z", "+00:00"))
+                            stop_age = (datetime.now(timezone.utc) - stamp).total_seconds()
+                            break
+                        except Exception:
+                            continue
+                if stop_age is not None and stop_age >= STOP_FORCE_SECONDS:
                     _force_settle_job(
                         stale["id"],
                         "Stopped — settled after an unconfirmed stop.")
                     continue
             if served is not None and (not job_account or job_account not in served):
+                # Dead sidecar zombie: no heartbeat/update for 15 min.
+                if stale["status"] in ("running", "queued"):
+                    age = None
+                    for field in ("updated_at", "started_at"):
+                        try:
+                            stamp = datetime.fromisoformat(str(stale.get(field) or "").replace("Z", "+00:00"))
+                            age = (datetime.now(timezone.utc) - stamp).total_seconds()
+                            break
+                        except Exception:
+                            continue
+                    if age is not None and age >= 900:
+                        db.update_job(stale["id"], status="failed",
+                                      error="interrupted (agent not answering)",
+                                      finished_at=datetime.now(timezone.utc).isoformat(),
+                                      message="Interrupted — this account's agent stopped answering.")
+                        db.retain_source_claim(stale["id"], STOP_FORCE_SECONDS)
                 continue
             if (
                 stale["status"] in ("running", "stop-requested")
@@ -3931,6 +3978,10 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
             return False, str(row.get("message") or "Stopped.")
         if status == "failed":
             return False, str(row.get("error") or row.get("message") or status)
+        if status == "skipped":
+            return False, str(row.get("message") or "Skipped.")
+        if not status:
+            return False, "Interrupted — the job record is gone."
         if control is not None and not control.paused():
             detail = {
                 "queued": "Waiting in the queue.",
@@ -3946,6 +3997,7 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
 def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str]:
     port = _central_port(account_id)
     stop_deadline = None
+    unreachable_since = None
     while True:
         if control is not None and control.stopped():
             if stop_deadline is None:
@@ -3957,8 +4009,13 @@ def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str
                 _status, view = _agents.http_json(
                     "GET", f"http://127.0.0.1:{port}/sync-all", timeout=10.0)
             except Exception:
-                time.sleep(2.0)  # sidecar hiccup: keep waiting
+                if unreachable_since is None:
+                    unreachable_since = time.monotonic()
+                elif time.monotonic() - unreachable_since >= STOP_FORCE_SECONDS:
+                    return False, "Interrupted — this account's agent stopped answering during scraping."
+                time.sleep(2.0)
                 continue
+            unreachable_since = None
         else:
             view = _sync_all_view()
         if not view.get("running"):
@@ -3972,6 +4029,8 @@ def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str
                 return False, "Stopped."
             if failed:
                 return False, f"{len(failed)} source(s) failed to scrape."
+            if not view.get("sources") and (_content or {}).get("total"):
+                return False, "Interrupted — scraping state was lost in a restart."
             return True, "Done."
         time.sleep(1.0)
 
@@ -5109,6 +5168,8 @@ def _local_activity() -> dict:
     if not _agents.is_sidecar():
         for kind, run in central.view().items():
             for entry in run.get("accounts", []):
+                if account_id and entry.get("accountId") not in (None, "", account_id):
+                    continue
                 if entry.get("status") in ("starting", "running", "stopping"):
                     return {**base, "state": "busy",
                             "detail": f"{kind}: {entry.get('detail') or entry['status']}",

@@ -275,7 +275,7 @@ function RejectedList({
   if (items.length === 0) return null;
   const add = async (r: RejectedSource) => {
     const res = await addManualSource(state.settings.agentUrl, {
-      accountId: state.activeAccountId,
+      accountId: job.accountId || state.activeAccountId,
       name: r.name,
       url: r.url,
       memberCount: r.memberCount,

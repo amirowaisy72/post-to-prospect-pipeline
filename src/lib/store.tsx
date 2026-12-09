@@ -263,6 +263,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [limits, setLimits] = useState<ChatLimits | null>(null);
   const [chatStopped, setChatStopped] = useState(false);
   const chatStoppedRef = useRef(false);
+  const chatWatchInFlight = useRef<Promise<boolean> | null>(null);
   chatStoppedRef.current = chatStopped;
   const [auditProgress, setAuditProgress] = useState<AuditProgress | null>(null);
 
@@ -1081,52 +1082,60 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return { online: true, watching: threads.ok ? threads.value.watching : health.value.watching };
       },
       sendChatWatch: async () => {
-        if (chatStoppedRef.current) return false; // stopped: only Resume starts it again
-        const s = stateRef.current;
-        const accountIds = s.workingAsAll
-          ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
-          : [s.activeAccountId];
-        let allOk = true;
-        for (const accountId of accountIds) {
-        const account = s.accounts.find((a) => a.id === accountId);
-        if (!accountId || !account) continue;
-        const active = svc
-          .threadsForAccount(s, accountId)
-          // a chat reached through a public comment is watched by the comment monitor
-          // until the person writes first (then its channel becomes messenger)
-          .filter((t) => t.status === "active" && t.channel !== "comment");
-        if (active.length === 0) continue; // nothing to watch
-        const r = await chatWatch(s.settings.agentUrl, {
-          accountId,
-          threads: active.map((t) => ({
-            threadId: t.id,
-            profileUrl: t.profileUrl,
-            profileName: t.profileName,
-            sourceType: t.sourceType,
-            sourceText: t.sourceText,
-            topic: t.topic ?? "",
-            endGoal: t.endGoal ?? "",
-          })),
-          script: s.chatScript,
-          // Replies are written by the local model (Ollama) only.
-          model: s.settings.provider === "ollama" ? s.settings.model : "",
-          ollamaUrl: s.settings.ollamaUrl,
-          writeModel: s.settings.writeModel ?? "",
-          reviewReplies: s.settings.reviewReplies ?? true,
-          dailyCap: svc.dailyChatLimit(account, nowIso()),
-        });
-        if (!r.ok) {
-          if (/chatting is stopped/i.test(r.error)) {
-            // The agent refuses on purpose: show the banner, not an error.
-            chatStoppedRef.current = true;
-            setChatStopped(true);
-            return false;
+        if (chatStoppedRef.current) return false;
+        if (chatWatchInFlight.current) return chatWatchInFlight.current;
+        const run = (async () => {
+          const s = stateRef.current;
+          const workingAsAll = s.workingAsAll === true;
+          const accountIds = workingAsAll
+            ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
+            : [s.activeAccountId];
+          const failures: string[] = [];
+          const results = await Promise.all(accountIds.map(async (accountId) => {
+            if (chatStoppedRef.current) return false;
+            if ((stateRef.current.workingAsAll === true) !== workingAsAll) return false;
+            const account = s.accounts.find((a) => a.id === accountId);
+            if (!accountId || !account) return true;
+            const active = svc.threadsForAccount(s, accountId)
+              .filter((t) => t.status === "active" && t.channel !== "comment");
+            if (active.length === 0) return true;
+            const r = await chatWatch(s.settings.agentUrl, {
+              accountId,
+              threads: active.map((t) => ({
+                threadId: t.id, profileUrl: t.profileUrl,
+                profileName: t.profileName, sourceType: t.sourceType,
+                sourceText: t.sourceText, topic: t.topic ?? "",
+                endGoal: t.endGoal ?? "",
+              })),
+              script: s.chatScript,
+              model: s.settings.provider === "ollama" ? s.settings.model : "",
+              ollamaUrl: s.settings.ollamaUrl,
+              writeModel: s.settings.writeModel ?? "",
+              reviewReplies: s.settings.reviewReplies ?? true,
+              dailyCap: svc.dailyChatLimit(account, nowIso()),
+            });
+            if (!r.ok) {
+              if (/chatting is stopped/i.test(r.error)) {
+                chatStoppedRef.current = true;
+                setChatStopped(true);
+              } else {
+                failures.push(`${account.name}: ${r.error}`);
+              }
+              return false;
+            }
+            return true;
+          }));
+          if (failures.length > 0) {
+            toast.error(tr("Chat watcher failed: {error}", { error: failures.join(" · ") }));
           }
-          toast.error(tr("Chat watcher failed: {error}", { error: r.error }));
-          allOk = false;
+          return results.every(Boolean);
+        })();
+        chatWatchInFlight.current = run;
+        try {
+          return await run;
+        } finally {
+          if (chatWatchInFlight.current === run) chatWatchInFlight.current = null;
         }
-        }
-        return allOk;
       },
       stopAllChatting: async () => {
         const r = await chatStop(stateRef.current.settings.agentUrl);

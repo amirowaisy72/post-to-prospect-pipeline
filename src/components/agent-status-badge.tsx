@@ -22,8 +22,12 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
     const [act, setAct] = useState<Act | null>(null);
     const [problem, setProblem] = useState<string>("");
     const seq = useRef(0);
+    const timeouts = useRef(0);
 
     useEffect(() => {
+        setAct(null);
+        setProblem("");
+        timeouts.current = 0;
         let stop = false;
         const tick = async () => {
             const mine = ++seq.current;
@@ -39,6 +43,7 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
                     | null;
                 if (stop || mine !== seq.current) return;
                 if (!r.ok || !d || typeof d.state !== "string") {
+                    setAct(null);
                     setProblem(
                         d && typeof d.detail === "string"
                             ? d.detail
@@ -46,6 +51,7 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
                     );
                     return;
                 }
+                timeouts.current = 0;
                 setAct(d);
                 setProblem("");
             } catch (err) {
@@ -54,8 +60,14 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
                     err instanceof DOMException && err.name === "AbortError";
                 // A timeout is not proof the agent is offline; keep
                 // the last known state and say it is checking.
-                setProblem(timedOut ? "Checking agent…" : "Agent offline");
-                if (!timedOut) setAct(null);
+                if (timedOut) {
+                    timeouts.current += 1;
+                    setProblem("Checking agent…");
+                    if (timeouts.current >= 3) setAct(null);
+                } else {
+                    setProblem("Agent offline");
+                    setAct(null);
+                }
             } finally {
                 window.clearTimeout(timer);
             }

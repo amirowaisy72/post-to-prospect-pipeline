@@ -627,6 +627,14 @@ def probe(entry: dict) -> dict:
     except Exception as exc:
         entry["status"] = "failed"
         entry["lastError"] = f"Agent is not answering on port {port}: {exc}"
+        entry["activity"] = {"state": "unknown", "detail": "activity unavailable", "watching": False}
+        entry["browser"] = "unknown"
+        entry["sendsToday"] = 0
+        try:
+            import stable_mode as _stable
+            entry["stableMode"] = _stable.status_view(account_id) if account_id else None
+        except Exception:
+            entry["stableMode"] = None
         return entry
     entry["status"] = "running"
     entry["pid"] = int(self_body.get("pid") or entry.get("pid") or 0) or entry.get("pid")

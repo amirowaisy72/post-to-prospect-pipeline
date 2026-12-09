@@ -192,8 +192,16 @@ function CentralRunPanel({
             queued: counts.queued,
             failed: counts.failed,
           })}
+          {counts.stopped > 0 ? ` · ${counts.stopped} ${tr("Stopped")}` : ""}
+          {counts.paused > 0 ? ` · ${counts.paused} ${tr("Paused")}` : ""}
+          {counts.interrupted > 0 ? ` · ${counts.interrupted} ${tr("Interrupted")}` : ""}
         </span>
       </div>
+      {run.phase === "waiting-next-round" && run.nextRoundAt && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Waiting for the next round")} · {new Date(run.nextRoundAt).toLocaleString()}
+        </p>
+      )}
       {(run.currentAccountId || run.nextAccountId) && (
         <p className="text-sm text-muted-foreground">
           {run.currentAccountId &&

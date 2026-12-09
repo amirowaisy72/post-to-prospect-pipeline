@@ -103,6 +103,14 @@ describe("central display status", () => {
     });
     expect(centralAccountDisplayStatus(admin.accounts[0]!)).toBe("waiting-admin");
     expect(centralRunDisplayStatus(admin)).toBe("waiting-admin");
+    expect(centralRunDisplayStatus(run({ accounts: [account("started"), { ...account("stopped"), accountId: "acc-2" }] }))).toBe("stopped");
+    for (const status of ["paused", "stopped", "done"]) {
+      expect(centralAccountDisplayStatus(account(status, "run as administrator", "bitbrowser-admin"))).toBe(status);
+    }
+    const stalePaused = run({ paused: true, running: false, accounts: [account("done"), { ...account("stopped"), accountId: "acc-2" }] });
+    expect(centralIsActive(stalePaused)).toBe(false);
+    expect(centralRunDisplayStatus(stalePaused)).toBe("stopped");
+    expect(centralCounts(stalePaused)).toMatchObject({ total: 2, done: 1, stopped: 1 });
   });
 
   it("counts waiting BitBrowser accounts as waiting, not failed", () => {
