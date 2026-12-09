@@ -280,27 +280,28 @@ class BitBrowserClient:
         return envelope.get("data")
 
     # ------------------------------------------------------------------
-    def health(self, attempts: int = 1) -> bool:
+    def health(self, attempts: int = 1, timeout: float = 5.0) -> bool:
         """True when the Local API answers. Never raises — a dead
         API is a normal state (BitBrowser closed), not an error.
         ``attempts`` > 1 retries a transient miss with a short
         pause (preflight before central sourcing)."""
         for attempt in range(max(1, int(attempts))):
             try:
-                self._post("/health", {}, timeout=5.0)
+                self._post("/health", {}, timeout=timeout)
                 return True
             except BitBrowserError:
                 if attempt + 1 < max(1, int(attempts)):
                     self._sleep(2.0)
         return False
 
-    def list_profiles(self, page: int = 0, page_size: int = 100) -> list:
+    def list_profiles(self, page: int = 0, page_size: int = 100,
+                      timeout: float | None = None) -> list:
         """One page of profiles (``data.list``). ``page`` is
         0-based; ``page_size`` is at most 100."""
         data = self._post("/browser/list", {
             "page": max(0, int(page)),
             "pageSize": max(1, min(100, int(page_size))),
-        })
+        }, timeout=timeout)
         if isinstance(data, dict):
             items = data.get("list") or []
         elif isinstance(data, list):
@@ -309,12 +310,12 @@ class BitBrowserClient:
             items = []
         return list(items)
 
-    def list_all_profiles(self) -> list:
+    def list_all_profiles(self, timeout: float | None = None) -> list:
         """Every profile, paging until a short page."""
         out: list = []
         page = 0
         while True:
-            batch = self.list_profiles(page=page)
+            batch = self.list_profiles(page=page, timeout=timeout)
             out.extend(batch)
             if len(batch) < 100:
                 return out

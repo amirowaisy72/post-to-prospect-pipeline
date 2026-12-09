@@ -507,10 +507,20 @@ export interface BitbrowserView {
   /** Why the profile list could not be read, when it failed —
    * null when the list loaded fine (even when it is empty). */
   listError: string | null;
+  checking?: boolean;
+  cached?: boolean;
 }
 
-export async function bitbrowserGet(agentUrl: string): Promise<ChatResult<BitbrowserView>> {
-  return call(agentUrl, "/agent/bitbrowser", undefined, 10000);
+export async function bitbrowserGet(
+  agentUrl: string,
+  refresh = false,
+): Promise<ChatResult<BitbrowserView>> {
+  return call(
+    agentUrl,
+    `/agent/bitbrowser${refresh ? "?refresh=1" : ""}`,
+    undefined,
+    10000,
+  );
 }
 
 /** Save BitBrowser setup. `profiles` replaces the whole mapping;
@@ -522,12 +532,15 @@ export async function bitbrowserGet(agentUrl: string): Promise<ChatResult<Bitbro
 export async function bitbrowserSave(
   agentUrl: string,
   body: {
-    backend: "chromium" | "bitbrowser";
-    apiUrl: string;
+    backend?: "chromium" | "bitbrowser";
+    apiUrl?: string;
     profiles: Record<string, string>;
     /** Current account ids: the agent drops mapping keys outside
      * this list, so a deleted account can never resurrect. */
     accountIds?: string[];
+    /** Merge into existing mapping instead of replacing it (form
+     * shown before first settings load finished). */
+    mergeProfiles?: boolean;
     apiKey?: string;
   },
 ): Promise<ChatResult<BitbrowserView>> {

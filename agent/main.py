@@ -328,8 +328,12 @@ def _route_matches(path: str, pattern: str) -> bool:
 
 
 def _forward_timeout(path: str) -> float:
-    if path in ("/agent/status", "/agent/logs", "/health"):
-        return 5.0
+    # Reads/watch-arming must answer inside the UI timeout even when
+    # a sidecar is busy; hub BT1 must not behave better than BT2/BT3.
+    if path in ("/agent/status", "/agent/logs", "/health", "/chat/watch",
+                "/chat/threads", "/chat/messages", "/chat/limits",
+                "/chat/friend-settings", "/members/settings"):
+        return 4.0
     if path == "/agent/stable-mode":
         return 8.0
     if path in ("/scrape", "/sync", "/collect-sources", "/stop",
@@ -363,6 +367,50 @@ def _forward_to_sidecar(port: int, method: str, path: str, query: str,
         return (502, _json.dumps(
             {"detail": f"That account's agent is not answering: {exc}"}
         ).encode("utf-8"), "application/json")
+
+
+def _clean_watch_threads(raw) -> list[dict]:
+    clean = []
+    for t in raw if isinstance(raw, list) else []:
+        if not isinstance(t, dict) or not str(t.get("threadId") or "").strip():
+            continue
+        clean.append({
+            "threadId": str(t["threadId"]).strip(),
+            "profileUrl": str(t.get("profileUrl") or "").strip(),
+            "profileName": str(t.get("profileName") or "").strip(),
+            "sourceType": str(t.get("sourceType") or "comment").strip(),
+            "sourceText": str(t.get("sourceText") or "").strip(),
+            "topic": str(t.get("topic") or "").strip(),
+            "endGoal": str(t.get("endGoal") or "").strip(),
+        })
+    return clean
+
+
+def _persist_forwarded_watch(account_id: str, body: bytes) -> int:
+    """Arm a sidecar watcher in shared DB before forwarding."""
+    try:
+        import json as _json
+        parsed = _json.loads(body.decode("utf-8")) if body else {}
+    except Exception:
+        return 0
+    if not isinstance(parsed, dict):
+        return 0
+    threads = _clean_watch_threads(parsed.get("threads"))
+    try:
+        daily_cap = int(parsed.get("dailyCap") or 0)
+    except (TypeError, ValueError):
+        daily_cap = 0
+    chat.persist_watch_config({
+        "accountId": account_id,
+        "threads": threads,
+        "script": parsed.get("script") if isinstance(parsed.get("script"), dict) else {},
+        "model": parsed.get("model") or "",
+        "provider": parsed.get("provider") or "ollama",
+        "ollamaUrl": parsed.get("ollamaUrl") or "",
+        "dailyCap": daily_cap,
+        "reviewReplies": bool(parsed.get("reviewReplies", chat.REVIEW_DEFAULT)),
+    })
+    return len(threads)
 
 
 @app.middleware("http")
@@ -407,7 +455,9 @@ async def _account_router(request: Request, call_next):
             if (method, path) == ("POST", "/chat/watch"):
                 return _JSONResponse(content={
                     **stale, "watching": False, "threads": 0,
-                    "detail": "stale account — watcher not started"})
+                    "detail": "No agent linked yet — link this account's "
+                              "BitBrowser profile in Agent Control, then "
+                              "its agent starts automatically."})
             if (method, path) == ("GET", "/chat/threads"):
                 return _JSONResponse(content={
                     **stale, "threads": [], "watching": False,
@@ -438,9 +488,21 @@ async def _account_router(request: Request, call_next):
             body = await request.body()
         except Exception:
             body = b""
+    watch_threads = (_persist_forwarded_watch(account_id, body)
+                     if (method, path) == ("POST", "/chat/watch") else 0)
     status, raw, content_type = await asyncio.to_thread(
         _forward_to_sidecar, port, method, path,
         str(request.url.query), body)
+    if (method, path) == ("POST", "/chat/watch") and status >= 500:
+        # Busy/starting sidecar: watcher is already persisted and
+        # its supervisor restores it; reconcile spawns it if missing.
+        # This is armed/starting, not a red busy failure.
+        _agents.ensure_sidecar_background(account_id)
+        from starlette.responses import JSONResponse as _JSONResponse
+        return _JSONResponse(content={
+            "watching": True, "threads": watch_threads,
+            "starting": True, "accountId": account_id,
+            "detail": "Watcher armed — this account's agent is starting."})
     return _StarletteResponse(content=raw, status_code=status,
                               media_type=content_type)
 
@@ -2691,6 +2753,12 @@ async def chat_watch_endpoint(request: Request):
     body = await request.json() if request.headers.get("content-length") else {}
     if not isinstance(body, dict):
         body = {}
+    # DB/watch work off the event loop: a busy BT2/BT3 sidecar must
+    # answer watch-arming like hub BT1, never block its own loop.
+    return await asyncio.to_thread(_apply_chat_watch, body)
+
+
+def _apply_chat_watch(body: dict):
     account_id = (body.get("accountId") or "").strip()
     if not account_id:
         return JSONResponse(
@@ -2717,21 +2785,7 @@ async def chat_watch_endpoint(request: Request):
         daily_cap = int(body.get("dailyCap") or 0)
     except (TypeError, ValueError):
         daily_cap = 0
-    clean_threads = []
-    for t in threads:
-        if not isinstance(t, dict) or not (t.get("threadId") or "").strip():
-            continue
-        clean_threads.append(
-            {
-                "threadId": t["threadId"].strip(),
-                "profileUrl": (t.get("profileUrl") or "").strip(),
-                "profileName": (t.get("profileName") or "").strip(),
-                "sourceType": (t.get("sourceType") or "comment").strip(),
-                "sourceText": (t.get("sourceText") or "").strip(),
-                "topic": (t.get("topic") or "").strip(),
-                "endGoal": (t.get("endGoal") or "").strip(),
-            }
-        )
+    clean_threads = _clean_watch_threads(threads)
     # Rows for new threads (never reset an existing row's status).
     for t in clean_threads:
         if db.get_chat_thread(t["threadId"]) is None:
@@ -3686,36 +3740,36 @@ def agent_status_endpoint(accountId: str = ""):
     }
 
 
-def _bitbrowser_view() -> dict:
-    """Current BitBrowser config + whether the Local API answers.
-    Never launches a browser and never raises."""
-    import bitbrowser as _bb
+_BB_VIEW_CACHE: dict = {}
+_BB_VIEW_LOCK = threading.Lock()
+_BB_VIEW_REFRESHING = False
 
-    api_url = _bb.get_api_url()
-    available = _bb.get_client(api_url).health()
-    # Profiles BitBrowser itself knows about, so the UI can show how
-    # many there are (and their names) and the user can copy the right
-    # id into the mapping below. A failed list is not a crash — but
-    # the reason is returned as listError, so the UI can tell a
-    # refused list (e.g. BitBrowser's Local API token is missing)
-    # apart from a genuinely empty one.
+
+def _probe_bitbrowser(api_url: str) -> dict:
+    """Short bounded BitBrowser probe for settings. Health + list
+    together stay well inside the UI timeout, unlike the old
+    5s + 10s sequential calls that hid the whole settings form."""
+    import bitbrowser as _bb
+    client = _bb.get_client(api_url)
+    try:
+        available = client.health(timeout=1.5)
+    except TypeError:
+        available = client.health()
     found: list[dict] = []
     list_error: str | None = None
     if available:
         try:
+            try:
+                rows = client.list_all_profiles(timeout=2.5)
+            except TypeError:
+                rows = client.list_all_profiles()
             found = [
                 {"id": str(p.get("id") or ""), "name": str(p.get("name") or "")}
-                for p in _bb.get_client(api_url).list_all_profiles()
-                if isinstance(p, dict) and p.get("id")
+                for p in rows if isinstance(p, dict) and p.get("id")
             ]
-        except Exception as exc:  # noqa: BLE001 - a failed list is not a crash
-            found = []
+        except Exception as exc:
             list_error = str(exc)
     if available and list_error is None:
-        # A successful health + profile-list check proves an old
-        # "BitBrowser is not answering" stable-mode error is stale.
-        # Clear only mapped accounts whose profiles BitBrowser just
-        # confirmed; genuine checkpoint/login/admin errors remain.
         try:
             found_ids = {p["id"] for p in found}
             mapped = [account_id for account_id, profile_id
@@ -3725,30 +3779,82 @@ def _bitbrowser_view() -> dict:
         except Exception:
             pass
     return {
+        "available": available,
+        "availableError": None if available else (
+            "BitBrowser is not answering on " + api_url + ". Is "
+            "BitBrowser open and signed in on this PC, with the "
+            "Local API on?"),
+        "profileCount": len(found),
+        "profilesFound": found,
+        "listError": list_error,
+        "_apiUrl": api_url,
+        "_at": time.monotonic(),
+    }
+
+
+def _refresh_bitbrowser_cache(api_url: str) -> None:
+    global _BB_VIEW_REFRESHING
+    try:
+        probed = _probe_bitbrowser(api_url)
+        with _BB_VIEW_LOCK:
+            _BB_VIEW_CACHE.clear()
+            _BB_VIEW_CACHE.update(probed)
+    except Exception:
+        pass
+    finally:
+        with _BB_VIEW_LOCK:
+            _BB_VIEW_REFRESHING = False
+
+
+def _bitbrowser_view(force: bool = False) -> dict:
+    """Current config immediately + cached BitBrowser availability.
+
+    Stale-while-revalidate: a cached probe returns at once and a
+    background thread refreshes it. First probe is short-bounded.
+    Config/mapping always comes fresh from DB, so BT3's row can be
+    shown and saved even while BitBrowser/sidecars are busy."""
+    import bitbrowser as _bb
+    global _BB_VIEW_REFRESHING
+    api_url = _bb.get_api_url()
+    with _BB_VIEW_LOCK:
+        cached = dict(_BB_VIEW_CACHE)
+    fresh = (cached.get("_apiUrl") == api_url
+             and time.monotonic() - float(cached.get("_at") or 0) < 30)
+    checking = False
+    if force or not cached or cached.get("_apiUrl") != api_url:
+        probed = _probe_bitbrowser(api_url)
+        with _BB_VIEW_LOCK:
+            _BB_VIEW_CACHE.clear()
+            _BB_VIEW_CACHE.update(probed)
+        cached = probed
+    elif not fresh:
+        checking = True
+        with _BB_VIEW_LOCK:
+            if not _BB_VIEW_REFRESHING:
+                _BB_VIEW_REFRESHING = True
+                threading.Thread(
+                    target=_refresh_bitbrowser_cache, args=(api_url,),
+                    daemon=True).start()
+    return {
         "backend": _bb.get_backend(),
         "apiUrl": api_url,
         "apiKeyConfigured": bool(_bb.get_api_key()),
         "profiles": _bb.get_profiles(),
-        "available": available,
-        "availableError": (
-            None
-            if available
-            else ("BitBrowser is not answering on " + api_url + ". Is "
-                  "BitBrowser open and signed in on this PC, with the "
-                  "Local API on?")
-        ),
-        "profileCount": len(found),
-        "profilesFound": found,
-        "listError": list_error,
+        "available": bool(cached.get("available")),
+        "availableError": cached.get("availableError"),
+        "profileCount": int(cached.get("profileCount") or 0),
+        "profilesFound": list(cached.get("profilesFound") or []),
+        "listError": cached.get("listError"),
+        "checking": checking,
+        "cached": bool(cached) and not force,
     }
 
 
 @app.get("/agent/bitbrowser")
-def agent_bitbrowser_get():
-    """BitBrowser config: backend, Local API address, linked
-    profiles, and whether BitBrowser is answering. Never launches
-    a browser."""
-    return _bitbrowser_view()
+def agent_bitbrowser_get(refresh: int = 0):
+    """BitBrowser config + cached availability. Never launches a
+    browser and never blocks the settings form on a busy sidecar."""
+    return _bitbrowser_view(force=bool(refresh))
 
 
 @app.post("/agent/bitbrowser")
@@ -3788,7 +3894,10 @@ async def agent_bitbrowser_set(request: Request):
             known = body.get("accountIds")
             known_ids = ({str(a).strip() for a in known if str(a).strip()}
                          if isinstance(known, list) else None)
-            clean = {}
+            # mergeProfiles is used when the settings form was shown
+            # before its first load finished: saving BT3 must never
+            # wipe BT1/BT2 mappings the form had not loaded yet.
+            clean = dict(profiles_before) if body.get("mergeProfiles") else {}
             for account, profile_id in raw.items():
                 if known_ids is not None and str(account or "").strip() not in known_ids:
                     continue
@@ -3798,6 +3907,10 @@ async def agent_bitbrowser_set(request: Request):
                     raise ValueError("BitBrowser profiles needs a non-empty account name for every entry.")
                 if profile_id:
                     clean[account] = profile_id
+                elif body.get("mergeProfiles"):
+                    clean.pop(account, None)
+            if known_ids is not None:
+                clean = {a: p for a, p in clean.items() if a in known_ids}
             _bb.set_profiles(clean)
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
@@ -5763,6 +5876,10 @@ def agent_activity_endpoint(accountId: str = ""):
             deduped[aid] = entry
     entries = list(deduped.values())
     unreachable = [e["accountId"] for e in entries if not e.get("online", True)]
+    if unreachable:
+        # A newly mapped BT3 sidecar must spawn/reconcile by itself;
+        # header then moves 2/3 starting -> 3/3 without manual Start.
+        _agents.reconcile_background("activity found mapped sidecar offline")
     watching = [(e.get("watchingAccountId") or e["accountId"])
                 for e in entries if e.get("watching")
                 and (e.get("watchingAccountId") or e.get("accountId"))

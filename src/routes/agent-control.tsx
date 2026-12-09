@@ -142,6 +142,8 @@ function AgentControl() {
   const [bbApiKey, setBbApiKey] = useState("");
   const [bbProfileIds, setBbProfileIds] = useState<Record<string, string>>({});
   const [bbNote, setBbNote] = useState<string | null>(null);
+  const bbLoaded = useRef(false);
+  const bbDirty = useRef(false);
 
   const account = state.accounts.find((a) => a.id === state.activeAccountId) ?? null;
   const cap = account ? dailyChatLimit(account, new Date().toISOString()) : 0;
@@ -190,26 +192,41 @@ function AgentControl() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const applyBbView = (view: BitbrowserView) => {
+  const applyBbView = (view: BitbrowserView, force = false) => {
     setBbView(view);
-    setBbBackend(view.backend);
-    setBbApiUrl(view.apiUrl);
-    setBbProfileIds({ ...view.profiles });
-  };
-
-  const loadBitbrowser = async () => {
-    const r = await bitbrowserGet(state.settings.agentUrl);
-    if (r.ok) {
-      applyBbView(r.value);
-      setBbError(null);
-    } else {
-      setBbError(r.error);
+    bbLoaded.current = true;
+    // Never clobber a BT3 profile id typed while settings loaded.
+    if (force || !bbDirty.current) {
+      setBbBackend(view.backend);
+      setBbApiUrl(view.apiUrl);
+      setBbProfileIds({ ...view.profiles });
     }
   };
 
+  const loadBitbrowser = async (refresh = false) => {
+    const r = await bitbrowserGet(state.settings.agentUrl, refresh);
+    if (r.ok) {
+      applyBbView(r.value);
+      setBbError(null);
+      return true;
+    }
+    setBbError(r.error);
+    return false;
+  };
+
   useEffect(() => {
-    void loadBitbrowser();
-    // Once on mount only (see the state comment above).
+    let cancelled = false;
+    let timer: number | undefined;
+    const load = async () => {
+      const ok = await loadBitbrowser();
+      if (!cancelled && !ok) timer = window.setTimeout(() => void load(), 5000);
+    };
+    void load();
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+    // Retry silently until settings load; form stays visible.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -224,17 +241,25 @@ function AgentControl() {
         if (id) profiles[accountId] = id;
       }
       const r = await bitbrowserSave(state.settings.agentUrl, {
-        backend: bbBackend,
-        apiUrl: bbApiUrl.trim() || "http://127.0.0.1:54345",
+        // If settings never loaded, do not overwrite the saved
+        // backend/address with form defaults while linking BT3.
+        ...(bbLoaded.current
+          ? { backend: bbBackend, apiUrl: bbApiUrl.trim() || "http://127.0.0.1:54345" }
+          : {}),
         profiles,
         accountIds,
+        ...(bbLoaded.current ? {} : { mergeProfiles: true }),
         // Only send the token when the user typed one — an empty
         // field leaves the stored token unchanged.
         ...(bbApiKey.trim() ? { apiKey: bbApiKey.trim() } : {}),
       });
       if (r.ok) {
-        applyBbView(r.value);
+        bbDirty.current = false;
+        applyBbView(r.value, true);
         setBbApiKey("");
+        // Newly mapped BT3: reconcile already spawns its sidecar;
+        // arm watchers now instead of waiting for the next poll.
+        void sendChatWatch();
         setBbNote(
           r.value.backend === "bitbrowser"
             ? "Saved — BitBrowser mode. It takes effect the next time the browser launches; a running session is not interrupted."
@@ -247,9 +272,9 @@ function AgentControl() {
 
   const onBbTest = () =>
     run("bb-test", async () => {
-      const r = await bitbrowserGet(state.settings.agentUrl);
+      const r = await bitbrowserGet(state.settings.agentUrl, true);
       if (r.ok) {
-        setBbView(r.value);
+        applyBbView(r.value);
         setBbNote(
           r.value.available
             ? `Connected — BitBrowser answered and knows ${r.value.profileCount} profile${r.value.profileCount === 1 ? "" : "s"}.` +
@@ -531,18 +556,19 @@ function AgentControl() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {bbError && !bbView ? (
-            <EmptyState title={tr("BitBrowser settings unavailable")}>{bbError}</EmptyState>
-          ) : !bbView ? (
-            <EmptyState title={tr("Loading BitBrowser settings…")} />
-          ) : (
+          {(
             <>
+              {bbError && !bbView && (
+                <p className="text-sm text-muted-foreground">
+                  {tr("Settings are still loading — you can link a new account below and save; LeadHunter keeps retrying in the background.")}
+                </p>
+              )}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="bb-backend">{tr("Browser")}</Label>
                   <Select
                     value={bbBackend}
-                    onValueChange={(v) => setBbBackend(v as "chromium" | "bitbrowser")}
+                    onValueChange={(v) => { bbDirty.current = true; setBbBackend(v as "chromium" | "bitbrowser"); }}
                   >
                     <SelectTrigger id="bb-backend">
                       <SelectValue />
@@ -560,7 +586,7 @@ function AgentControl() {
                   <Input
                     id="bb-api-url"
                     value={bbApiUrl}
-                    onChange={(e) => setBbApiUrl(e.target.value)}
+                    onChange={(e) => { bbDirty.current = true; setBbApiUrl(e.target.value); }}
                     placeholder="http://127.0.0.1:54345"
                     className="font-mono text-sm"
                   />
@@ -575,7 +601,7 @@ function AgentControl() {
                   value={bbApiKey}
                   onChange={(e) => setBbApiKey(e.target.value)}
                   placeholder={
-                    bbView.apiKeyConfigured
+                    bbView?.apiKeyConfigured
                       ? tr("Token saved — leave empty to keep it")
                       : tr("Paste the Local API token here")
                   }
@@ -593,14 +619,14 @@ function AgentControl() {
                 <p className="text-sm font-medium text-foreground">
                   {tr("Facebook accounts → BitBrowser profiles")}
                 </p>
-                {state.accounts.length === 0 ? (
+                {state.accounts.filter((a) => !(state.staleAccountIds ?? []).includes(a.id)).length === 0 ? (
                   <p className="text-sm text-muted-foreground">
                     {tr(
                       "No accounts yet — add an account first, then link it to a BitBrowser profile here.",
                     )}
                   </p>
                 ) : (
-                  state.accounts.map((a) => (
+                  state.accounts.filter((a) => !(state.staleAccountIds ?? []).includes(a.id)).map((a) => (
                     <div key={a.id} className="flex flex-wrap items-center gap-2">
                       <span className="min-w-0 flex-1 text-sm text-foreground">
                         {a.name}
@@ -613,9 +639,10 @@ function AgentControl() {
                       <Input
                         aria-label={`${tr("BitBrowser profile id for")} ${a.name}`}
                         value={bbProfileIds[a.id] ?? ""}
-                        onChange={(e) =>
-                          setBbProfileIds((prev) => ({ ...prev, [a.id]: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          bbDirty.current = true;
+                          setBbProfileIds((prev) => ({ ...prev, [a.id]: e.target.value }));
+                        }}
                         placeholder={tr("BitBrowser profile id")}
                         className="w-64 max-w-full font-mono text-sm"
                       />
@@ -636,14 +663,14 @@ function AgentControl() {
                 <Button variant="outline" onClick={onBbTest} disabled={busy !== null}>
                   <RefreshCw /> {busy === "bb-test" ? "Testing…" : "Test connection"}
                 </Button>
-                <Badge variant={bbView.available ? "success" : "destructive"}>
-                  {bbView.available
+                <Badge variant={bbView?.available ? "success" : "neutral"}>
+                  {bbView?.available
                     ? `Connected · ${bbView.profileCount} profile${bbView.profileCount === 1 ? "" : "s"} found`
-                    : "Not connected"}
+                    : bbView ? "Not connected" : "Checking…"}
                 </Badge>
               </div>
 
-              {bbView.profilesFound.length > 0 && (
+              {bbView && bbView.profilesFound.length > 0 && (
                 <div>
                   <p className="text-sm text-muted-foreground">
                     {tr("Profiles BitBrowser knows about — copy an id above:")}
@@ -657,10 +684,10 @@ function AgentControl() {
                   </div>
                 </div>
               )}
-              {!bbView.available && bbView.availableError && (
+              {bbView && !bbView.available && bbView.availableError && (
                 <p className="text-sm text-destructive">{bbView.availableError}</p>
               )}
-              {bbView.available && bbView.profileCount === 0 && bbView.listError && (
+              {bbView?.available && bbView.profileCount === 0 && bbView.listError && (
                 <p className="text-sm text-destructive">
                   {tr("BitBrowser answered, but its profile list could not be read:")}{" "}
                   {bbView.listError}

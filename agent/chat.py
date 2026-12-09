@@ -493,6 +493,30 @@ def set_watch(config: dict) -> None:
     _WAKE.set()
 
 
+def persist_watch_config(config: dict) -> bool:
+    """Persist an approved watch list without activating it in this
+    process. The hub uses this before forwarding to a sidecar: even
+    when that sidecar is busy/starting, its supervisor restores the
+    exact list from the shared DB instead of the UI timing out."""
+    account_id = str(config.get("accountId") or "").strip()
+    if not account_id or stopped_by_owner():
+        return False
+    try:
+        db.set_setting(_watch_setting(account_id), json.dumps({
+            "accountId": account_id,
+            "threads": list(config.get("threads") or []),
+            "script": dict(config.get("script") or {}),
+            "model": local_llm.resolve_model(
+                config.get("provider") or "ollama", config.get("model") or ""),
+            "ollamaUrl": config.get("ollamaUrl") or "",
+            "dailyCap": int(config.get("dailyCap") or 0),
+            "reviewReplies": bool(config.get("reviewReplies", REVIEW_DEFAULT)),
+        }))
+        return True
+    except Exception:
+        return False
+
+
 def restore_watch(account_id: str) -> bool:
     """Restore this process account's persisted approved watcher.
     Done/completed/forgotten threads are dropped; owner Stop wins."""

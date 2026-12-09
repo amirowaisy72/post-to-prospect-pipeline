@@ -495,6 +495,15 @@ function Agents() {
               ))}
             </ul>
           )}
+          {view && state.accounts
+            .filter((a) => !(state.staleAccountIds ?? []).includes(a.id)
+              && !view.agents.some((entry) => entry.accountId === a.id))
+            .map((a) => (
+              <p key={a.id} className="text-sm text-muted-foreground">
+                <span className="font-semibold text-foreground">{displayName(a.id)}</span>{" "}
+                {tr("— No agent linked yet. Link this account's BitBrowser profile in Agent Control → BitBrowser, then its agent starts automatically.")}
+              </p>
+            ))}
           {runNote && <p className="text-sm text-muted-foreground">{runNote}</p>}
         </CardContent>
       </Card>

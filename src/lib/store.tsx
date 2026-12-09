@@ -1097,10 +1097,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const run = (async () => {
           const s = stateRef.current;
           const workingAsAll = s.workingAsAll === true;
-          const accountIds = workingAsAll
+          let accountIds = workingAsAll
             ? s.accounts.filter((a) => a.status === "active"
               && !(s.staleAccountIds ?? []).includes(a.id)).map((a) => a.id)
             : [s.activeAccountId];
+          // New/unlinked accounts (BT3 before its BitBrowser profile
+          // is mapped) have no agent yet: never arm a watcher for
+          // them and never show a busy failure. Once mapped, the
+          // served list includes BT3 and arming happens normally.
+          const agentsView = await agentsGet(s.settings.agentUrl);
+          if (agentsView.ok && agentsView.value.backend === "bitbrowser") {
+            const served = new Set(agentsView.value.agents
+              .filter((a) => a.accountId && a.profileId)
+              .map((a) => a.accountId));
+            if (served.size > 0) {
+              accountIds = accountIds.filter((id) => served.has(id));
+            }
+          }
           const failures: string[] = [];
           const results = await Promise.all(accountIds.map(async (accountId) => {
             if (chatStoppedRef.current) return false;
@@ -1130,7 +1143,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               if (/chatting is stopped/i.test(r.error)) {
                 chatStoppedRef.current = true;
                 setChatStopped(true);
-              } else if (!/not linked to an agent|stale account/i.test(r.error)) {
+              } else if (!/not linked|no agent linked|stale account|agent is starting/i.test(r.error)) {
                 failures.push(`${account.name}: ${r.error}`);
               }
               return false;
@@ -1379,8 +1392,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (served.length === 0) return;
       const servedIds = served.map((a) => a.accountId);
       setState((s) => {
+        const servedLocal = s.accounts.some((a) => servedIds.includes(a.id));
         const known = s.agentKnownAccountIds?.length
-          ? s.agentKnownAccountIds : s.accounts.map((a) => a.id);
+          ? s.agentKnownAccountIds
+          : servedLocal
+            // BT1/BT2 already local + extra BT3: BT3 is a new
+            // unlinked account, not stale Master. Keep it visible
+            // for mapping; baseline is only served local accounts.
+            ? s.accounts.filter((a) => servedIds.includes(a.id)).map((a) => a.id)
+            : s.accounts.map((a) => a.id);
         const accounts = [...s.accounts];
         for (const entry of served) {
           if (accounts.some((a) => a.id === entry.accountId)) continue;
@@ -1394,8 +1414,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             facebookCreatedAt: null,
           });
         }
-        const staleAccountIds = known.filter((id) =>
-          accounts.some((a) => a.id === id) && !servedIds.includes(id));
+        const latestServedCreated = Math.max(0, ...accounts
+          .filter((a) => servedIds.includes(a.id))
+          .map((a) => Date.parse(a.createdAt) || 0));
+        const staleAccountIds = known.filter((id) => {
+          const account = accounts.find((a) => a.id === id);
+          if (!account || servedIds.includes(id)) return false;
+          // Rescue BT3 if an older build already marked it stale:
+          // a newer-than-served local account is awaiting mapping.
+          return !(servedLocal
+            && (Date.parse(account.createdAt) || 0) > latestServedCreated);
+        });
         const agentKnownAccountIds = [...new Set([...known, ...servedIds])];
         const activeStale = staleAccountIds.includes(s.activeAccountId)
           || !accounts.some((a) => a.id === s.activeAccountId);
