@@ -4013,6 +4013,58 @@ def _central_preflight(account_id: str) -> dict:
     return {"ok": True, "detail": "", "retryable": False}
 
 
+def _central_view() -> dict:
+    """Central runs enriched with live sourcing progress.
+
+    Data Sourcing shows a collect job as ``posts_processed checked,
+    new_posts found``. Working as all must show the same numbers per
+    account (and totals) while BT1+BT2 run, even if a waiter note is
+    briefly stale, so each poll reconciles entries from the shared
+    jobs DB by jobId (or the account's live collect job)."""
+    view = central.view()
+    run = view.get("sourcing") or {}
+    if run:
+        try:
+            target = int((run.get("meta") or {}).get("maxNew") or 0) or None
+        except (TypeError, ValueError):
+            target = None
+        for entry in run.get("accounts", []):
+            row = db.get_job(entry["jobId"]) if entry.get("jobId") else None
+            if not row and entry.get("status") in (
+                    "queued", "starting", "running", "waiting",
+                    "retrying", "stopping"):
+                row = _active_job_for(entry.get("accountId") or "",
+                                      ("collect",))
+                if row:
+                    entry["jobId"] = row.get("id")
+            if row:
+                entry["checked"] = int(row.get("posts_processed") or 0)
+                entry["found"] = int(row.get("new_posts") or 0)
+                status = str(row.get("status") or entry.get("status") or "")
+                entry["phase"] = (
+                    str(row.get("message") or "").strip()
+                    or {"queued": "queued",
+                        "running": "finding groups/pages",
+                        "stop-requested": "stopping",
+                        "done": "done", "incomplete": "done",
+                        "stopped": "stopped", "failed": "failed",
+                        "skipped": "skipped"}.get(status, status))
+            entry.setdefault("checked", 0)
+            entry.setdefault("found", 0)
+            entry["target"] = target or entry.get("target")
+            entry.setdefault("phase", entry.get("status"))
+        run["progress"] = {
+            "checked": sum(int(a.get("checked") or 0)
+                           for a in run.get("accounts", [])),
+            "found": sum(int(a.get("found") or 0)
+                         for a in run.get("accounts", [])),
+            "target": (target * len(run.get("accounts", []))
+                       if target else None),
+            "targetPerAccount": target,
+        }
+    return view
+
+
 def _central_options(body: dict, kind: str = "") -> dict:
     """Pacing / caps / retry policy. Working-as-all sourcing,
     scraping and hunting are NATURAL by default: they rotate round
@@ -4075,6 +4127,7 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
     if not job_id:
         return True, "Started."
     last_detail = ""
+    last_progress = None
     stop_deadline = None
     while True:
         row = db.get_job(job_id) or {}
@@ -4117,6 +4170,23 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
             if detail != last_detail:
                 control.note(detail, status="stopping" if status == "stop-requested" else "running")
                 last_detail = detail
+            if hasattr(control, "note_progress"):
+                try:
+                    target = int(content.get("maxNew") or 0) or None
+                except (TypeError, ValueError):
+                    target = None
+                progress = (
+                    int(row.get("posts_processed") or 0),
+                    int(row.get("new_posts") or 0), target,
+                    str(row.get("message") or "").strip()
+                    or {"queued": "queued",
+                        "running": "finding groups/pages",
+                        "stop-requested": "stopping"}.get(status, status))
+                if progress != last_progress:
+                    control.note_progress(
+                        checked=progress[0], found=progress[1],
+                        target=progress[2], phase=progress[3])
+                    last_progress = progress
         time.sleep(1.0)
 
 
@@ -4264,16 +4334,21 @@ def _central_start(kind: str, body: dict):
                 if existing:
                     return 202, {
                         "jobId": existing["id"],
+                        "maxNew": body.get("maxNew"),
                         "detail": "Already sourcing — reusing the "
                                   "running job, not duplicating it.",
                     }
                 payload = {**body, "accountId": account_id}
                 port = _central_port(account_id)
                 if port is not None:
-                    return _agents.http_json(
+                    status, content = _agents.http_json(
                         "POST", f"http://127.0.0.1:{port}/collect-sources",
                         payload, 30.0)
-                return _start_collect(payload)
+                else:
+                    status, content = _start_collect(payload)
+                if isinstance(content, dict):
+                    content = {**content, "maxNew": body.get("maxNew")}
+                return status, content
 
             run = central.start(
                 kind, ids, starter, waiter=_wait_job,
@@ -4424,7 +4499,7 @@ def central_status_endpoint():
     not_hub = _require_hub()
     if not_hub is not None:
         return not_hub
-    return central.view()
+    return _central_view()
 
 
 @app.post("/agent/central/pause-all")
@@ -4434,7 +4509,7 @@ def central_pause_all_endpoint():
         return not_hub
     for kind in _CENTRAL_KINDS:
         central.pause(kind, pauser=_central_pauser(kind))
-    return central.view()
+    return _central_view()
 
 
 @app.post("/agent/central/resume-all")
@@ -4444,7 +4519,7 @@ def central_resume_all_endpoint():
         return not_hub
     for kind in _CENTRAL_KINDS:
         central.resume(kind, pauser=_central_pauser(kind))
-    return central.view()
+    return _central_view()
 
 
 @app.post("/agent/central/stop-all")
@@ -4454,7 +4529,7 @@ def central_stop_all_endpoint():
         return not_hub
     for kind in _CENTRAL_KINDS:
         central.stop(kind, stopper=_central_stopper(kind))
-    return central.view()
+    return _central_view()
 
 
 @app.post("/agent/central/{kind}/pause")
@@ -4811,7 +4886,7 @@ def orchestration_endpoint():
             "outreach": _outreach_status(account_id),
         })
     return {"updatedAt": _now_iso(), "accounts": accounts,
-            "central": central.view()}
+            "central": _central_view()}
 
 
 def _delete_account_conflict(account_id: str) -> str:

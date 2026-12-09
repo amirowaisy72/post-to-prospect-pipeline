@@ -203,6 +203,21 @@ def view() -> dict:
                                          "retrying", "stopping")]
         run["currentAccountId"] = active[0]["accountId"] if active else None
         run["nextAccountId"] = queue[0]["accountId"] if queue else None
+        for entry in run.get("accounts", []):
+            entry.setdefault("checked", 0)
+            entry.setdefault("found", 0)
+            entry.setdefault("target", None)
+        run["progress"] = {
+            "checked": sum(int(a.get("checked") or 0)
+                           for a in run.get("accounts", [])),
+            "found": sum(int(a.get("found") or 0)
+                         for a in run.get("accounts", [])),
+            "target": sum(int(a.get("target") or 0)
+                          for a in run.get("accounts", [])) or None,
+            "targetPerAccount": next(
+                (a.get("target") for a in run.get("accounts", [])
+                 if a.get("target")), None),
+        }
         stamps = [a.get("updatedAt") for a in run.get("accounts", [])
                   if a.get("updatedAt")]
         run["updatedAt"] = max(stamps) if stamps else run.get("startedAt")
@@ -287,13 +302,23 @@ def _set(kind: str, account_id: str, run_id: str = "", **fields) -> None:
 
 
 def note(kind: str, account_id: str, status: str | None = None,
-         detail: str | None = None, run_id: str = "") -> None:
-    """Public status update (waiters / preflight in main.py)."""
+         detail: str | None = None, run_id: str = "",
+         checked: int | None = None, found: int | None = None,
+         target: int | None = None, phase: str | None = None) -> None:
+    """Public status/progress update (waiters / preflight in main.py)."""
     fields = {}
     if status:
         fields["status"] = status
     if detail is not None:
         fields["detail"] = str(detail)
+    if checked is not None:
+        fields["checked"] = max(0, int(checked or 0))
+    if found is not None:
+        fields["found"] = max(0, int(found or 0))
+    if target is not None:
+        fields["target"] = max(0, int(target or 0)) or None
+    if phase is not None:
+        fields["phase"] = str(phase)
     if fields:
         _set(kind, account_id, run_id, **fields)
 
@@ -455,6 +480,12 @@ class _Control:
     def note(self, detail: str, status: str | None = None) -> None:
         note(self.kind, self.account_id, status=status, detail=detail,
              run_id=self.run_id)
+
+    def note_progress(self, *, checked: int, found: int,
+                      target: int | None = None,
+                      phase: str | None = None) -> None:
+        note(self.kind, self.account_id, run_id=self.run_id,
+             checked=checked, found=found, target=target, phase=phase)
 
 
 def _call_waiter(waiter, account_id, content, kind, run_id=""):
@@ -792,6 +823,11 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                 "jobId": None,
                 "runId": None,
                 "attempts": 0,
+                "checked": 0,
+                "found": 0,
+                "target": (int((meta or {}).get("maxNew") or 0) or None)
+                if kind == "sourcing" else None,
+                "phase": "queued",
                 "parallel": account_id in parallel,
                 "updatedAt": _now(),
             }
