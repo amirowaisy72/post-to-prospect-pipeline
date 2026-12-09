@@ -125,9 +125,38 @@ class BitBrowserError(RuntimeError):
     worth waiting and retrying (central sourcing does exactly that
     instead of failing the account immediately)."""
 
-    def __init__(self, message: str, transient: bool = False):
+    def __init__(self, message: str, transient: bool = False,
+                 code: str = "", action_required: bool = False):
         super().__init__(message)
         self.transient = bool(transient)
+        self.code = code
+        self.action_required = bool(action_required)
+
+
+ADMIN_MODE_MESSAGE = (
+    "BitBrowser needs administrator mode: close BitBrowser, right-click "
+    "it and choose 'Run as administrator', sign in again, then retry. "
+    "LeadHunter will retry automatically in central runs."
+)
+
+
+def is_admin_mode_message(message: str) -> bool:
+    text = (message or "").lower()
+    return "administrator mode" in text or "run as administrator" in text
+
+
+def agent_is_elevated() -> bool | None:
+    """Windows: is THIS agent process elevated? BitBrowser's own
+    elevation cannot be read through its Local API, so this is only
+    diagnostic context, never proof of a mismatch."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return None
 
 
 def _not_running_hint(api_url: str) -> str:
@@ -218,6 +247,10 @@ class BitBrowserClient:
             msg = ""
             if isinstance(envelope, dict):
                 msg = str(envelope.get("msg") or "")
+            if is_admin_mode_message(msg):
+                raise BitBrowserError(
+                    ADMIN_MODE_MESSAGE, transient=True,
+                    code="bitbrowser-admin", action_required=True)
             raise BitBrowserError(
                 f"BitBrowser refused {path}"
                 + (f": {msg}" if msg else
@@ -524,4 +557,5 @@ def preflight(account: str, client: BitBrowserClient | None = None) -> dict:
             ),
             "retryable": True,
         }
-    return {"ok": True, "detail": "", "retryable": False}
+    return {"ok": True, "detail": "", "retryable": False,
+            "agentElevated": agent_is_elevated()}

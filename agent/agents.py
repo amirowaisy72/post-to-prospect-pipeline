@@ -613,8 +613,14 @@ def probe(entry: dict) -> dict:
         status, self_body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
         if status != 200:
             raise RuntimeError(f"agent answered {status} on port {port}")
-        _, activity = http_json(
-            "GET", f"http://127.0.0.1:{port}/agent/activity", timeout=_PROBE_TIMEOUT)
+        activity_url = f"http://127.0.0.1:{port}/agent/activity"
+        if entry.get("role") == "hub" and account_id:
+            activity_url += f"?accountId={account_id}"
+        act_status, activity = http_json(
+            "GET", activity_url, timeout=_PROBE_TIMEOUT)
+        if act_status != 200 or "state" not in activity:
+            activity = {"state": "unknown", "detail": "activity unavailable",
+                        "watching": False}
         _, agent_status = http_json(
             "GET", f"http://127.0.0.1:{port}/agent/status?accountId={account_id}",
             timeout=_PROBE_TIMEOUT)

@@ -153,7 +153,7 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         state = "paused"
     elif state in ("off", "paused"):
         state = "scheduled"
-    due = [d for d in (cfg["nextPostAt"], cfg["nextStoryAt"]) if d]
+    due = [d for d in (_parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])) if d]
     return {
         "accountId": account_id,
         "enabled": cfg["enabled"],
@@ -163,7 +163,7 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         "nextStoryAt": cfg["nextStoryAt"],
         "manualPost": bool(cfg.get("manualPost")),
         "manualStory": bool(cfg.get("manualStory")),
-        "nextDueAt": min(due) if due else None,
+        "nextDueAt": _iso(min(due)) if due else None,
         "pausedUntil": cfg["pausedUntil"],
         "lastError": cfg["lastError"],
         "lastPostAt": cfg["lastPostAt"],
@@ -187,6 +187,13 @@ def _parse(ts) -> datetime | None:
     except Exception:
         return None
     return d if d.tzinfo else d.replace(tzinfo=datetime.now().astimezone().tzinfo)
+
+
+def _local_date(dt: datetime, now: datetime):
+    """Calendar date of dt in now's timezone. Manual times arrive as
+    UTC ISO from the browser: 02:14 PKT is 21:14 UTC the previous
+    day, and comparing raw .date() discarded it as 'yesterday'."""
+    return dt.astimezone(now.tzinfo).date() if dt.tzinfo else dt.date()
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -243,11 +250,11 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
     for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
         manual_field = "manualPost" if kind == "post" else "manualStory"
         due = _parse(cfg.get(field))
-        if cfg.get(manual_field) and due is not None and due.date() >= now.date():
+        if cfg.get(manual_field) and due is not None and _local_date(due, now) >= now.date():
             continue
-        if cfg.get(manual_field) and (due is None or due.date() < now.date()):
+        if cfg.get(manual_field) and (due is None or _local_date(due, now) < now.date()):
             cfg[manual_field] = False
-        if due is not None and due.date() >= now.date():
+        if due is not None and _local_date(due, now) >= now.date():
             continue
         if _done_today(account_id, kind, now):
             cfg[field] = _iso(random_daytime(now + timedelta(days=1), rng))
@@ -303,7 +310,7 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
             raise ValueError(f"Next {kind} time is not a valid date/time.")
         if parsed < now - timedelta(minutes=1):
             raise ValueError(f"Next {kind} time must be in the future.")
-        if parsed.date() == now.date() and _done_today(account_id, kind, now):
+        if _local_date(parsed, now) == now.date() and _done_today(account_id, kind, now):
             raise ValueError(
                 f"Today's {kind} is already done — choose tomorrow or later."
             )
@@ -1025,6 +1032,7 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
                 reason = ""
         if reason:
             cfg["state"] = "waiting"
+            cfg["lastError"] = f"Due now — waiting because {reason}."
             save_config(account_id, cfg)
             note(f"stable mode: waiting for {account_id} ({reason})")
             continue

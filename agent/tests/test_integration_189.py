@@ -463,7 +463,7 @@ def test_per_account_stop_forwards_to_sidecar_and_syncs_central(monkeypatch):
         _time.sleep(0.05)
     assert entry["status"] == "stopped"
     assert entry.get("accountStopped") is True
-    assert main.central.is_account_stopped("sourcing", "acc-b")
+    assert main.central.is_account_stopped("sourcing", "acc-b") is False  # terminal run cannot poison a fresh run
     main.central.clear()
 
 
@@ -511,22 +511,17 @@ def test_stuck_stopping_recovers_with_plain_message(monkeypatch):
     status, content = main._stop_job(job_id)
     assert status == 200 and content["status"] == "stopped"
     assert "no longer running" in db.get_job(job_id)["message"]
-    # Live but uninterruptible step: watchdog surfaces timeout/recovery.
+    # Live but uninterruptible step: watchdog force-settles bounded.
     job2 = db.create_job("collect", account_id="acc-b")
     db.update_job(job2, status="stop-requested", message="Stopping…")
     monkeypatch.setattr(main, "STOP_WARN_SECONDS", 0.01)
-    main._stop_requested_at[job2] = _time.monotonic() - 100
+    monkeypatch.setattr(main, "STOP_FORCE_SECONDS", 0.05)
+    main._stop_requested_at[job2] = _time.monotonic()
     t = threading.Thread(target=main._stop_watchdog, args=(job2,), daemon=True)
     t.start()
-    deadline = _time.time() + 5
-    while _time.time() < deadline:
-        if "restart this account's agent" in (db.get_job(job2)["message"] or ""):
-            break
-        _time.sleep(0.02)
-    assert "Stop requested" in db.get_job(job2)["message"]
-    assert "restart this account's agent" in db.get_job(job2)["message"]
-    db.update_job(job2, status="stopped")
-    t.join(timeout=2)
+    t.join(timeout=5)
+    assert db.get_job(job2)["status"] == "stopped"
+    assert "settled here" in db.get_job(job2)["message"]
 
 
 def test_watcher_activity_aggregates_sidecars_and_is_account_true(monkeypatch):

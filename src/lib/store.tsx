@@ -88,6 +88,7 @@ interface StoreValue {
   hydrated: boolean;
   activeAccount: AppState["accounts"][number] | undefined;
   setActiveAccount: (id: string) => void;
+  setWorkingAsAll: (on: boolean) => void;
   setDefaultAccount: (id: string) => void;
   createAccount: (input: {
     name: string;
@@ -442,6 +443,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         activeAccountId:
           pick(s.activeAccountId) || pick(s.defaultAccountId) || accounts[0]?.id || "",
         defaultAccountId: pick(s.defaultAccountId) || accounts[0]?.id || "",
+        workingAsAll: s.workingAsAll === true && accounts.length > 0,
         settings: svc.mergeSettings(createDefaultSettings(), s.settings),
       }));
       return true;
@@ -555,7 +557,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       state,
       hydrated,
       activeAccount: state.accounts.find((a) => a.id === activeId),
-      setActiveAccount: (id) => setState((s) => ({ ...s, activeAccountId: id })),
+      setActiveAccount: (id) =>
+        setState((s) => ({ ...s, activeAccountId: id, workingAsAll: false })),
+      setWorkingAsAll: (on) =>
+        setState((s) => ({ ...s, workingAsAll: on && s.accounts.length > 0 })),
       setDefaultAccount: (id) => setState((s) => ({ ...s, defaultAccountId: id })),
       createAccount: (input) =>
         apply(
@@ -1078,15 +1083,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       sendChatWatch: async () => {
         if (chatStoppedRef.current) return false; // stopped: only Resume starts it again
         const s = stateRef.current;
-        const accountId = s.activeAccountId;
+        const accountIds = s.workingAsAll
+          ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
+          : [s.activeAccountId];
+        let allOk = true;
+        for (const accountId of accountIds) {
         const account = s.accounts.find((a) => a.id === accountId);
-        if (!accountId || !account) return false;
+        if (!accountId || !account) continue;
         const active = svc
           .threadsForAccount(s, accountId)
           // a chat reached through a public comment is watched by the comment monitor
           // until the person writes first (then its channel becomes messenger)
           .filter((t) => t.status === "active" && t.channel !== "comment");
-        if (active.length === 0) return true; // nothing to watch
+        if (active.length === 0) continue; // nothing to watch
         const r = await chatWatch(s.settings.agentUrl, {
           accountId,
           threads: active.map((t) => ({
@@ -1114,9 +1123,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             return false;
           }
           toast.error(tr("Chat watcher failed: {error}", { error: r.error }));
-          return false;
+          allOk = false;
         }
-        return true;
+        }
+        return allOk;
       },
       stopAllChatting: async () => {
         const r = await chatStop(stateRef.current.settings.agentUrl);
@@ -1262,7 +1272,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (hydrated && activeKey) void value.sendChatWatch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, hydrated]);
+  }, [activeKey, hydrated, state.activeAccountId, state.workingAsAll]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

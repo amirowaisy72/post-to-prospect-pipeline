@@ -211,7 +211,7 @@ describe("Agents page", () => {
     );
     await renderAt("/agents");
 
-    expect(await screen.findByText("Agent offline")).toBeInTheDocument();
+    expect((await screen.findAllByText("Agent offline")).length).toBeGreaterThan(0);
     expect(await screen.findByText(/Check the agent window \(run-agent\.bat\)/)).toBeInTheDocument();
   });
 });

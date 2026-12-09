@@ -163,7 +163,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     message TEXT,
     result TEXT,
     posts_total INTEGER NOT NULL DEFAULT 0,
-    comments_done INTEGER NOT NULL DEFAULT 0
+    comments_done INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    stop_requested_at TEXT
+);
+CREATE TABLE IF NOT EXISTS source_claims (
+    source_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT '',
+    job_id TEXT NOT NULL DEFAULT '',
+    claimed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_comments_post_id ON comments (post_id);
 CREATE INDEX IF NOT EXISTS idx_replies_comment_id ON replies (comment_id);
@@ -338,6 +347,9 @@ def init_db(path=None) -> Path:
             conn.execute("ALTER TABLE jobs ADD COLUMN message TEXT")
         if "result" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN result TEXT")
+        for col in ("updated_at", "stop_requested_at"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT")
         # Per-chat instructions (what to talk about / the end goal).
         tcols = {r[1] for r in conn.execute("PRAGMA table_info(chat_threads)")}
         if "topic" not in tcols:
@@ -1372,9 +1384,10 @@ def create_job(kind, source_id=None, post_id=None, account_id="", started_at=Non
     with _connect() as conn:
         conn.execute(
             "INSERT INTO jobs (id, kind, source_id, post_id, account_id, "
-            "status, posts_processed, new_posts, started_at) "
-            "VALUES (?, ?, ?, ?, ?, 'running', 0, 0, ?)",
-            (job_id, kind, source_id, post_id, account_id or "", started_at),
+            "status, posts_processed, new_posts, started_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 'running', 0, 0, ?, ?)",
+            (job_id, kind, source_id, post_id, account_id or "",
+             started_at, started_at),
         )
     return job_id
 
@@ -1404,8 +1417,27 @@ def update_job(job_id, **fields):
         updates["verification"] = json.dumps(updates["verification"])
     if isinstance(updates.get("result"), (list, dict)):
         updates["result"] = json.dumps(updates["result"])
-    assignments = ", ".join(f"{k}=?" for k in updates)
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).isoformat()
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status, stop_requested_at FROM jobs WHERE id=?",
+            (job_id,)).fetchone()
+        if row is None:
+            return
+        terminal = {"done", "stopped", "failed", "incomplete", "skipped"}
+        # Terminal is monotonic: a force-settled stopped job must not
+        # be resurrected to done/failed by a late browser step, and a
+        # finished job cannot be reopened by a stale writer.
+        if row["status"] in terminal and updates.get("status") not in (None, row["status"]):
+            updates.pop("status", None)
+            updates.pop("finished_at", None)
+        updates["updated_at"] = now
+        if updates.get("status") == "stop-requested" and not row["stop_requested_at"]:
+            updates["stop_requested_at"] = now
+        assignments = ", ".join(f"{k}=?" for k in updates)
         conn.execute(
             f"UPDATE jobs SET {assignments} WHERE id=?",
             (*updates.values(), job_id),
@@ -1426,6 +1458,59 @@ def list_jobs(limit=50):
             "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [_decode_verification(dict(r)) for r in rows]
+
+
+def claim_source(source_key, account_id, job_id, ttl_seconds=7200):
+    """Atomically claim one source for scraping across hub+sidecars.
+
+    Returns (True, claim) when this job owns it, else (False, claim)
+    naming the live owner. A claim whose job is terminal, missing or
+    expired is stolen, so a crashed/force-stopped job never blocks a
+    source forever."""
+    from datetime import datetime, timedelta, timezone
+
+    key = str(source_key or "").strip().lower()
+    if not key:
+        return True, {}
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(seconds=max(60, int(ttl_seconds or 7200)))
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM source_claims WHERE source_key=?", (key,)).fetchone()
+        if row is not None and row["job_id"] != job_id:
+            owner = conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (row["job_id"],)).fetchone()
+            try:
+                expiry = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            except Exception:
+                expiry = now
+            live = owner is not None and owner["status"] in (
+                "queued", "running", "stop-requested") and expiry > now
+            if live:
+                return False, dict(row)
+        conn.execute(
+            "INSERT INTO source_claims "
+            "(source_key, account_id, job_id, claimed_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET "
+            "account_id=excluded.account_id, job_id=excluded.job_id, "
+            "claimed_at=excluded.claimed_at, expires_at=excluded.expires_at",
+            (key, account_id or "", job_id, now.isoformat(), expires.isoformat()))
+        return True, {"source_key": key, "account_id": account_id or "",
+                      "job_id": job_id}
+
+
+def release_source_claim(job_id):
+    with _connect() as conn:
+        conn.execute("DELETE FROM source_claims WHERE job_id=?", (job_id,))
+
+
+def source_claim_for(source_key):
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM source_claims WHERE source_key=?",
+            (str(source_key or "").strip().lower(),)).fetchone()
+    return dict(row) if row else None
 
 
 # ----------------------------------------------------------------------

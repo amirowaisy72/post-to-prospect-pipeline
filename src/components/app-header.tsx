@@ -11,11 +11,11 @@ import { useT } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
 
 export function AppHeader() {
-  const { state, activeAccount, setActiveAccount } = useStore();
+  const { state, activeAccount, setActiveAccount, setWorkingAsAll } = useStore();
   const t = useT();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (r) => r.location.pathname });
-  const workingAsAll = pathname === "/all-accounts";
+  const workingAsAll = state.workingAsAll === true || pathname === "/all-accounts";
 
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-card/90 px-3 backdrop-blur sm:px-5">
@@ -29,11 +29,12 @@ export function AppHeader() {
           value={workingAsAll ? "__all__" : state.activeAccountId}
           onValueChange={(id) => {
             if (id === "__all__") {
+              setWorkingAsAll(true);
               void navigate({ to: "/all-accounts" });
               return;
             }
             setActiveAccount(id);
-            if (workingAsAll) void navigate({ to: "/agents" });
+            if (pathname === "/all-accounts") void navigate({ to: "/agents" });
           }}
         >
           <SelectTrigger className="h-9 w-[210px] min-w-0 max-w-full bg-card font-semibold" aria-label={t("Active account")}>

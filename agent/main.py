@@ -126,6 +126,54 @@ def _startup_maintenance() -> None:
         agent_log(f"filling comment links failed: {exc}")
 
 
+def _reconcile_stale_jobs() -> int:
+    """Startup: this process has no live job threads yet, so jobs it
+    owns that still read queued/running/stop-requested are zombies
+    from before the restart. Settle them (stop-requested -> stopped,
+    others -> failed/interrupted) and release their source claims.
+    Other accounts' jobs belong to their sidecars and are untouched;
+    the hub also settles any stop-requested job past the force bound,
+    whoever owns it."""
+    served = None
+    if _agents.multi_agent_active():
+        served = {_agents.own_account_id()} if _agents.is_sidecar() \
+            else {_agents.hub_account_id()}
+    settled = 0
+    for row in db.list_jobs(limit=500):
+        status = row.get("status")
+        if status not in ("queued", "running", "stop-requested"):
+            continue
+        account_id = (row.get("account_id") or "").strip()
+        stop_age = None
+        try:
+            requested = datetime.fromisoformat(
+                str(row.get("stop_requested_at") or "").replace("Z", "+00:00"))
+            stop_age = (datetime.now(timezone.utc) - requested).total_seconds()
+        except Exception:
+            stop_age = None
+        overdue_stop = status == "stop-requested" and (
+            stop_age is None or stop_age >= STOP_FORCE_SECONDS)
+        own = served is None or account_id in served or not account_id
+        if not own and not overdue_stop:
+            continue
+        if status == "stop-requested":
+            _force_settle_job(
+                row["id"],
+                "Stopped — settled on restart after an unconfirmed stop.")
+        else:
+            db.update_job(
+                row["id"], status="failed",
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                error="interrupted (agent restarted)",
+                message="Interrupted by an agent restart — start it again.")
+            try:
+                db.release_source_claim(row["id"])
+            except Exception:
+                pass
+        settled += 1
+    return settled
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Close the browser cleanly when the agent stops.
@@ -145,6 +193,9 @@ async def _lifespan(_app: FastAPI):
     """
     try:
         _browser_mod.PAUSE_CHECK = assist.active
+        settled = _reconcile_stale_jobs()
+        if settled:
+            agent_log(f"settled {settled} stale job(s) left by the restart")
         _startup_maintenance()
         if chat.stopped_by_owner():
             chat.request_stop()
@@ -250,15 +301,14 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/sources/{id}/join"),
     ("POST", "/sources/{id}/check-status"),
     ("GET", "/agent/status"),
-    ("GET", "/agent/stable-mode"),
-    ("POST", "/agent/stable-mode"),
+    # Stable-mode config lives in the shared DB: the hub saves/reads
+    # it directly for every account, so a slow sidecar can never make
+    # a manual schedule save fail. Activity is aggregated by the hub.
     ("POST", "/agent/session-check"),
     ("POST", "/agent/browser-relaunch"),
     ("POST", "/agent/reload"),
     ("POST", "/agent/signin"),
     ("POST", "/agent/unwatch"),
-    ("GET", "/agent/activity"),
-    ("GET", "/health"),
     ("GET", "/agent/logs"),
     ("GET", "/jobs/{id}"),
 )
@@ -274,6 +324,16 @@ def _route_matches(path: str, pattern: str) -> bool:
                for w, p in zip(want, parts))
 
 
+def _forward_timeout(path: str) -> float:
+    if path in ("/agent/status", "/agent/logs", "/health"):
+        return 5.0
+    if path in ("/scrape", "/sync", "/collect-sources", "/stop",
+                "/members/scan") or path.endswith(
+                    ("/join", "/check-status")):
+        return 30.0
+    return 60.0
+
+
 def _forward_to_sidecar(port: int, method: str, path: str, query: str,
                         body: bytes) -> tuple[int, bytes, str]:
     """Blocking urllib forward (runs in a thread — never on the
@@ -287,7 +347,7 @@ def _forward_to_sidecar(port: int, method: str, path: str, query: str,
     req = urllib.request.Request(url, data=body or None, headers=headers,
                                  method=method)
     try:
-        resp = urllib.request.urlopen(req, timeout=300)
+        resp = urllib.request.urlopen(req, timeout=_forward_timeout(path))
         return (int(getattr(resp, "status", 200) or 200), resp.read(),
                 resp.headers.get("Content-Type") or "application/json")
     except urllib.error.HTTPError as exc:
@@ -331,6 +391,12 @@ async def _account_router(request: Request, call_next):
         return await call_next(request)
     port = _agents.port_for_account(account_id)
     if port is None:
+        if account_id != _agents.hub_account_id():
+            from starlette.responses import JSONResponse as _JSONResponse
+
+            return _JSONResponse(status_code=409, content={
+                "detail": "That account is not linked to an agent. "
+                          "Link its BitBrowser profile in Agent Control first."})
         return await call_next(request)
     if not body and method in ("POST", "PUT", "PATCH"):
         try:
@@ -351,7 +417,8 @@ _stop_db_checked_at: dict[str, float] = {}
 # Jobs paused by central all-accounts Pause: the job waits at its
 # next safe point (should_stop check) until resumed or stopped.
 _paused_jobs: set[str] = set()
-STOP_WARN_SECONDS = 30.0
+STOP_WARN_SECONDS = 15.0
+STOP_FORCE_SECONDS = 45.0
 
 
 def _job_should_stop(job_id: str) -> bool:
@@ -398,31 +465,48 @@ def _set_job_paused(job_id: str, paused: bool) -> bool:
     return True
 
 
+def _force_settle_job(job_id: str, message: str) -> None:
+    row = db.get_job(job_id) or {}
+    if row.get("status") in ("queued", "running", "stop-requested"):
+        db.update_job(
+            job_id, status="stopped",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            message=message)
+        try:
+            db.release_source_claim(job_id)
+        except Exception:
+            pass
+
+
 def _stop_watchdog(job_id: str) -> None:
-    """A stop that cannot interrupt a browser step immediately must
-    not sit silently in "Stopping…": after STOP_WARN_SECONDS the
-    job message (shown in Data Sourcing and Working as all) says
-    plainly that it timed out and how to recover."""
+    """Bounded stop: warn after STOP_WARN_SECONDS, then force-settle
+    at STOP_FORCE_SECONDS. A browser step that never reaches a
+    checkpoint can no longer leave Data Sourcing in Stopping for
+    hours; the stopped DB row makes the engine exit at its next
+    checkpoint and terminal status cannot be overwritten."""
     started = _stop_requested_at.get(job_id) or time.monotonic()
     while True:
-        time.sleep(min(5.0, STOP_WARN_SECONDS))
+        time.sleep(min(1.0, max(0.01, STOP_WARN_SECONDS)))
         row = db.get_job(job_id) or {}
         if row.get("status") != "stop-requested":
             return
-        elapsed = int(time.monotonic() - started)
+        elapsed = time.monotonic() - started
+        if elapsed >= STOP_FORCE_SECONDS:
+            _force_settle_job(
+                job_id,
+                "Stopped — the browser step did not confirm in time, "
+                "so the job was settled here.")
+            return
         if elapsed < STOP_WARN_SECONDS:
             continue
         db.update_job(
             job_id,
             message=(
-                f"Stop requested {elapsed}s ago — the current browser "
-                "step has not finished yet. It will stop at the next "
-                "safe point; if this stays for minutes, restart this "
-                "account's agent from the Agents page."
+                f"Stop requested {int(elapsed)}s ago — the current "
+                "browser step has not finished yet. It will be settled "
+                f"automatically within {int(STOP_FORCE_SECONDS)}s."
             ),
         )
-        if elapsed > 600:
-            return
 
 
 def _stop_job(job_id: str) -> tuple[int, dict]:
@@ -438,7 +522,7 @@ def _stop_job(job_id: str) -> tuple[int, dict]:
     _stop_requested_at.setdefault(job_id, time.monotonic())
     _paused_jobs.discard(job_id)
     status = row.get("status")
-    if status in ("done", "stopped", "failed", "incomplete"):
+    if status in ("done", "stopped", "failed", "incomplete", "skipped"):
         return 200, {"jobId": job_id, "status": status}
     if status == "queued":
         with _lock:
@@ -457,6 +541,20 @@ def _stop_job(job_id: str) -> tuple[int, dict]:
         age = (datetime.now(timezone.utc) - started).total_seconds()
     except Exception:
         age = None
+    stop_age = None
+    try:
+        requested = datetime.fromisoformat(
+            str(row.get("stop_requested_at") or "").replace("Z", "+00:00"))
+        stop_age = (datetime.now(timezone.utc) - requested).total_seconds()
+    except Exception:
+        stop_age = None
+    if status == "stop-requested" and stop_age is not None \
+            and stop_age >= STOP_FORCE_SECONDS:
+        _force_settle_job(
+            job_id,
+            "Stopped — the browser step did not confirm in time, "
+            "so the job was settled here.")
+        return 200, {"jobId": job_id, "status": "stopped"}
     if _running_job_id != job_id and (status == "stop-requested"
                                       or (age is not None and age > 15)):
         # No live thread here owns it (agent restarted / stale row):
@@ -606,6 +704,21 @@ def _post_view(post: dict) -> dict:
     }
 
 
+def _source_claim_key(job: dict, payload: dict) -> str:
+    """Canonical claim key for a scrape/sync job: normalized source
+    URL when known (duplicate source rows for one group collide),
+    else the source id."""
+    url = str(payload.get("source_url") or payload.get("sourceUrl") or "")
+    if not url and job.get("source_id"):
+        source = db.get_source_by_id(job["source_id"]) or {}
+        url = str(source.get("url") or "")
+    if url:
+        parsed = urlparse(url.strip())
+        path = parsed.path.rstrip("/").lower()
+        return f"url:{parsed.netloc.lower()}{path}"
+    return f"id:{job.get('source_id')}" if job.get("source_id") else ""
+
+
 def _run_job_thread(job_id, kind, payload):
     """Background thread for one job; clears the running slot at the end.
 
@@ -625,6 +738,19 @@ def _run_job_thread(job_id, kind, payload):
                 message="stopped before it started")
             return
         job = db.get_job(job_id) or {}
+        if kind in ("scrape", "sync"):
+            claim_key = _source_claim_key(job, payload)
+            if claim_key:
+                claimed, owner = db.claim_source(
+                    claim_key, job.get("account_id") or "", job_id)
+                if not claimed:
+                    db.update_job(
+                        job_id, status="skipped",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                        message=(
+                            "Skipped — another account is already "
+                            "scraping this source."))
+                    return
         account_id = _browser_account(job.get("account_id") or "")
 
         def _run(page):
@@ -673,6 +799,10 @@ def _run_job_thread(job_id, kind, payload):
             pass
     finally:
         _paused_jobs.discard(job_id)
+        try:
+            db.release_source_claim(job_id)
+        except Exception:
+            pass
         next_job = None
         with _lock:
             if _running_job_id == job_id:
@@ -1301,13 +1431,26 @@ def _sync_all_worker(limit: int):
             )
             item_live["jobId"] = job_id
             stopped_sent = False
+            stop_started = None
             while True:
                 time.sleep(1.0)
                 row = db.get_job(job_id) or {}
                 status = row.get("status")
+                if _sync_all["stopRequested"]:
+                    if stop_started is None:
+                        stop_started = time.monotonic()
+                    elif time.monotonic() - stop_started >= STOP_FORCE_SECONDS \
+                            and status in ("queued", "running", "stop-requested"):
+                        _force_settle_job(
+                            job_id,
+                            "Stopped — the browser step did not confirm "
+                            "in time, so the job was settled here.")
+                        status = "stopped"
                 if _sync_all["stopRequested"] and not stopped_sent:
                     _stop_flags[job_id] = True
                     stopped_sent = True
+                    if status in ("running", "stop-requested"):
+                        _stop_job(job_id)
                     if status == "queued":
                         with _lock:
                             _job_queue[:] = [q for q in _job_queue if q[0] != job_id]
@@ -1329,6 +1472,7 @@ def _sync_all_worker(limit: int):
                     item_live["status"] = (
                         "done" if status in ("done", "incomplete")
                         else "stopped" if status == "stopped"
+                        else "skipped" if status == "skipped"
                         else "failed"
                     )
                     item_live["newPosts"] = int(row.get("new_posts") or 0)
@@ -1487,6 +1631,18 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
         and _valid_facebook_url(r.get("url"))
         and (not account_id or not r.get("joined_by_account_id") or r.get("joined_by_account_id") == account_id)
     ]
+    seen_urls: set[str] = set()
+    deduped = []
+    for source in sources:
+        key = _source_claim_key(
+            {"source_id": source["id"]}, {"source_url": source["url"]})
+        if key in seen_urls:
+            source = {**source, "status": "skipped",
+                      "message": "Skipped — duplicate of a source already in this run."}
+        else:
+            seen_urls.add(key)
+        deduped.append(source)
+    sources = deduped
     if not sources:
         return 400, {"detail": "no joined sources to sync"}
     with _sync_all_lock:
@@ -1577,20 +1733,23 @@ async def stop(request: Request):
                 _agents.http_json, "POST", f"http://127.0.0.1:{port}/stop",
                 {"jobId": job_id, "accountId": account_id}, 10.0)
         except Exception as exc:  # noqa: BLE001
-            # Sidecar unreachable: still record the stop durably so
-            # the job stops at its next checkpoint / on recovery,
-            # and say plainly that confirmation timed out.
-            db.update_job(
-                job_id, status="stop-requested",
-                message="Stop requested, but this account's agent did "
-                        f"not confirm ({exc}). It will stop at the next "
-                        "safe point; if this stays, restart this "
-                        "account's agent from the Agents page.")
+            # Sidecar unreachable: settle durably now. The stopped
+            # DB row makes the owning engine exit at its next
+            # checkpoint; leaving stop-requested here was the
+            # indefinite Stopping fault.
+            _force_settle_job(
+                job_id,
+                "Stopped — this account's agent did not confirm "
+                f"({exc}), so the job was settled here.")
             status, content = 200, {"jobId": job_id,
-                                    "status": "stop-requested",
-                                    "detail": "agent did not confirm"}
+                                    "status": "stopped",
+                                    "detail": "agent did not confirm; settled"}
     else:
         status, content = _stop_job(job_id)
+    if content.get("status") == "stop-requested":
+        _stop_requested_at.setdefault(job_id, time.monotonic())
+        threading.Thread(target=_stop_watchdog, args=(job_id,),
+                         daemon=True).start()
     if status < 400 and not _agents.is_sidecar():
         kind = {"collect": "sourcing", "scrape": "scraping",
                 "sync": "scraping"}.get(str(row.get("kind") or ""))
@@ -1616,8 +1775,21 @@ def list_jobs_endpoint():
     else:
         served = None  # every job is this process's business
     with _lock:
-        for stale in db.list_jobs():
+        for stale in db.list_jobs(limit=500):
             job_account = (stale.get("account_id") or "").strip()
+            if stale["status"] == "stop-requested":
+                stop_age = None
+                try:
+                    requested = datetime.fromisoformat(
+                        str(stale.get("stop_requested_at") or "").replace("Z", "+00:00"))
+                    stop_age = (datetime.now(timezone.utc) - requested).total_seconds()
+                except Exception:
+                    stop_age = None
+                if stop_age is None or stop_age >= STOP_FORCE_SECONDS:
+                    _force_settle_job(
+                        stale["id"],
+                        "Stopped — settled after an unconfirmed stop.")
+                    continue
             if served is not None and (not job_account or job_account not in served):
                 continue
             if (
@@ -1627,12 +1799,21 @@ def list_jobs_endpoint():
                 stale["status"] == "queued"
                 and not any(q[0] == stale["id"] for q in _job_queue)
             ):
-                db.update_job(
-                    stale["id"],
-                    status="failed",
-                    error="interrupted (agent restarted)",
-                    finished_at=datetime.now(timezone.utc).isoformat(),
-                )
+                if stale["status"] == "stop-requested":
+                    _force_settle_job(
+                        stale["id"],
+                        "Stopped — settled after an unconfirmed stop.")
+                else:
+                    db.update_job(
+                        stale["id"],
+                        status="failed",
+                        error="interrupted (agent restarted)",
+                        finished_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    try:
+                        db.release_source_claim(stale["id"])
+                    except Exception:
+                        pass
     return {"jobs": [_job_view(row) for row in db.list_jobs()]}
 
 
@@ -3704,7 +3885,7 @@ def _active_job_for(account_id: str, kinds: tuple[str, ...]) -> dict | None:
         with db._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM jobs WHERE account_id=? "
-                "AND status IN ('running','queued','stop-requested') "
+                "AND status IN ('running','queued') "
                 "ORDER BY started_at DESC",
                 (account_id,),
             ).fetchall()
@@ -3738,12 +3919,12 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
             # Stop was sent to the owning process; give it a bounded
             # moment to confirm, never wait forever on a dead agent.
             if stop_deadline is None:
-                stop_deadline = time.time() + 90
+                stop_deadline = time.time() + STOP_FORCE_SECONDS
             elif time.time() > stop_deadline and status != "stopped":
-                return False, (
-                    "Stop timed out — the job did not confirm stopping. "
-                    "Check Data Sourcing; if it stays, restart this "
-                    "account's agent from the Agents page.")
+                _force_settle_job(
+                    job_id,
+                    "Stopped — the job did not confirm stopping in time.")
+                return False, "Stopped — settled after an unconfirmed stop."
         if status in ("done", "incomplete"):
             return True, "Done."
         if status == "stopped":
@@ -3768,12 +3949,9 @@ def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str
     while True:
         if control is not None and control.stopped():
             if stop_deadline is None:
-                stop_deadline = time.time() + 90
+                stop_deadline = time.time() + STOP_FORCE_SECONDS
             elif time.time() > stop_deadline:
-                return False, (
-                    "Stop timed out — scraping did not confirm stopping. "
-                    "Check Data Sourcing; if it stays, restart this "
-                    "account's agent from the Agents page.")
+                return False, "Stopped — settled after an unconfirmed stop."
         if port is not None:
             try:
                 _status, view = _agents.http_json(
@@ -4177,18 +4355,15 @@ def agent_self_stop_endpoint():
 
 
 def _stable_guard(account_id: str):
-    """Stable-mode config for another agent's account is refused
-    here (the router forwards sidecar accounts first)."""
+    """Stable-mode config lives in the shared DB. The hub may save
+    it for every account (the owning sidecar reads it on its next
+    tick); a sidecar may only save its own account. Depending on a
+    sidecar HTTP round-trip to persist a manual schedule was the
+    'Could not save stable mode' fault."""
     if _agents.is_sidecar() and account_id != _agents.own_account_id():
         return JSONResponse(
             status_code=409,
             content={"detail": "That account belongs to another agent."},
-        )
-    if (_agents.multi_agent_active()
-            and account_id in _agents.sidecar_accounts()):
-        return JSONResponse(
-            status_code=409,
-            content={"detail": "That account is run by its own agent."},
         )
     return None
 
@@ -4264,19 +4439,11 @@ async def stable_mode_all_set(request: Request):
     topic = str(body.get("topic") or "")
     results = []
     for account_id in _available_account_ids(body):
-        port = _central_port(account_id)
         try:
-            if port is not None:
-                status, view = _agents.http_json(
-                    "POST", f"http://127.0.0.1:{port}/agent/stable-mode",
-                    {"accountId": account_id, "enabled": enabled,
-                     "topic": topic}, 15.0)
-                if status >= 400:
-                    raise RuntimeError(str(view.get("detail") or status))
-            else:
-                # Preserve the account's own topic when none given.
-                own_topic = topic or stable_mode.get_config(account_id)["topic"]
-                view = stable_mode.set_enabled(account_id, enabled, own_topic)
+            # Shared DB: hub persists for every account; each owning
+            # process reads it on its next stable tick.
+            own_topic = topic or stable_mode.get_config(account_id)["topic"]
+            view = stable_mode.set_enabled(account_id, enabled, own_topic)
             results.append({"accountId": account_id, "ok": True, **view})
         except Exception as exc:  # noqa: BLE001 - per-account isolation
             results.append({"accountId": account_id, "ok": False,
@@ -4879,11 +5046,47 @@ async def ai_test_endpoint(request: Request):
     return res
 
 
+def _db_activity(account_id: str) -> dict | None:
+    """Busy state from shared DB live jobs / stable publishing for
+    one account — truthful even when the owning process is slow."""
+    try:
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE account_id=? AND status IN "
+                "('running','queued','stop-requested') "
+                "ORDER BY started_at DESC LIMIT 1", (account_id,)).fetchone()
+    except Exception:
+        row = None
+    if row is not None:
+        what = {
+            "collect": "finding groups/pages",
+            "scrape": "scraping posts",
+            "sync": "syncing posts",
+            "members": "reading group members",
+            "join": "joining groups/pages",
+        }.get(row["kind"], "working")
+        if row["status"] == "queued":
+            what = f"queued: {what}"
+        elif row["status"] == "stop-requested":
+            what = str(row["message"] or "stopping")
+        return {"state": "busy", "detail": what, "accountId": account_id}
+    try:
+        cfg = stable_mode.get_config(account_id)
+        if cfg.get("state") == "publishing":
+            return {"state": "busy", "detail": "publishing stable post/story",
+                    "accountId": account_id}
+    except Exception:
+        pass
+    return None
+
+
 def _local_activity() -> dict:
     a = chat.get_activity()
     account_id = (_agents.own_account_id() if _agents.is_sidecar()
                   else _agents.hub_account_id() if _agents.multi_agent_active()
                   else chat.watch_account_id())
+    base = {"watching": chat.is_watching(), "accountId": account_id,
+            "watchingThreads": chat.watched_count(), "online": True}
     if _running_job_id is not None:
         job = db.get_job(_running_job_id) or {}
         what = {
@@ -4894,51 +5097,111 @@ def _local_activity() -> dict:
         }.get(job.get("kind"), "working")
         if job.get("status") == "stop-requested":
             what = str(job.get("message") or "stopping")
-        return {"state": "busy", "detail": what,
-                "watching": chat.is_watching(), "accountId": account_id,
-                "watchingThreads": chat.watched_count()}
-    return {"state": a["state"], "detail": a["detail"],
-            "watching": chat.is_watching(), "accountId": account_id,
-            "watchingThreads": chat.watched_count()}
+        return {**base, "state": "busy", "detail": what}
+    if _job_queue:
+        return {**base, "state": "busy", "detail": "queued job waiting"}
+    with _sync_all_lock:
+        if _sync_all.get("running"):
+            return {**base, "state": "busy", "detail": "scraping posts"}
+    db_act = _db_activity(account_id) if account_id else None
+    if db_act:
+        return {**base, **db_act}
+    if not _agents.is_sidecar():
+        for kind, run in central.view().items():
+            for entry in run.get("accounts", []):
+                if entry.get("status") in ("starting", "running", "stopping"):
+                    return {**base, "state": "busy",
+                            "detail": f"{kind}: {entry.get('detail') or entry['status']}",
+                            "accountId": entry.get("accountId") or account_id}
+    return {**base, "state": a["state"], "detail": a["detail"]}
 
 
 @app.get("/agent/activity")
 def agent_activity_endpoint(accountId: str = ""):
-    """Header status. With ?accountId= the router forwards to that
-    account's sidecar, so the answer is that account's real state.
-    Without it, the hub aggregates hub + sidecars: watching on ANY
-    account reads as watching (previously the header asked only
-    the hub and showed "not watching" while a sidecar watched)."""
+    """Header status, aggregated truthfully by the hub.
+
+    No accountId: hub + every sidecar, unreachable sidecars named
+    (never silently dropped). With accountId: that account's real
+    state — probed from its sidecar with a short timeout, falling
+    back to shared-DB job activity; never another account's state
+    and never a 300s router hang."""
+    account_id = (accountId or "").strip()
     local = _local_activity()
-    if accountId or _agents.is_sidecar() or not _agents.multi_agent_active():
+    if _agents.is_sidecar() or not _agents.multi_agent_active():
         return {**local, "watchingAccounts":
-                [local["accountId"]] if local["watching"] and local["accountId"] else []}
+                [local["accountId"]] if local["watching"] and local["accountId"] else [],
+                "busyAccounts": [local["accountId"]] if local["state"] == "busy" and local["accountId"] else [],
+                "unreachableAccounts": [], "agentsOnline": 1, "agentsTotal": 1}
+    if account_id:
+        if account_id == _agents.hub_account_id():
+            entry = local
+        elif account_id in _agents.sidecar_accounts():
+            port = _agents.port_for_account(account_id)
+            entry = None
+            try:
+                status, view = _agents.http_json(
+                    "GET", f"http://127.0.0.1:{port}/agent/activity",
+                    timeout=1.5)
+                if status == 200 and isinstance(view, dict) and "state" in view:
+                    entry = {**view, "accountId": account_id, "online": True}
+            except Exception:
+                entry = None
+            if entry is None:
+                db_act = _db_activity(account_id)
+                entry = {"state": (db_act or {}).get("state", "idle"),
+                         "detail": (db_act or {}).get(
+                             "detail", "agent not answering"),
+                         "watching": False, "watchingThreads": 0,
+                         "accountId": account_id, "online": False}
+        else:
+            return JSONResponse(status_code=409, content={
+                "detail": "That account is not linked to an agent."})
+        return {**entry,
+                "watchingAccounts": [account_id] if entry.get("watching") else [],
+                "busyAccounts": [account_id] if entry.get("state") == "busy" else [],
+                "unreachableAccounts": [] if entry.get("online", True) else [account_id],
+                "agentsOnline": 1 if entry.get("online", True) else 0,
+                "agentsTotal": 1}
     entries = [local]
-    def _probe(account_id: str) -> dict | None:
-        port = _agents.port_for_account(account_id)
-        if port is None:
-            return None
+    unreachable = []
+    def _probe(sidecar_id: str) -> dict:
+        port = _agents.port_for_account(sidecar_id)
         try:
-            _status, view = _agents.http_json(
-                "GET", f"http://127.0.0.1:{port}/agent/activity?accountId={account_id}",
+            status, view = _agents.http_json(
+                "GET", f"http://127.0.0.1:{port}/agent/activity",
                 timeout=1.5)
-            return {**view, "accountId": account_id}
+            if status == 200 and isinstance(view, dict) and "state" in view:
+                return {**view, "accountId": sidecar_id, "online": True}
         except Exception:
-            return None
+            pass
+        db_act = _db_activity(sidecar_id)
+        return {"state": (db_act or {}).get("state", "idle"),
+                "detail": (db_act or {}).get("detail", "agent not answering"),
+                "watching": False, "watchingThreads": 0,
+                "accountId": sidecar_id, "online": False}
     from concurrent.futures import ThreadPoolExecutor
     accounts = _agents.sidecar_accounts()
     if accounts:
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
-            entries.extend(e for e in pool.map(_probe, accounts) if e)
+            entries.extend(pool.map(_probe, accounts))
+    unreachable = [e["accountId"] for e in entries if not e.get("online", True)]
     watching = [e["accountId"] for e in entries if e.get("watching") and e.get("accountId")]
-    busy = next((e for e in entries if e.get("state") == "busy"), None)
+    busy_entries = [e for e in entries if e.get("state") == "busy"]
+    busy = busy_entries[0] if busy_entries else None
     return {
         "state": "busy" if busy else "idle",
         "detail": (busy or {}).get("detail") or "",
+        "busyAccountId": (busy or {}).get("accountId") or "",
+        "busyAccounts": [e["accountId"] for e in busy_entries if e.get("accountId")],
         "watching": bool(watching),
         "watchingAccounts": watching,
         "watchingThreads": sum(int(e.get("watchingThreads") or 0) for e in entries),
+        "unreachableAccounts": unreachable,
+        "agentsOnline": len(entries) - len(unreachable),
+        "agentsTotal": len(entries),
+        "online": True,
         "accountId": "",
+        "accounts": entries,
     }
 
 

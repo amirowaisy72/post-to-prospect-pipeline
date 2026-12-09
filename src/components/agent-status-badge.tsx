@@ -1,62 +1,115 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useStore } from "@/lib/store";
 
 interface Act {
-    state: "idle" | "busy";
+    state: "idle" | "busy" | "unknown";
     detail: string;
     watching: boolean;
     watchingAccounts?: string[];
+    busyAccounts?: string[];
+    busyAccountId?: string;
+    unreachableAccounts?: string[];
+    agentsOnline?: number;
+    agentsTotal?: number;
+    online?: boolean;
 }
 
 export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolean }) {
     const { state } = useStore();
     const base = state.settings.agentUrl.replace(/\/+$/, "");
-    // Per-account view asks THAT account's agent (hub router forwards
-    // to its sidecar); Working as all asks for the hub+sidecar
-    // aggregate. Asking only the hub showed "not watching" while a
-    // sidecar account was watching.
     const accountId = allAccounts ? "" : state.activeAccountId;
     const [act, setAct] = useState<Act | null>(null);
+    const [problem, setProblem] = useState<string>("");
+    const seq = useRef(0);
 
     useEffect(() => {
         let stop = false;
         const tick = async () => {
+            const mine = ++seq.current;
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 4000);
             try {
                 const q = accountId ? `?accountId=${encodeURIComponent(accountId)}` : "";
-                const r = await fetch(`${base}/agent/activity${q}`);
-                const d = (await r.json()) as Act;
-                if (!stop) setAct(d);
-            } catch {
-                if (!stop) setAct(null);
+                const r = await fetch(`${base}/agent/activity${q}`, {
+                    signal: controller.signal,
+                });
+                const d = (await r.json().catch(() => null)) as
+                    | (Act & { detail?: string })
+                    | null;
+                if (stop || mine !== seq.current) return;
+                if (!r.ok || !d || typeof d.state !== "string") {
+                    setProblem(
+                        d && typeof d.detail === "string"
+                            ? d.detail
+                            : "Agent not answering",
+                    );
+                    return;
+                }
+                setAct(d);
+                setProblem("");
+            } catch (err) {
+                if (stop || mine !== seq.current) return;
+                const timedOut =
+                    err instanceof DOMException && err.name === "AbortError";
+                // A timeout is not proof the agent is offline; keep
+                // the last known state and say it is checking.
+                setProblem(timedOut ? "Checking agent…" : "Agent offline");
+                if (!timedOut) setAct(null);
+            } finally {
+                window.clearTimeout(timer);
             }
         };
         void tick();
-        const id = window.setInterval(tick, 3000);
+        const id = window.setInterval(tick, 5000);
         return () => {
             stop = true;
+            seq.current += 1;
             window.clearInterval(id);
         };
     }, [base, accountId]);
 
-    let dot = "bg-red-500";
-    let label = "Agent offline";
+    const nameFor = (id?: string) => {
+        if (!id) return "";
+        const a = state.accounts.find((x) => x.id === id);
+        return a ? a.name : id;
+    };
+
+    let dot = "bg-muted-foreground";
+    let label = problem || "Checking agent…";
     if (act) {
+        const unreachable = act.unreachableAccounts ?? [];
         if (act.state === "busy") {
             dot = "bg-amber-500 animate-pulse";
-            label = `Agent busy · ${act.detail}`;
+            const who = nameFor(act.busyAccountId || act.busyAccounts?.[0]);
+            label = `Agent busy${who ? ` · ${who}` : ""}${act.detail ? ` · ${act.detail}` : ""}`;
+        } else if (unreachable.length > 0 && (act.agentsOnline ?? 0) === 0) {
+            dot = "bg-red-500";
+            label = `${nameFor(unreachable[0]) || "Agent"} not answering`;
         } else if (act.watching) {
             dot = "bg-green-500";
-            label = "Agent free · watching";
+            const total = act.agentsTotal ?? 0;
+            const watching = act.watchingAccounts?.length ?? 0;
+            label =
+                allAccounts && total > 1
+                    ? `Agent free · watching ${watching}/${total}`
+                    : "Agent free · watching";
+            if (unreachable.length > 0)
+                label += ` · ${unreachable.length} not answering`;
         } else {
             dot = "bg-muted-foreground";
             label = "Agent free · not watching";
+            if (unreachable.length > 0)
+                label += ` · ${unreachable.length} not answering`;
         }
+        if (problem === "Checking agent…") label += " · checking…";
+    } else if (problem === "Agent offline") {
+        dot = "bg-red-500";
     }
     return (
         <div className="flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium">
             <span className={`h-2 w-2 rounded-full ${dot}`} />
-            <span className="max-w-[220px] truncate">{label}</span>
+            <span className="max-w-[260px] truncate">{label}</span>
         </div>
     );
 }

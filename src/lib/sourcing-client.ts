@@ -139,8 +139,14 @@ async function call<T>(
       return { ok: false, error: detail };
     }
     return { ok: true, value: data as T };
-  } catch {
-    return { ok: false, error: DOWN };
+  } catch (err) {
+    const timedOut = err instanceof DOMException && err.name === "AbortError";
+    return {
+      ok: false,
+      error: timedOut
+        ? "The agent took too long to answer — it may still be working. Check Agents/Data Sourcing before retrying."
+        : DOWN,
+    };
   } finally {
     window.clearTimeout(timer);
   }

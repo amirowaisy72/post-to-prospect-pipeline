@@ -10,6 +10,11 @@ vi.mock("@/lib/store", () => ({
     state: {
       settings: { agentUrl: "http://127.0.0.1:8001" },
       activeAccountId: "acc-2",
+      workingAsAll: false,
+      accounts: [
+        { id: "acc-1", name: "BT1" },
+        { id: "acc-2", name: "BT2" },
+      ],
     },
   }),
 }));
@@ -45,6 +50,25 @@ describe("agent status badge watcher accuracy", () => {
     expect(String(fetch.mock.calls[0]![0])).toBe(
       "http://127.0.0.1:8001/agent/activity",
     );
+  });
+  it("502 detail body never reads free/not watching or offline", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ detail: "sidecar unreachable" }), { status: 502 }),
+    ));
+    render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText(/Checking agent/)).toBeTruthy();
+    expect(screen.queryByText(/Agent free/)).toBeNull();
+    expect(screen.queryByText(/Agent offline/)).toBeNull();
+  });
+
+  it("aggregate busy names the busy account", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      json({ state: "busy", detail: "Sourcing", watching: true,
+             busyAccounts: ["acc-2"], watchingAccounts: ["acc-1", "acc-2"],
+             agentsOnline: 2, agentsTotal: 2 }),
+    ));
+    render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText(/BT2 · Sourcing/)).toBeTruthy();
   });
 });
 

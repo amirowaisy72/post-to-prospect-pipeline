@@ -317,6 +317,8 @@ export interface AppState {
   settings: Settings;
   activeAccountId: string;
   defaultAccountId: string;
+  /** Working-as-all mode: persists across tabs/reload until one account is chosen. */
+  workingAsAll?: boolean;
   threads: ChatThread[];
   chatMessages: ChatMessage[];
   chatScript: ChatScript;
