@@ -292,7 +292,7 @@ class TestDeleteMultiAgent:
         assert body["hubAccountId"] == "B"
         assert reconciled  # remaining agents come back on new ports
 
-    def test_deleting_sidecar_reshuffles_ports_safely(self, client, monkeypatch):
+    def test_deleting_sidecar_keeps_other_ports_stable(self, client, monkeypatch):
         main, _http = client
         self._three()
         assert agents.port_for_account("C") == 8003
@@ -303,7 +303,7 @@ class TestDeleteMultiAgent:
         status, _body = main._delete_account("B")
         assert status == 200
         assert stopped == ["B", "C"]
-        assert agents.port_for_account("C") == 8002
+        assert agents.port_for_account("C") == 8003  # stable, no reshuffle
 
     def test_sidecar_that_will_not_stop_blocks_delete(self, client, monkeypatch):
         main, _http = client

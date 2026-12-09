@@ -94,7 +94,9 @@ def build_router(db, post_view, is_busy, run_browser=None) -> APIRouter:
             members = int(body.get("memberCount"))
         except (TypeError, ValueError):
             members = None
-        kind = "group" if "/groups/" in url else "page"
+        kind = (body.get("type") if body.get("type") in ("group", "page", "profile")
+                else "group" if "/groups/" in url
+                else "profile" if "profile.php" in url else "page")
         source_id = uuid.uuid4().hex
         status = (
             body.get("status")

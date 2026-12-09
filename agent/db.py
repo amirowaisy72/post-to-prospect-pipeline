@@ -147,6 +147,19 @@ CREATE TABLE IF NOT EXISTS source_members (
     UNIQUE (source_id, profile_url)
 );
 CREATE INDEX IF NOT EXISTS idx_source_members_source ON source_members (source_id);
+-- Likers/reactors of a scraped post (capped per post at capture time).
+-- One row per person per post; they wrote nothing, the reaction itself
+-- is the interest signal hunting shortlists from.
+CREATE TABLE IF NOT EXISTS post_reactors (
+    id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    profile_url TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    reaction TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (post_id, profile_url)
+);
+CREATE INDEX IF NOT EXISTS idx_post_reactors_post ON post_reactors (post_id);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -511,6 +524,10 @@ def delete_source(source_id):
                     "DELETE FROM replies WHERE comment_id = ?", (comment_row["id"],)
                 )
             conn.execute("DELETE FROM comments WHERE post_id = ?", (post_id,))
+            try:
+                conn.execute("DELETE FROM post_reactors WHERE post_id = ?", (post_id,))
+            except Exception:
+                pass
         conn.execute("DELETE FROM posts WHERE source_id = ?", (source_id,))
         conn.execute("DELETE FROM source_members WHERE source_id = ?", (source_id,))
         cur = conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
@@ -628,6 +645,12 @@ def save_post(post_dict, last_synced_at=None):
     """
     post_url = post_dict["post_url"]
     with _connect() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS post_reactors ("
+            "id TEXT PRIMARY KEY, post_id TEXT NOT NULL, "
+            "profile_url TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', "
+            "reaction TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, "
+            "UNIQUE (post_id, profile_url))")
         existing = conn.execute(
             "SELECT id, collected_at FROM posts WHERE post_url = ?", (post_url,)
         ).fetchone()
@@ -655,6 +678,8 @@ def save_post(post_dict, last_synced_at=None):
                 (post_id,),
             )
             conn.execute("DELETE FROM comments WHERE post_id=?", (post_id,))
+            if post_dict.get("reactors") is not None:
+                conn.execute("DELETE FROM post_reactors WHERE post_id=?", (post_id,))
         else:
             post_id = post_dict.get("id") or _new_id()
             collected_at = post_dict.get("collected_at")
@@ -716,6 +741,20 @@ def save_post(post_dict, last_synced_at=None):
                         ),
                     ),
                 )
+        seen_reactors = set()
+        for r_pos, reactor in enumerate(post_dict.get("reactors") or []):
+            rurl = (reactor.get("profile_url") or reactor.get("author_url") or "").strip()
+            if not rurl or rurl.lower() in seen_reactors:
+                continue
+            seen_reactors.add(rurl.lower())
+            conn.execute(
+                "INSERT OR IGNORE INTO post_reactors "
+                "(id, post_id, profile_url, name, reaction, position) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (_new_id(), post_id, rurl,
+                 reactor.get("name") or reactor.get("author_name") or "",
+                 reactor.get("reaction") or "", r_pos),
+            )
     return post_id
 
 
@@ -734,6 +773,12 @@ def _post_with_children(conn, post_row):
         comment["replies"] = [dict(r) for r in replies]
         out_comments.append(comment)
     post["comments"] = out_comments
+    try:
+        post["reactors"] = [dict(r) for r in conn.execute(
+            "SELECT * FROM post_reactors WHERE post_id=? ORDER BY position",
+            (post["id"],)).fetchall()]
+    except Exception:  # pre-reactors database not yet migrated
+        post["reactors"] = []
     return post
 
 

@@ -117,7 +117,7 @@ def test_messenger_start_friend_first_then_ai_comment_no_duplicate():
     assert summary["dispatched"] == 1
     rec = oo.status("t1")
     assert rec["strategy"] == "comment"
-    assert "joined-group comment" in rec["strategy_rationale"]
+    assert "not accepted yet" in rec["strategy_rationale"]
     assert rec["pending_payload"] == {}
     assert db.get_comment_action("t1")["state"] == "queued"
     assert chat.start_queue_size() == 0
@@ -238,6 +238,7 @@ def test_orchestration_outreach_status_per_account(monkeypatch):
                         "commentUrl": "https://www.facebook.com/groups/1/posts/2/",
                         "groupJoined": True,
                         "pendingPayload": {"firstMessage": "hi"}})
+    oo.record_friend_result("t1", "sent", "sent", "acc-a")
     oo.choose_strategy("t1", generate=_ai("comment"))
     oo.ingest_reply("t1", "acc-a", "comment", "thanks, how?", ["t1"])
     tr.save_config("111:TOKEN", "-100", True)
@@ -246,7 +247,7 @@ def test_orchestration_outreach_status_per_account(monkeypatch):
     status = main._outreach_status("acc-a")
     assert "comment: 1" in status["strategy"]
     assert status["friendRequests"]["cap"] == friend_request.DAILY_CAP
-    assert status["friendRequests"]["queued"] == 1
+    assert status["friendRequests"]["queued"] == 0
     assert status["priorityReplies"]["queued"] == 1
     assert status["priorityReplies"]["waiting"] == 1
     assert status["telegramReport"]["enabled"] is True

@@ -218,10 +218,19 @@ function Agents() {
 
   const onSaveStable = (accountId: string) =>
     run(`stable-${accountId}`, async () => {
+      // Entering manual times and pressing Save means "run this":
+      // a new account still showing Off with an empty topic must
+      // save (inheriting another account's topic), not silently
+      // discard the schedule.
+      const hasManualTime = Boolean(postDrafts[accountId] || storyDrafts[accountId]);
+      const inheritedTopic = Object.entries(stableByAccount)
+        .find(([id, s]) => id !== accountId && s.topic)?.[1].topic ?? "";
       const r = await stableModeSave(agentUrl, {
         accountId,
-        enabled: enabledDrafts[accountId] ?? stableByAccount[accountId]?.enabled ?? false,
-        topic: topicDrafts[accountId] ?? stableByAccount[accountId]?.topic ?? "",
+        enabled: hasManualTime
+          ? true
+          : enabledDrafts[accountId] ?? stableByAccount[accountId]?.enabled ?? false,
+        topic: (topicDrafts[accountId] ?? stableByAccount[accountId]?.topic ?? "") || inheritedTopic,
         nextPostAt: postDrafts[accountId]
           ? new Date(postDrafts[accountId]).toISOString()
           : "",
@@ -407,6 +416,7 @@ function Agents() {
                                   disabled={busy !== null}
                                   onChange={(e) => {
                                     dirtyStable.current[effectiveId] = true;
+                                    if (e.target.value) setEnabledDrafts((prev) => ({ ...prev, [effectiveId]: true }));
                                     setPostDrafts((prev) => ({
                                       ...prev,
                                       [effectiveId]: e.target.value,
@@ -425,6 +435,7 @@ function Agents() {
                                   disabled={busy !== null}
                                   onChange={(e) => {
                                     dirtyStable.current[effectiveId] = true;
+                                    if (e.target.value) setEnabledDrafts((prev) => ({ ...prev, [effectiveId]: true }));
                                     setStoryDrafts((prev) => ({
                                       ...prev,
                                       [effectiveId]: e.target.value,

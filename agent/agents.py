@@ -144,11 +144,48 @@ def multi_agent_active() -> bool:
     return _bb.get_backend() == _bb.BACKEND_BITBROWSER and len(_bb.get_profiles()) >= 2
 
 
-def hub_account_id() -> str:
-    """The first mapped account (sorted): the hub serves it itself;
-    sidecars serve the rest. "" when nothing is mapped."""
+def _assignments() -> tuple[str, dict[str, int]]:
+    """Persisted hub + sidecar ports. Adding BT3 must not reshuffle
+    BT2 from 8002 to 8003 just because sorted account ids changed;
+    existing accounts keep their port, new ones get the lowest free."""
     accounts = mapped_accounts()
-    return accounts[0] if accounts else ""
+    try:
+        hub = (_db.get_setting("agents.hubAccountId", "") or "").strip()
+        raw = json.loads(_db.get_setting("agents.portAssignments", "{}") or "{}")
+        ports = {str(k): int(v) for k, v in raw.items()
+                 if k in accounts and int(v) >= _SIDECAR_FIRST_PORT}
+    except Exception:
+        hub, ports = "", {}
+    if hub not in accounts:
+        hub = accounts[0] if accounts else ""
+    used = set(ports.values())
+    changed = False
+    for account_id in accounts:
+        if account_id == hub or account_id in ports:
+            continue
+        port = _SIDECAR_FIRST_PORT
+        while port in used:
+            port += 1
+        ports[account_id] = port
+        used.add(port)
+        changed = True
+    ports = {k: v for k, v in ports.items() if k != hub}
+    try:
+        if hub and _db.get_setting("agents.hubAccountId", "") != hub:
+            _db.set_setting("agents.hubAccountId", hub)
+            changed = True
+        if changed or json.loads(_db.get_setting(
+                "agents.portAssignments", "{}") or "{}") != ports:
+            _db.set_setting("agents.portAssignments", json.dumps(ports))
+    except Exception:
+        pass
+    return hub, ports
+
+
+def hub_account_id() -> str:
+    """The persisted hub account (first mapped initially): the hub
+    serves it itself; sidecars serve the rest."""
+    return _assignments()[0]
 
 
 def sidecar_accounts() -> list[str]:
@@ -174,10 +211,9 @@ def port_for_account(account_id: str) -> int | None:
         return None
     if account_id == hub_account_id():
         return None
-    try:
-        return sidecar_port(sidecar_accounts().index(account_id))
-    except ValueError:
+    if account_id not in sidecar_accounts():
         return None
+    return _assignments()[1].get(account_id)
 
 
 def account_meta_for(account_id: str) -> dict:
@@ -443,7 +479,7 @@ def _sidecar_answering(account_id: str, port: int) -> dict | None:
     if not port:
         return None
     try:
-        status, body = http_json("GET", _self_url(port), timeout=1.0)
+        status, body = http_json("GET", _self_url(port), timeout=_PROBE_TIMEOUT)
     except Exception:
         return None
     if status == 200 and body.get("role") == "sidecar" and body.get("accountId") == account_id:
@@ -733,18 +769,26 @@ def reconcile(reason: str = "") -> list[dict]:
             return [dict(e) for e in _REGISTRY.values()]
         changed: list[dict] = []
         desired = sidecar_accounts()
-        for index, account_id in enumerate(desired):
-            port = sidecar_port(index)
+        for account_id in desired:
+            port = port_for_account(account_id) or _SIDECAR_FIRST_PORT
             adopted = _adopt_if_live(account_id, port)
             if adopted is not None:
                 changed.append(adopted)
                 continue
             with _REGISTRY_LOCK:
                 existing = _REGISTRY.get(account_id)
-            if (existing is not None and existing.get("status") == "running"
-                    and existing.get("port") == port
-                    and _PROCS.get(account_id) is not None
-                    and _PROCS[account_id].poll() is None):
+            proc = _PROCS.get(account_id)
+            if (existing is not None and existing.get("port") == port
+                    and proc is not None and proc.poll() is None):
+                # A busy sidecar can miss one probe and read failed
+                # while its process is alive. Spawning a duplicate
+                # on the same port interrupts the real agent and
+                # turns central work into "interrupted (restarted)".
+                if existing.get("status") == "failed":
+                    existing = {**existing, "status": "starting",
+                                "lastError": None}
+                    with _REGISTRY_LOCK:
+                        _REGISTRY[account_id] = dict(existing)
                 changed.append(dict(existing))
                 continue
             changed.append(spawn(account_id, port))

@@ -57,9 +57,11 @@ profile ids are not secrets (they only name a local profile).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -548,6 +550,29 @@ def get_client(api_url: str | None = None) -> BitBrowserClient:
                             api_key=get_api_key())
 
 
+_PREFLIGHT_HEALTH_LOCK = threading.Lock()
+_PREFLIGHT_HEALTH_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _preflight_health(client: BitBrowserClient) -> bool:
+    """One shared health probe for simultaneous account starts.
+
+    BT1/BT2/BT3 preflight in parallel; three health calls (each
+    with its own retry) can make a busy BitBrowser look dead.
+    Serialize the probe and reuse it for a few seconds."""
+    key = hashlib.sha256(
+        f"{client.api_url}\0{client.api_key}".encode()).hexdigest()
+    with _PREFLIGHT_HEALTH_LOCK:
+        cached = _PREFLIGHT_HEALTH_CACHE.get(key)
+        if cached:
+            at, ok = cached
+            if time.monotonic() - at < (5.0 if ok else 2.0):
+                return ok
+        ok = client.health(attempts=1, timeout=2.0)
+        _PREFLIGHT_HEALTH_CACHE[key] = (time.monotonic(), ok)
+        return ok
+
+
 def preflight(account: str, client: BitBrowserClient | None = None) -> dict:
     """Health gate before starting work for an account.
 
@@ -569,8 +594,11 @@ def preflight(account: str, client: BitBrowserClient | None = None) -> dict:
             ),
             "retryable": False,
         }
-    client = client or get_client()
-    if not client.health(attempts=2):
+    if client is None:
+        healthy = _preflight_health(get_client())
+    else:
+        healthy = client.health(attempts=2)
+    if not healthy:
         return {
             "ok": False,
             "detail": (

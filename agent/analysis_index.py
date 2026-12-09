@@ -113,12 +113,22 @@ def refresh(db, batch=5000) -> dict:
                 "FROM replies r JOIN comments c ON c.id = r.comment_id "
                 "JOIN posts p ON p.id = c.post_id WHERE r.rowid > ? ORDER BY r.rowid LIMIT ?",
             }
+            try:
+                conn.execute("SELECT 1 FROM post_reactors LIMIT 1")
+                queries["reactors"] = (
+                    "SELECT r.rowid AS rid, r.id, p.source_id, r.profile_url AS author_url, "
+                    "r.name AS author_name, '' AS post_author_url, '' AS post_author_name "
+                    "FROM post_reactors r JOIN posts p ON p.id = r.post_id "
+                    "WHERE r.rowid > ? ORDER BY r.rowid LIMIT ?"
+                )
+            except Exception:  # pre-reactors database
+                pass
             queries["members"] = (
                 "SELECT rowid AS rid, id, source_id, profile_url AS author_url, name AS author_name, "
                 "'' AS post_author_url, '' AS post_author_name "
                 "FROM source_members WHERE rowid > ? ORDER BY rowid LIMIT ?"
             )
-            kinds = {"posts": "post", "comments": "comment", "replies": "reply", "members": "member"}
+            kinds = {"posts": "post", "comments": "comment", "replies": "reply", "members": "member", "reactors": "reaction"}
             now = _iso()
             for table, sql in queries.items():
                 last = wm.get(table, 0)
@@ -214,7 +224,7 @@ def _load(conn, keys, source_ids, own_name):
         keys,
     ).fetchall()
     refs = [r for r in refs if scope is None or r["source_id"] in scope]
-    by_kind = {"post": [], "comment": [], "reply": [], "member": []}
+    by_kind = {"post": [], "comment": [], "reply": [], "member": [], "reaction": []}
     for r in refs:
         by_kind[r["kind"]].append(r["item_id"])
     rows = {}  # (kind, id) -> item dict
@@ -258,6 +268,20 @@ def _load(conn, keys, source_ids, own_name):
                          "permalink": r["permalink"] or ""},
             }
             post_ids.add(r["post_id"])
+    for chunk in _chunks(by_kind["reaction"]):
+        for r in conn.execute(
+            "SELECT r.id, r.name, r.post_id, p.text AS post_text, p.post_url, p.collected_at "
+            "FROM post_reactors r LEFT JOIN posts p ON p.id = r.post_id "
+            f"WHERE r.id IN ({','.join('?' * len(chunk))})",
+            chunk,
+        ):
+            rows[("reaction", r["id"])] = {
+                "name": r["name"],
+                "item": {"kind": "reaction", "text": r["post_text"] or "",
+                         "time": r["collected_at"], "post_id": r["post_id"], "parent": "",
+                         "permalink": r["post_url"] or ""},
+            }
+            post_ids.add(r["post_id"])
     for chunk in _chunks(by_kind["member"]):
         for r in conn.execute(
             "SELECT id, name, profile_url, text, scanned_at FROM source_members "
@@ -287,7 +311,7 @@ def _load(conn, keys, source_ids, own_name):
         r[0]: r[1]
         for r in conn.execute(f"SELECT person_key, url FROM ix_person WHERE person_key IN ({q})", keys)
     }
-    order = {"post": 0, "member": 0, "comment": 1, "reply": 2}
+    order = {"post": 0, "member": 0, "comment": 1, "reply": 2, "reaction": 3}
     people: dict = {}
     for r in sorted(refs, key=lambda r: order[r["kind"]]):
         got = rows.get((r["kind"], r["item_id"]))
@@ -501,7 +525,8 @@ def item_texts(p):
 
 
 def needs_signal(p) -> bool:
-    return any(NEED_RE.search(own) for own, _ in item_texts(p))
+    return any(NEED_RE.search(_clean(it["text"] or "")) for it in p["items"]
+               if it.get("kind") != "reaction")
 
 
 def _pack_many(vs) -> bytes:

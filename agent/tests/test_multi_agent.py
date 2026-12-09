@@ -552,3 +552,18 @@ class TestRestoreQueueFilter:
                               "comment", "hi")
         db.queue_put("th-A", {"threadId": "th-A", "accountId": "BT1"}, 0)
         assert chat.restore_queue() == 1
+
+
+def test_adding_bt3_does_not_reshuffle_bt2_port_or_hub():
+    bitbrowser.set_backend(BACKEND_BITBROWSER)
+    bitbrowser.set_profiles({"acc-bt1": PROFILE_A, "acc-bt2": PROFILE_B})
+    assert agents.hub_account_id() == "acc-bt1"
+    assert agents.port_for_account("acc-bt2") == 8002
+    # BT3 id sorts before both; sorted-order allocation moved BT2
+    # to 8003 in the partner screenshot.
+    bitbrowser.set_profiles({
+        "acc-aaa-bt3": "33333333-3333-3333-3333-333333333333",
+        "acc-bt1": PROFILE_A, "acc-bt2": PROFILE_B})
+    assert agents.hub_account_id() == "acc-bt1"
+    assert agents.port_for_account("acc-bt2") == 8002
+    assert agents.port_for_account("acc-aaa-bt3") == 8003

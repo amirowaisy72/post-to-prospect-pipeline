@@ -1,4 +1,4 @@
-"""Slice B: friend-first, one AI-chosen strategy per person across accounts,
+"""Slice B: friend-first, one friend-state strategy per person across accounts,
 immediate reply priority queue, WhatsApp-success Telegram report."""
 
 import json
@@ -96,26 +96,35 @@ def test_blocked_friend_result_pauses_and_unavailable_does_not(tmp_path, monkeyp
 
 # ---------------------------------------------------------------- strategy
 
-def test_ai_chooses_strategy_and_rationale_is_recorded(tmp_path):
+def test_accepted_friend_gets_messenger_and_rationale_is_recorded(tmp_path):
     _db(tmp_path)
     _client()
     oo.record_friend_result("t1", "friends", "already friends", "acc-a")
-    got = oo.choose_strategy("t1", generate=_ai("messenger", "They asked directly and are already a friend."))
-    assert got["strategy"] == "messenger" and got["source"] == "ai"
-    assert "already a friend" in oo.status("t1")["strategy_rationale"]
-    # a later AI answer can never switch it
+    got = oo.choose_strategy("t1", generate=_ai("comment"))
+    assert got["strategy"] == "messenger" and got["source"] == "rule"
+    assert "accepted" in oo.status("t1")["strategy_rationale"]
+    # no model answer can switch the approach order
     assert oo.choose_strategy("t1", generate=_ai("comment"))["strategy"] == "messenger"
 
 
-def test_strategy_fallback_and_infeasible_ai_choice(tmp_path):
+def test_pending_gets_comment_never_messenger_and_waits_without_target(tmp_path):
     _db(tmp_path)
     _client()
-    got = oo.choose_strategy("t1", generate=lambda *a, **k: ("", "ollama down"))
-    assert got["strategy"] == "comment" and got["source"] == "fallback"
-    assert "unavailable" in got["rationale"]
+    # friend step not done yet: no route at all
+    assert not oo.choose_strategy("t1", generate=_ai("messenger"))["ok"]
+    oo.record_friend_result("t1", "sent", "sent", "acc-a")
+    got = oo.choose_strategy("t1", generate=_ai("messenger"))
+    assert got["strategy"] == "comment" and got["source"] == "rule"
+    assert "not accepted yet" in got["rationale"]
+    # pending with no comment/post target waits for acceptance
     _client(tid="t2", url="https://www.facebook.com/sara.k", commentUrl="", postUrl="")
-    got = oo.choose_strategy("t2", generate=_ai("comment"))
-    assert got["strategy"] == "messenger" and got["source"] == "fallback"
+    oo.record_friend_result("t2", "sent", "sent", "acc-a")
+    got = oo.choose_strategy("t2", generate=_ai("messenger"))
+    assert got["waiting"] and got["strategy"] == ""
+    assert oo.plan("t2")["action"] == "wait"
+    # acceptance before contact switches the route to Messenger
+    oo.record_friend_result("t2", "friends", "accepted", "acc-a")
+    assert oo.choose_strategy("t2")["strategy"] == "messenger"
 
 
 def test_opt_out_blocks_strategy_dispatch_and_comment_queue(tmp_path):
@@ -133,13 +142,17 @@ def test_opt_out_blocks_strategy_dispatch_and_comment_queue(tmp_path):
 def test_comment_posting_is_held_until_friend_step_done(tmp_path):
     _db(tmp_path)
     _client()
-    oo.choose_strategy("t1", generate=_ai("comment"))
+    # direct enqueue before the friend step is refused; an approved
+    # action that exists anyway is held by post_pass until friend done
     res = comment_flow.enqueue([{
         "threadId": "t1", "accountId": "acc-a", "profileUrl": "https://www.facebook.com/ali.raza",
         "profileName": "Ali Raza", "commentUrl": "https://www.facebook.com/groups/1/posts/2/",
     }], review=False)
-    assert res["queued"] == 1
-    db.upsert_comment_action("t1", state="approved", draft="A helpful short answer. Message me in Inbox!")
+    assert res["queued"] == 0
+    db.upsert_comment_action("t1", account_id="acc-a",
+                             comment_url="https://www.facebook.com/groups/1/posts/2/",
+                             profile_name="Ali Raza", state="approved",
+                             draft="A helpful short answer. Message me in Inbox!")
 
     class W:
         posted = False

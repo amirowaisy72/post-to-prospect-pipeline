@@ -608,3 +608,31 @@ def test_story_share_stuck_preview_is_retryable_not_unconfirmed():
     assert not ok
     assert detail == "Share to story did not complete (nothing posted)"
     assert stable_mode.is_composer_error(detail)
+
+
+def test_browser_open_refused_is_transient_and_legacy_day_pause_recovers():
+    detail = "BitBrowser refused /browser/open: Error"
+    assert stable_mode.is_transient_bitbrowser_error(detail) is True
+    stable_mode.set_enabled("BT2", True, "stocks", now=NOW,
+                            next_post_at=NOW.isoformat())
+    outcome = stable_mode._failure_outcome(
+        "BT2", "post", detail, NOW, stable_mode.random.Random(1),
+        lambda _msg: None)
+    cfg = stable_mode.get_config("BT2")
+    assert outcome == "waiting"
+    assert cfg["state"] == "waiting" and not cfg.get("pausedUntil")
+    assert "could not open this account's profile" in cfg["lastError"]
+    assert "retry automatically" in cfg["lastError"]
+
+    # Legacy 1.8.15 state from partner screenshot.
+    cfg["state"] = "paused"
+    cfg["pausedUntil"] = (NOW + stable_mode.timedelta(days=1)).isoformat()
+    cfg["lastError"] = (
+        "Stable mode failed 3 times (BitBrowser refused "
+        "/browser/open: Error). Paused for a day.")
+    stable_mode.save_config("BT2", cfg)
+    assert stable_mode.clear_transient_bitbrowser_errors(
+        ["BT2"], now=NOW) == ["BT2"]
+    cfg = stable_mode.get_config("BT2")
+    assert cfg["state"] == "waiting" and not cfg.get("pausedUntil")
+    assert "could not open this account's profile" in cfg["lastError"]

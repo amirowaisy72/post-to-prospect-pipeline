@@ -1420,9 +1420,9 @@ async def scrape(request: Request):
 def _start_collect(body: dict) -> tuple[int, dict]:
     """Keyword search + collect (same rules as client-hunting).
 
-    Body: {keyword, type ("group" | "page" | "both"), maxNew,
+    Body: {keyword, type ("group" | "page" | "profile" | "both" | "all"), maxNew,
     accountId, minComments, minMembers}. Searches Facebook for
-    matching groups/pages, applies the comments gate (default 3)
+    matching groups/pages/profiles, applies the comments gate (default 3)
     and the member gate (default 100), joins the good groups and
     returns them on the finished job's ``result.sources``. One job
     at a time — 409 while another job runs. No URL input anywhere:
@@ -1433,8 +1433,8 @@ def _start_collect(body: dict) -> tuple[int, dict]:
     if not keyword:
         return 400, {"detail": "keyword is required"}
     type_ = (body.get("type") or "group").strip().lower()
-    if type_ not in ("group", "page", "both"):
-        return 400, {"detail": "type must be group, page or both"}
+    if type_ not in ("group", "page", "profile", "both", "all"):
+        return 400, {"detail": "type must be group, page, profile, both or all"}
     try:
         max_new = int(body.get("maxNew") or 10)
     except (TypeError, ValueError):
@@ -1564,6 +1564,14 @@ _sync_all: dict = {
 
 def _sync_all_view() -> dict:
     with _sync_all_lock:
+        # Clear stale running once every source settled (worker thread
+        # may still be unwinding after stop/completion).
+        if _sync_all.get("running") and _sync_all.get("sources") and all(
+                src.get("status") in ("done", "failed", "skipped", "stopped")
+                for src in _sync_all["sources"]):
+            _sync_all["running"] = False
+            _sync_all["finishedAt"] = _sync_all.get("finishedAt") or \
+                datetime.now(timezone.utc).isoformat()
         view = {k: v for k, v in _sync_all.items()}
         view["sources"] = [dict(x) for x in _sync_all["sources"]]
     done = sum(1 for x in view["sources"] if x["status"] in ("done", "failed", "skipped", "stopped"))
@@ -1638,7 +1646,11 @@ def _sync_all_worker(limit: int):
                         row.get("posts_processed") or 0)
                     item_live["message"] = {
                         "queued": "waiting in the queue",
-                        "running": f"{row.get('posts_processed') or 0} posts so far",
+                        # The job's live message ("finding post links
+                        # · 25 seen", "scraping post 4/20") proves
+                        # movement inside the current source.
+                        "running": str(row.get("message") or "").strip()
+                        or f"{row.get('posts_processed') or 0} posts so far",
                         "stop-requested": "stopping…",
                     }.get(status, "")
                     continue
@@ -2678,7 +2690,7 @@ async def chat_start_batch_endpoint(request: Request):
         chat.clear_stop()
     queued = 0
     for payload in payloads:
-        # Friend first + AI strategy: durably queue the intended
+        # Friend first + friend-state route: durably queue the intended
         # Messenger payload; the pump dispatches the chosen route
         # after the friend step succeeds.
         reg = _register_outreach(payload, "messenger", payload)
@@ -3155,7 +3167,7 @@ async def comment_start_batch(request: Request):
         if joined is None:
             joined = _source_joined_for_post(str(it.get("postUrl") or ""))
         if joined is False:
-            rejected.append({"threadId": it.get("threadId"), "reason": "the group is not joined - use Messenger instead"})
+            rejected.append({"threadId": it.get("threadId"), "reason": "the group is not joined - a comment cannot be posted there"})
             continue
         ok_items.append(it)
     for it in ok_items:  # a Problem chat switching to the comment way leaves the Messenger queue
@@ -3182,7 +3194,7 @@ async def comment_start_batch(request: Request):
             queued += int(res.get("queued") or 0)
             rejected += res.get("rejected") or []
             continue
-        # Hunted client: friend first, AI chooses the route, the
+        # Hunted client: friend first, friend state decides the route, the
         # intended comment payload is durably queued until then.
         payload = {
             **it,
@@ -4175,7 +4187,13 @@ def _scraping_progress_from_sync(view: dict, account_id: str = "",
     elif view.get("running"):
         current = next((x for x in sources
                         if x.get("status") == "running"), None)
-        phase = "scraping sources" if current else "waiting in queue"
+        if current:
+            detail = str(current.get("message") or "").strip()
+            name = str(current.get("name") or "").strip()
+            phase = (f"{name}: {detail}" if name and detail
+                     else detail or "scraping sources")[:110]
+        else:
+            phase = "waiting in queue"
     elif total and int(checked or 0) >= total:
         phase = "done"
     else:
@@ -4201,8 +4219,16 @@ def _hunting_progress_from_view(view: dict) -> dict:
             if value:
                 return value
         return 0
-    checked = _int("checked", "judged")
-    total = _int("toCheck", "candidates", "people") or None
+    # Accounted people: AI-checked this run plus already-checked,
+    # trivial, rule-filtered and unrelated people. Older runs only
+    # stored the parts, so derive it when peopleChecked is absent.
+    accounted = sum(_int(k) for k in (
+        "trivial", "reused", "prefiltered", "unrelated", "checked"))
+    checked = _int("peopleChecked") or accounted or _int("judged")
+    total = (_int("peopleTotal", "candidates", "people", "toCheck")
+             or None)
+    if total:
+        checked = min(total, checked)
     matches = int((view or {}).get("matchCount")
                   or prog.get("matches") or 0)
     quantity = int((view or {}).get("quantity") or prog.get("stopAt") or 0) or None
@@ -4255,14 +4281,32 @@ def _central_view() -> dict:
                 entry["checked"] = int(row.get("posts_processed") or 0)
                 entry["found"] = int(row.get("new_posts") or 0)
                 status = str(row.get("status") or entry.get("status") or "")
-                entry["phase"] = (
-                    str(row.get("message") or "").strip()
-                    or {"queued": "queued",
-                        "running": "finding groups/pages",
-                        "stop-requested": "stopping",
-                        "done": "done", "incomplete": "done",
-                        "stopped": "stopped", "failed": "failed",
-                        "skipped": "skipped"}.get(status, status))
+                # Never Running + waiting-in-queue: the job row is
+                # truth. A queued collect job is queued until its
+                # own agent actually starts it; other accounts keep
+                # running in parallel meanwhile.
+                if status == "queued":
+                    entry["status"] = "queued"
+                    entry["detail"] = "Waiting in the queue."
+                    entry["phase"] = "waiting in queue"
+                elif status == "running":
+                    entry["status"] = "running"
+                    entry["phase"] = (
+                        str(row.get("message") or "").strip()
+                        or "finding groups/pages")
+                    if str(entry.get("detail") or "").lower() in (
+                            "waiting in the queue.", "waiting its turn.",
+                            "queued"):
+                        entry["detail"] = "Running."
+                elif status == "stop-requested":
+                    entry["status"] = "stopping"
+                    entry["phase"] = "stopping"
+                else:
+                    entry["phase"] = (
+                        str(row.get("message") or "").strip()
+                        or {"done": "done", "incomplete": "done",
+                            "stopped": "stopped", "failed": "failed",
+                            "skipped": "skipped"}.get(status, status))
             entry.setdefault("checked", 0)
             entry.setdefault("found", 0)
             entry["target"] = target or entry.get("target")
@@ -4305,13 +4349,35 @@ def _central_view() -> dict:
                     sync_view = None
                 progress = _scraping_progress_from_sync(
                     sync_view or {}, account_id, fallback_limit)
-                if progress and (progress["sourcesTotal"]
-                                 or progress["sourcesChecked"]
-                                 or progress["postsScraped"]):
+                # A completed Sync All view from the previous round
+                # must not be imported into a new round that is
+                # still waiting/retrying to start: that showed
+                # "Retrying BitBrowser · 3/3 sources checked".
+                stale_completed = bool(
+                    progress and not (sync_view or {}).get("running")
+                    and progress["phase"] == "done"
+                    and entry.get("status") in (
+                        "queued", "waiting", "retrying"))
+                if progress and not stale_completed and (
+                        progress["sourcesTotal"]
+                        or progress["sourcesChecked"]
+                        or progress["postsScraped"]):
                     entry.update(progress)
                     entry["checked"] = progress["sourcesChecked"]
                     entry["found"] = progress["postsScraped"]
                     entry["target"] = progress["sourcesTotal"]
+                # Work already reported complete is Done, even if
+                # the owning agent then stopped answering and the
+                # waiter asked for a retry.
+                if (entry.get("status") in ("waiting", "retrying", "running")
+                        and entry.get("sourcesTotal")
+                        and int(entry.get("sourcesChecked") or 0)
+                        >= int(entry.get("sourcesTotal") or 0)
+                        and entry.get("phase") == "done"):
+                    entry["status"] = "done"
+                    entry["detail"] = "Done."
+                    entry["waitingFor"] = None
+                    entry["retryAt"] = None
             entry.setdefault("sourcesChecked", int(entry.get("checked") or 0))
             entry.setdefault("sourcesTotal", entry.get("target"))
             entry.setdefault("postsScraped", int(entry.get("found") or 0))
@@ -4494,7 +4560,11 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
                 "stop-requested": str(row.get("message") or "Stopping…"),
             }.get(status, "Running.")
             if detail != last_detail:
-                control.note(detail, status="stopping" if status == "stop-requested" else "running")
+                control.note(
+                    detail,
+                    status=("stopping" if status == "stop-requested"
+                            else "queued" if status == "queued"
+                            else "running"))
                 last_detail = detail
             if hasattr(control, "note_progress"):
                 try:
@@ -4504,10 +4574,10 @@ def _wait_job(account_id: str, content: dict, control=None) -> tuple[bool, str]:
                 progress = (
                     int(row.get("posts_processed") or 0),
                     int(row.get("new_posts") or 0), target,
-                    str(row.get("message") or "").strip()
-                    or {"queued": "queued",
-                        "running": "finding groups/pages",
-                        "stop-requested": "stopping"}.get(status, status))
+                    ("waiting in queue" if status == "queued"
+                     else str(row.get("message") or "").strip()
+                     or {"running": "finding groups/pages",
+                         "stop-requested": "stopping"}.get(status, status)))
                 if progress != last_progress:
                     control.note_progress(
                         checked=progress[0], found=progress[1],
@@ -4679,6 +4749,8 @@ def _central_start(kind: str, body: dict):
                 existing = _active_job_for(account_id, ("collect",))
                 if existing:
                     return 202, {
+                        "reused": True,
+                        "jobStatus": existing.get("status"),
                         "jobId": existing["id"],
                         "maxNew": body.get("maxNew"),
                         "detail": "Already sourcing — reusing the "
@@ -4721,7 +4793,7 @@ def _central_start(kind: str, body: dict):
                             "GET", f"http://127.0.0.1:{port}/sync-all",
                             timeout=10.0)
                         if view.get("running"):
-                            return 202, {"detail": "Already scraping — "
+                            return 202, {"reused": True, "detail": "Already scraping — "
                                                    "reusing the running run."}
                     except Exception:
                         pass
@@ -4729,7 +4801,7 @@ def _central_start(kind: str, body: dict):
                         "POST", f"http://127.0.0.1:{port}/sync-all",
                         {"accountId": account_id, "limit": limit}, 30.0)
                 if _sync_all_view().get("running"):
-                    return 202, {"detail": "Already scraping — reusing "
+                    return 202, {"reused": True, "detail": "Already scraping — reusing "
                                            "the running run."}
                 return _start_sync_all(account_id, limit)
 
@@ -4782,7 +4854,7 @@ def _central_start(kind: str, body: dict):
                             if (_analysis.run_view(db, rid) or {})
                             .get("accountId") == account_id]
                     if live:
-                        return 202, {"id": live[0],
+                        return 202, {"reused": True, "id": live[0],
                                      "detail": "Already hunting — reusing "
                                                "the running analysis."}
                     if central.is_stopped("hunting"):
@@ -4851,6 +4923,16 @@ def _central_start(kind: str, body: dict):
                         matches_target=progress["matchesTarget"],
                         phase=progress["phase"])
                 status = str(view.get("status") or "")
+                progress = _hunting_progress_from_view(view)
+                if (status == "done" and progress["peopleTotal"]
+                        and progress["peopleChecked"] == 0):
+                    reason = str(
+                        (view.get("progress") or {}).get("message")
+                        or view.get("error") or "").strip()
+                    return False, (
+                        reason or
+                        f"Hunting finished without checking anyone "
+                        f"(0/{progress['peopleTotal']} people checked).")
                 if status in ("done", "stopped"):
                     return True, f"Done — {view.get('matchCount', 0)} match(es)."
                 return False, str(view.get("error") or status
@@ -5128,7 +5210,7 @@ def _outreach_status(account_id: str) -> dict:
     latest = max(records, key=lambda r: r.get("updated_at") or r.get("created_at") or "",
                  default=None)
     strategy_label = ", ".join(f"{k}: {v}" for k, v in sorted(strategies.items())) or \
-        "comment or messenger (AI chooses per client)"
+        "friend first: accepted Messenger, pending comment"
     state_label = ", ".join(f"{k}: {v}" for k, v in sorted(stages.items())) or "idle"
     detail = ""
     if latest and latest.get("strategy_rationale"):
@@ -5715,6 +5797,25 @@ def _db_activity(account_id: str) -> dict | None:
                 "ORDER BY started_at DESC LIMIT 1", (account_id,)).fetchone()
     except Exception:
         row = None
+    if row is not None and row["finished_at"]:
+        row = None  # terminal write landed; status column is stale
+    if row is not None and row["status"] == "stop-requested":
+        # A stop that never confirmed within the force window is stale
+        # (watchdog missed it, e.g. process restart): settle it here so
+        # the header and Data Sourcing stop saying busy/stopping forever.
+        try:
+            requested = datetime.fromisoformat(
+                str(row["stop_requested_at"] or "").replace("Z", "+00:00"))
+            stale_stop = (datetime.now(timezone.utc) - requested).total_seconds() \
+                >= STOP_FORCE_SECONDS
+        except Exception:
+            stale_stop = False
+        if stale_stop:
+            _force_settle_job(
+                row["id"],
+                "Stopped — the browser step did not confirm in time, "
+                "so the job was settled here.")
+            row = None
     if row is not None:
         what = {
             "collect": "finding groups/pages",
@@ -5749,21 +5850,46 @@ def _local_activity(include_central_accounts: bool = False) -> dict:
     base = {"watching": chat.is_watching(), "accountId": account_id,
             "watchingAccountId": account_id if chat.is_watching() else "",
             "watchingThreads": chat.watched_count(), "online": True}
+    _TERMINAL_JOB = ("done", "stopped", "failed", "incomplete", "skipped")
     if _running_job_id is not None:
         job = db.get_job(_running_job_id) or {}
+        # Force-settled/completed job whose browser thread has not
+        # unwound yet: the work is closed, the header must not stay
+        # "Agents busy · BT3 · scraping posts". The slot itself is
+        # left for the job thread to clear (no concurrent job starts).
+        if not job or job.get("status") in _TERMINAL_JOB or job.get("finished_at"):
+            job = None
         what = {
             "collect": "finding groups/pages",
             "scrape": "scraping posts",
             "sync": "syncing posts",
             "members": "reading group members",
-        }.get(job.get("kind"), "working")
-        if job.get("status") == "stop-requested":
-            what = str(job.get("message") or "stopping")
-        return {**base, "state": "busy", "detail": what}
+        }.get((job or {}).get("kind"), "working")
+        if job is not None:
+            if job.get("status") == "stop-requested":
+                # Fresh stop still settling = busy; stale stop settles.
+                db_act = _db_activity(account_id) if account_id else None
+                if db_act is None and account_id:
+                    job = None
+                else:
+                    what = str(job.get("message") or "stopping")
+            if job is not None:
+                return {**base, "state": "busy", "detail": what}
     if _job_queue:
-        return {**base, "state": "busy", "detail": "queued job waiting"}
+        live_queued = []
+        for qid, _qk, _qp in list(_job_queue):
+            qrow = db.get_job(qid) or {}
+            if qrow.get("status") not in _TERMINAL_JOB and not qrow.get("finished_at"):
+                live_queued.append(qid)
+        if live_queued:
+            return {**base, "state": "busy", "detail": "queued job waiting"}
     with _sync_all_lock:
-        if _sync_all.get("running"):
+        sync_sources = _sync_all.get("sources") or []
+        sync_live = bool(_sync_all.get("running")) and not _sync_all.get("stopRequested") \
+            and not _sync_all.get("finishedAt") and (
+                not sync_sources or any(
+                    src.get("status") in ("pending", "running") for src in sync_sources))
+        if sync_live:
             return {**base, "state": "busy", "detail": "scraping posts"}
     db_act = _db_activity(account_id) if account_id else None
     if db_act:
@@ -5784,6 +5910,22 @@ def _local_activity(include_central_accounts: bool = False) -> dict:
                 if entry.get("status") in (
                         "queued", "waiting", "retrying", "starting",
                         "running", "stopping"):
+                    # Settled work never reports busy: the entry's job
+                    # is terminal, or a stopping entry outlived the
+                    # central settle bound without confirming.
+                    ejob = db.get_job(entry["jobId"]) if entry.get("jobId") else None
+                    if ejob and (ejob.get("status") in _TERMINAL_JOB
+                                 or ejob.get("finished_at")):
+                        continue
+                    if entry.get("status") == "stopping":
+                        try:
+                            upd = datetime.fromisoformat(
+                                str(entry.get("updatedAt") or "").replace("Z", "+00:00"))
+                            if (datetime.now(timezone.utc) - upd).total_seconds() \
+                                    >= central.STOP_SETTLE_SECONDS:
+                                continue
+                        except Exception:
+                            pass
                     return {**base, "state": "busy",
                             "detail": f"{kind}: {entry.get('detail') or entry['status']}",
                             "accountId": entry.get("accountId") or account_id}
