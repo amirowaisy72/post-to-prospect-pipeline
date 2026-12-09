@@ -956,6 +956,10 @@ export interface CentralAccountStatus {
   waitingFor?: string | null;
   /** Free-form phase label from the agent, when it has one. */
   phase?: string | null;
+  /** Sourcing progress, same meaning as Data Sourcing job banner. */
+  checked?: number | null;
+  found?: number | null;
+  target?: number | null;
   updatedAt?: string | null;
 }
 
@@ -992,6 +996,12 @@ export interface CentralRun {
   updatedAt?: string | null;
   phase?: string | null;
   nextRoundAt?: string | null;
+  progress?: {
+    checked: number;
+    found: number;
+    target?: number | null;
+    targetPerAccount?: number | null;
+  } | null;
 }
 
 /** One daily item (the account's unique post / unique story). */

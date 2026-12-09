@@ -316,6 +316,33 @@ describe("Working as all dashboard", () => {
     ]);
   });
 
+  it("shows sourcing checked/found progress per account and total when both run", async () => {
+    const run = sourcingRun({
+      progress: { checked: 19, found: 5, target: 10, targetPerAccount: 5 },
+      accounts: [
+        {
+          accountId: "acc-1", status: "running", detail: "Running.",
+          jobId: "job-1", runId: null, phase: "finding groups/pages",
+          checked: 12, found: 3, target: 5, attempts: 1,
+        },
+        {
+          accountId: "acc-2", status: "running", detail: "Running.",
+          jobId: "job-2", runId: null, phase: "finding groups/pages",
+          checked: 7, found: 2, target: 5, attempts: 1,
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetchMock({ central: { sourcing: run } }));
+    await renderAt("/all-accounts");
+
+    expect(await screen.findByText(/2 running/)).toBeInTheDocument();
+    expect(screen.getByText(/Total progress: 19 checked, 5 found/)).toBeInTheDocument();
+    expect(screen.getByText(/target 10 total \(5 per account\)/)).toBeInTheDocument();
+    expect(screen.getByText(/12 checked, 3 found \/ target 5/)).toBeInTheDocument();
+    expect(screen.getByText(/7 checked, 2 found \/ target 5/)).toBeInTheDocument();
+    expect(screen.getAllByText("finding groups/pages")).toHaveLength(2);
+  });
+
   it("shows daily unique post/story and outreach status per account when reported", async () => {
     const now = new Date().toISOString();
     const agents = {

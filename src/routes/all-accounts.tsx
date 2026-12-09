@@ -179,6 +179,12 @@ function CentralRunPanel({
   );
   const busyAction = (action: CentralAction) => controlBusy === `${kind}:${action}`;
   const anyBusy = controlBusy !== null;
+  const progress = run.progress ?? {
+    checked: accounts.reduce((sum, a) => sum + (a.checked ?? 0), 0),
+    found: accounts.reduce((sum, a) => sum + (a.found ?? 0), 0),
+    target: accounts.reduce((sum, a) => sum + (a.target ?? 0), 0) || null,
+    targetPerAccount: accounts.find((a) => a.target)?.target ?? null,
+  };
 
   return (
     <div className="space-y-3 rounded-lg border p-3">
@@ -198,6 +204,20 @@ function CentralRunPanel({
           {counts.interrupted > 0 ? ` · ${counts.interrupted} ${tr("Interrupted")}` : ""}
         </span>
       </div>
+      {kind === "sourcing" && (
+        <p className="text-sm text-muted-foreground">
+          {tr("Total progress: {checked} checked, {found} found", {
+            checked: progress.checked,
+            found: progress.found,
+          })}
+          {progress.target
+            ? ` · ${tr("target {target} total ({perAccount} per account)", {
+                target: progress.target,
+                perAccount: progress.targetPerAccount ?? progress.target,
+              })}`
+            : ""}
+        </p>
+      )}
       {run.phase === "waiting-next-round" && run.nextRoundAt && (
         <p className="text-sm text-muted-foreground">
           {tr("Waiting for the next round")} · {new Date(run.nextRoundAt).toLocaleString()}
@@ -293,6 +313,15 @@ function CentralRunPanel({
                   </span>
                 )}
                 {a.phase && <span className="text-muted-foreground">{a.phase}</span>}
+                {kind === "sourcing" && (
+                  <span className="text-muted-foreground">
+                    {tr("{checked} checked, {found} found", {
+                      checked: a.checked ?? 0,
+                      found: a.found ?? 0,
+                    })}
+                    {a.target ? ` / ${tr("target {target}", { target: a.target })}` : ""}
+                  </span>
+                )}
                 {a.detail && <span className="text-muted-foreground">{a.detail}</span>}
                 {(a.attempt ?? a.attempts) != null && (a.attempt ?? a.attempts)! > 0 && (
                   <span className="text-muted-foreground">
