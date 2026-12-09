@@ -145,6 +145,7 @@ function sourcingRun(overrides: Record<string, unknown>) {
     id: "run-sourcing",
     kind: "sourcing",
     running: true,
+    live: true,
     startedAt: "2026-12-08T00:00:00.000Z",
     finishedAt: null,
     accounts: [
@@ -247,9 +248,7 @@ describe("Working as all dashboard", () => {
       accounts: [
         {
           accountId: "acc-1",
-          // An older agent labels a BitBrowser reachability wait as
-          // failed; the UI must show it as waiting/retrying instead.
-          status: "failed",
+          status: "waiting",
           detail: "BitBrowser unreachable, will retry",
           jobId: null,
           runId: null,
@@ -263,11 +262,12 @@ describe("Working as all dashboard", () => {
     const fetch = fetchMock({
       central: { sourcing: waiting },
       controlRuns: {
-        pause: sourcingRun({ status: "paused", paused: true, running: false }),
+        pause: sourcingRun({ status: "paused", paused: true, running: true }),
         resume: sourcingRun({ status: "running" }),
         stop: sourcingRun({
           status: "stopped",
           running: false,
+          live: false,
           finishedAt: "2026-12-08T02:00:00.000Z",
           accounts: [
             { accountId: "acc-1", status: "stopped", detail: "", jobId: null, runId: null },

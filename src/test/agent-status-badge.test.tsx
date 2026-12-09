@@ -34,7 +34,7 @@ describe("agent status badge watcher accuracy", () => {
     );
     vi.stubGlobal("fetch", fetch);
     render(<AgentStatusBadge />);
-    expect(await screen.findByText("Agent free · watching")).toBeTruthy();
+    expect(await screen.findByText("Agent online · idle · watching chats")).toBeTruthy();
     expect(String(fetch.mock.calls[0]![0])).toContain(
       "/agent/activity?accountId=acc-2",
     );
@@ -46,7 +46,7 @@ describe("agent status badge watcher accuracy", () => {
     );
     vi.stubGlobal("fetch", fetch);
     render(<AgentStatusBadge allAccounts />);
-    expect(await screen.findByText("Agent free · watching")).toBeTruthy();
+    expect(await screen.findByText("Agent online · idle · watching chats")).toBeTruthy();
     expect(String(fetch.mock.calls[0]![0])).toBe(
       "http://127.0.0.1:8001/agent/activity",
     );
@@ -57,7 +57,7 @@ describe("agent status badge watcher accuracy", () => {
     ));
     render(<AgentStatusBadge allAccounts />);
     expect(await screen.findByText(/sidecar unreachable/)).toBeTruthy();
-    expect(screen.queryByText(/Agent free/)).toBeNull();
+    expect(screen.queryByText(/Agent online/)).toBeNull();
     expect(screen.queryByText(/Agent offline/)).toBeNull();
   });
 
@@ -71,6 +71,18 @@ describe("agent status badge watcher accuracy", () => {
     rerender(<AgentStatusBadge />);
     expect(await screen.findByText(/sidecar unreachable/)).toBeTruthy();
     expect(screen.queryByText(/watching/)).toBeNull();
+  });
+
+  it("Working as all BT2 running idle says agents online, not free", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      json({ state: "idle", detail: "stable mode retry scheduled", watching: false,
+             watchingAccounts: [], agentsOnline: 2, agentsTotal: 2,
+             unreachableAccounts: [] }),
+    ));
+    render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText(
+      "Agents online 2/2 · idle · not watching chats · stable mode retry scheduled",
+    )).toBeTruthy();
   });
 
   it("aggregate busy names the busy account", async () => {

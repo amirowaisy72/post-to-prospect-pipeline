@@ -846,6 +846,7 @@ export interface StableModeView {
   nextDueAt: string | null;
   pausedUntil: string | null;
   lastError: string;
+  lastErrorAt?: string | null;
   lastPostAt: string | null;
   lastStoryAt: string | null;
   fails: number;
@@ -873,7 +874,16 @@ export async function stableModeSave(
     nextStoryAt?: string;
   },
 ): Promise<ChatResult<StableModeView>> {
-  return call(agentUrl, "/agent/stable-mode", jsonPost(body), 15000);
+  const first = await call<StableModeView>(
+    agentUrl, "/agent/stable-mode", jsonPost(body), 12000);
+  if (first.ok) return first;
+  // A dropped/timed-out response must not lose a manual schedule:
+  // the save is idempotent, so retry the exact same body once.
+  if (!first.error.includes("not running") && !first.error.includes("took too long")) {
+    return first;
+  }
+  await new Promise((resolve) => window.setTimeout(resolve, 800));
+  return call(agentUrl, "/agent/stable-mode", jsonPost(body), 12000);
 }
 
 /** Delete one account on the agent first (hub only). The app only
@@ -962,6 +972,9 @@ export interface CentralRun {
   state?: CentralStatusLike;
   paused?: boolean;
   stopRequested?: boolean;
+  /** True only when a worker for this run exists in the agent process. */
+  live?: boolean;
+  resumable?: boolean;
   /** "once" | "natural" (keep rotating until stopped). */
   mode?: string;
   round?: number;
@@ -1054,9 +1067,10 @@ const REACHABILITY =
 
 /** Normalise one account's status for display. An account that is
  * only waiting for / retrying BitBrowser reachability is shown as
- * waiting/retrying even if an older agent labelled it "failed" —
- * calling that a failure misleads the user into thinking the run
- * died when it will continue by itself. */
+ * waiting/retrying. A terminal "failed" entry stays failed even
+ * when its detail mentions BitBrowser/administrator mode; turning
+ * it back into waiting resurrects finished runs and makes
+ * Pause/Stop appear broken. */
 export function centralAccountDisplayStatus(
   account: Pick<CentralAccountStatus, "status" | "detail" | "waitingFor">,
 ): CentralDisplayStatus {
@@ -1064,7 +1078,7 @@ export function centralAccountDisplayStatus(
   const detail = account.detail || "";
   const waitingFor = account.waitingFor || "";
   if (
-    ["waiting", "retrying", "queued", "starting", "failed"].includes(status) &&
+    ["waiting", "retrying", "queued", "starting"].includes(status) &&
     (/bitbrowser-admin/i.test(waitingFor) ||
       /administrator mode|run as administrator/i.test(detail))
   ) {
@@ -1075,7 +1089,7 @@ export function centralAccountDisplayStatus(
     (BITBROWSER_WAIT.test(detail) && REACHABILITY.test(detail));
   if (
     bitbrowserWait &&
-    ["waiting", "retrying", "queued", "starting", "failed"].includes(status)
+    ["waiting", "retrying", "queued", "starting"].includes(status)
   ) {
     return status === "retrying" || /retry/i.test(detail)
       ? "retrying-bitbrowser"
@@ -1102,7 +1116,7 @@ const ACTIVE_DISPLAY: ReadonlySet<string> = new Set([
  * stopping) rather than finished? Drives Pause/Stop visibility and
  * disables starting a second run of the same kind. */
 export function centralIsActive(run: CentralRun | undefined | null): boolean {
-  if (!run) return false;
+  if (!run || run.live === false) return false;
   const accounts = run.accounts ?? [];
   if (accounts.length > 0) {
     if (accounts.some((a) => ACTIVE_DISPLAY.has(centralAccountDisplayStatus(a))))
@@ -1133,6 +1147,9 @@ export function centralRunDisplayStatus(
   if (!run) return "not-started";
   const accounts = run.accounts ?? [];
   const displays = accounts.map((a) => centralAccountDisplayStatus(a));
+  if (run.live === false && displays.some((d) => ACTIVE_DISPLAY.has(d))) {
+    return run.stopRequested ? "stopped" : "interrupted";
+  }
   if (accounts.length > 0) {
     if (run.paused && displays.some((d) => ACTIVE_DISPLAY.has(d))) return "paused";
     if (displays.some((d) => ["running", "starting"].includes(d)))

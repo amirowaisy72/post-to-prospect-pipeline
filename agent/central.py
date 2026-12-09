@@ -108,7 +108,13 @@ def _ensure_loaded_locked() -> None:
         # forever. Its job ids stay visible, and starting again is
         # clean (main.py reuses a still-running job instead of
         # duplicating it).
-        if run.get("id") not in _LIVE and (run.get("running") or any(e.get("status") in _ACTIVE_STATUSES for e in run["accounts"])):
+        if run.get("id") not in _LIVE and (
+                run.get("running") or run.get("paused")
+                or run.get("phase") == "waiting-next-round"
+                or run.get("state") in _ACTIVE_STATUSES
+                or any(e.get("status") in _ACTIVE_STATUSES
+                       for e in run["accounts"])):
+            was_stop_requested = bool(run.get("stopRequested"))
             run["running"] = False
             run["paused"] = False
             run["stopRequested"] = False
@@ -127,16 +133,22 @@ def _ensure_loaded_locked() -> None:
                     entry["updatedAt"] = _now()
                     interrupted = True
                 elif entry.get("status") in _ACTIVE_STATUSES:
+                    previous_detail = str(entry.get("detail") or "").strip()
                     entry["status"] = "interrupted"
                     entry["detail"] = (
-                        "The agent restarted while this was running. "
-                        "Start it again — work still running for this "
-                        "account is reused, not duplicated."
-                    )
+                        "Interrupted by an agent restart — start it again. "
+                        + previous_detail
+                    ).strip()
+                    entry["waitingFor"] = None
+                    entry["retryAt"] = None
                     entry["updatedAt"] = _now()
                     interrupted = True
-            run["state"] = "interrupted" if interrupted else (
-                "stopped" if run.get("stopRequested") else "done")
+            statuses = [e.get("status") for e in run["accounts"]]
+            run["state"] = (
+                "interrupted" if interrupted
+                else "stopped" if was_stop_requested or "stopped" in statuses
+                else "failed" if statuses and all(s == "failed" for s in statuses)
+                else "done")
             changed = True
     if changed:
         _persist_locked()
@@ -170,6 +182,8 @@ def view() -> dict:
         out = copy.deepcopy(_RUNS)
     for run in out.values():
         run.pop("_workerAlive", None)
+        run["live"] = run.get("id") in _LIVE
+        run["resumable"] = bool(run["live"] and run.get("paused"))
         queue = [a for a in run.get("accounts", [])
                  if a.get("status") in ("queued", "waiting", "retrying", "paused")]
         for i, entry in enumerate(queue):
@@ -206,7 +220,16 @@ def _refresh_locked(run: dict) -> None:
     # The worker thread resting between natural rounds is not
     # "running" work: with 0 active accounts the run reads waiting
     # (next round scheduled) or finished, never Running.
-    run["running"] = active or waiting_next
+    worker_transition = (
+        run.get("id") in _LIVE and run.get("_workerAlive")
+        and not run.get("stopRequested")
+        and run.get("mode") == "natural"
+        and int(run.get("completedRounds") or 0) >= 1
+        and (not run.get("rounds")
+             or int(run.get("completedRounds") or 0) < int(run["rounds"]))
+        and any(a.get("status") in ("done", "started")
+                for a in run["accounts"]))
+    run["running"] = active or waiting_next or worker_transition
     if run.get("stopRequested") and not active:
         run["state"] = "stopped"
         run["phase"] = "finished"
@@ -224,12 +247,14 @@ def _refresh_locked(run: dict) -> None:
         if run.get("phase") == "waiting-next-round":
             run["phase"] = "working"
             run["nextRoundAt"] = None
-    elif waiting_next:
+    elif waiting_next or worker_transition:
         run["state"] = "waiting"
-    elif run.get("state") not in ("interrupted",):
+    else:
         statuses = [a.get("status") for a in run["accounts"]]
         run["state"] = (
-            "stopped" if run.get("stopRequested") or "stopped" in statuses
+            "stopped" if run.get("stopRequested")
+            else "interrupted" if "interrupted" in statuses
+            else "stopped" if "stopped" in statuses
             else "failed" if statuses and all(s == "failed" for s in statuses)
             else "done")
         run["phase"] = "finished"
@@ -531,23 +556,56 @@ def pause(kind: str, pauser=None) -> dict:
     """Pause a run: no new account starts, and the pauser callback
     pauses work already running in the owning process. Status says
     exactly that. No-op (returns the run) when nothing is running."""
+    entries = None
     with _LOCK:
         _ensure_loaded_locked()
         run = _RUNS.get(kind)
-        if not run or not run.get("running"):
-            return copy.deepcopy(run) if run else {}
-        run["paused"] = True
-        run["state"] = "paused"
-        entries = []
-        for entry in run["accounts"]:
-            if entry["status"] in ("queued", "waiting", "retrying"):
-                entry["status"] = "paused"
-                entry["detail"] = "Paused — waiting to start."
-            elif entry["status"] in ("starting", "running"):
-                entry["detail"] = "Pausing…"
-                entries.append(copy.deepcopy(entry))
-            entry["updatedAt"] = _now()
-        _persist_locked()
+        if not run:
+            return {}
+        _refresh_locked(run)
+        if run.get("id") not in _LIVE:
+            # No worker exists to pause/resume (restart or worker
+            # exit). Settle orphaned active entries truthfully so
+            # Pause never appears to do nothing and Resume is not
+            # offered for a run that cannot continue.
+            changed = False
+            for entry in run["accounts"]:
+                if entry["status"] in _ACTIVE_STATUSES:
+                    entry["status"] = (
+                        "stopped" if entry["status"] == "stopping"
+                        else "interrupted")
+                    entry["detail"] = (
+                        "Paused after the agent restarted — restart "
+                        "this run to continue. "
+                        + str(entry.get("detail") or "")).strip()
+                    entry["waitingFor"] = None
+                    entry["retryAt"] = None
+                    entry["updatedAt"] = _now()
+                    changed = True
+            if changed:
+                run["paused"] = False
+                run["running"] = False
+                run["state"] = "interrupted"
+                run["phase"] = "finished"
+                run["nextRoundAt"] = None
+                _persist_locked()
+        elif not run.get("running"):
+            pass
+        else:
+            run["paused"] = True
+            run["state"] = "paused"
+            entries = []
+            for entry in run["accounts"]:
+                if entry["status"] in ("queued", "waiting", "retrying"):
+                    entry["status"] = "paused"
+                    entry["detail"] = "Paused — waiting to start."
+                elif entry["status"] in ("starting", "running"):
+                    entry["detail"] = "Pausing…"
+                    entries.append(copy.deepcopy(entry))
+                entry["updatedAt"] = _now()
+            _persist_locked()
+    if entries is None:
+        return view().get(kind, {})
     callback = pauser or _callbacks(kind).get("pauser")
     if callback:
         for entry in entries:
@@ -565,27 +623,34 @@ def pause(kind: str, pauser=None) -> dict:
 
 
 def resume(kind: str, pauser=None) -> dict:
+    entries = None
     with _LOCK:
         _ensure_loaded_locked()
         run = _RUNS.get(kind)
-        if not run or not run.get("running"):
-            return copy.deepcopy(run) if run else {}
-        run["paused"] = False
-        run["state"] = "running"
-        entries = []
-        for entry in run["accounts"]:
-            if entry["status"] == "paused":
-                # An entry with a job/run id was mid-work; one
-                # without was still queued.
-                if entry.get("jobId") or entry.get("runId"):
-                    entry["status"] = "running"
-                    entry["detail"] = "Resumed."
-                    entries.append(copy.deepcopy(entry))
-                else:
-                    entry["status"] = "queued"
-                    entry["detail"] = "Resumed — waiting its turn."
-            entry["updatedAt"] = _now()
-        _persist_locked()
+        if not run:
+            return {}
+        _refresh_locked(run)
+        if run.get("id") not in _LIVE or not run.get("running"):
+            pass
+        else:
+            run["paused"] = False
+            run["state"] = "running"
+            entries = []
+            for entry in run["accounts"]:
+                if entry["status"] == "paused":
+                    # An entry with a job/run id was mid-work; one
+                    # without was still queued.
+                    if entry.get("jobId") or entry.get("runId"):
+                        entry["status"] = "running"
+                        entry["detail"] = "Resumed."
+                        entries.append(copy.deepcopy(entry))
+                    else:
+                        entry["status"] = "queued"
+                        entry["detail"] = "Resumed — waiting its turn."
+                entry["updatedAt"] = _now()
+            _persist_locked()
+    if entries is None:
+        return view().get(kind, {})
     callback = pauser or _callbacks(kind).get("pauser")
     if callback:
         for entry in entries:
@@ -609,9 +674,12 @@ def stop(kind: str, stopper=None) -> dict:
         run["paused"] = False
         entries = []
         for entry in run["accounts"]:
-            if entry["status"] in ("queued", "waiting", "retrying", "paused"):
+            if entry["status"] in ("queued", "waiting", "retrying", "paused", "interrupted"):
+                was_waiting = entry["status"] in ("waiting", "retrying")
                 entry["status"] = "stopped"
-                entry["detail"] = "Stopped before it started."
+                entry["detail"] = "Stopped while waiting." if was_waiting else "Stopped."
+                entry["waitingFor"] = None
+                entry["retryAt"] = None
             elif entry["status"] in ("starting", "running", "stopping"):
                 entry["status"] = "stopping"
                 entry["detail"] = "Stopping…"
@@ -996,14 +1064,22 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                     current["_workerAlive"] = False
                     for entry in current["accounts"]:
                         if entry["status"] in _ACTIVE_STATUSES:
-                            if entry["status"] == "waiting" and not current.get("stopRequested"):
-                                continue  # e.g. BitBrowser admin action needed
-                            entry["status"] = (
-                                "stopped" if current.get("stopRequested")
-                                else "done")
-                            if entry["status"] == "stopped" and \
-                                    entry.get("detail") in ("", "Stopping…"):
-                                entry["detail"] = "Stopped."
+                            # The worker is exiting: no active entry
+                            # may remain waiting/running with nobody
+                            # left to retry or confirm it.
+                            if current.get("stopRequested") or entry["status"] == "stopping":
+                                entry["status"] = "stopped"
+                                if entry.get("detail") in ("", "Stopping…"):
+                                    entry["detail"] = "Stopped."
+                            else:
+                                previous_detail = str(entry.get("detail") or "").strip()
+                                entry["status"] = "interrupted"
+                                entry["detail"] = (
+                                    "Interrupted — restart this run to continue. "
+                                    + previous_detail).strip()
+                            entry["waitingFor"] = None
+                            entry["retryAt"] = None
+                            entry["updatedAt"] = _now()
                     _refresh_locked(current)
                     _persist_locked()
                 _LIVE.discard(run["id"])

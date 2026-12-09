@@ -89,6 +89,7 @@ def _defaults() -> dict:
         "pausedUntil": None,
         "state": "off",            # off | waiting | scheduled | publishing | paused | error
         "lastError": "",
+        "lastErrorAt": None,
         "lastPostAt": None,
         "lastStoryAt": None,
         "fails": 0,
@@ -110,6 +111,7 @@ def get_config(account_id: str) -> dict:
     cfg["manualStory"] = bool(cfg.get("manualStory"))
     cfg["topic"] = str(cfg["topic"] or "")
     cfg["lastError"] = str(cfg["lastError"] or "")
+    cfg["lastErrorAt"] = str(cfg["lastErrorAt"]) if cfg.get("lastErrorAt") else None
     try:
         cfg["fails"] = int(cfg["fails"] or 0)
     except (TypeError, ValueError):
@@ -122,6 +124,89 @@ def save_config(account_id: str, cfg: dict) -> dict:
     out.update({k: cfg[k] for k in out if k in cfg})
     db.set_setting(_key(account_id), json.dumps(out))
     return out
+
+
+def _set_last_error(cfg: dict, message: str,
+                    now: datetime | None = None) -> None:
+    cfg["lastError"] = str(message or "")
+    cfg["lastErrorAt"] = _iso(_now_local(now)) if cfg["lastError"] else None
+
+
+_TRANSIENT_BITBROWSER_PATTERNS = (
+    "bitbrowser is not answering",
+    "could not reach bitbrowser",
+    "bitbrowser timed out",
+)
+
+
+def is_page_load_error(message: str) -> bool:
+    """Vague Facebook navigation failures that are retryable and
+    must never be shown to the owner without a plain action."""
+    text = str(message or "").lower()
+    if any(word in text for word in (
+            "administrator", "checkpoint", "logged_out", "logged out",
+            "blocked", "verify your identity", "security check",
+            "unconfirmed", "not confirmed")):
+        return False
+    return "page did not load" in text or "did not load (state: empty)" in text
+
+
+def plain_stable_error(message: str) -> str:
+    if is_page_load_error(message) and "will retry automatically at" not in str(message):
+        return ("Facebook page did not load. Stable mode will retry "
+                "automatically at the Next due time; if it keeps "
+                "happening, open this account in BitBrowser and check "
+                "Facebook loads and is signed in.")
+    return str(message or "")
+
+
+def is_transient_bitbrowser_error(message: str) -> bool:
+    """Only connectivity failures that a successful health/profile
+    check proves are stale. Administrator, checkpoint, login and
+    other action-required errors are deliberately excluded."""
+    text = str(message or "").lower()
+    if any(word in text for word in (
+            "administrator", "checkpoint", "logged_out", "logged out",
+            "blocked", "verify your identity", "security check",
+            "unconfirmed", "not confirmed")):
+        return False
+    return any(pattern in text for pattern in _TRANSIENT_BITBROWSER_PATTERNS)
+
+
+def clear_transient_bitbrowser_errors(account_ids,
+                                      now: datetime | None = None) -> list[str]:
+    """Reconcile stable mode after BitBrowser answers again.
+
+    Clears only stale connectivity errors for the supplied mapped
+    accounts. A non-manual retry deferred by that outage is pulled
+    to about a minute from reconnect; manual times, pauses and
+    genuine errors are left untouched."""
+    now = _now_local(now)
+    cleared: list[str] = []
+    for account_id in dict.fromkeys(str(a) for a in account_ids if str(a)):
+        cfg = get_config(account_id)
+        if not cfg["enabled"] or not (
+                is_transient_bitbrowser_error(cfg["lastError"])
+                or is_page_load_error(cfg["lastError"])):
+            continue
+        _set_last_error(cfg, "", now)
+        if not _is_paused(cfg, now):
+            if cfg["state"] in ("waiting", "error"):
+                cfg["state"] = "scheduled"
+            candidates = []
+            for field, manual_field in (
+                    ("nextPostAt", "manualPost"),
+                    ("nextStoryAt", "manualStory")):
+                due = _parse(cfg.get(field))
+                if due is not None and not cfg.get(manual_field):
+                    candidates.append((due, field))
+            if candidates and all(due > now for due, _field in candidates):
+                due, field = min(candidates)
+                if now + timedelta(minutes=1) < due <= now + timedelta(hours=2):
+                    cfg[field] = _iso(now + timedelta(minutes=1))
+        save_config(account_id, cfg)
+        cleared.append(account_id)
+    return cleared
 
 
 def enabled_accounts() -> list[str]:
@@ -154,6 +239,10 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
     elif state in ("off", "paused"):
         state = "scheduled"
     due = [d for d in (_parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])) if d]
+    if cfg["enabled"] and state == "error" and due and (
+            is_page_load_error(cfg["lastError"])
+            or is_transient_bitbrowser_error(cfg["lastError"])):
+        state = "waiting"
     return {
         "accountId": account_id,
         "enabled": cfg["enabled"],
@@ -165,7 +254,8 @@ def status_view(account_id: str, now: datetime | None = None) -> dict:
         "manualStory": bool(cfg.get("manualStory")),
         "nextDueAt": _iso(min(due)) if due else None,
         "pausedUntil": cfg["pausedUntil"],
-        "lastError": cfg["lastError"],
+        "lastError": plain_stable_error(cfg["lastError"]),
+        "lastErrorAt": cfg["lastErrorAt"],
         "lastPostAt": cfg["lastPostAt"],
         "lastStoryAt": cfg["lastStoryAt"],
         "fails": cfg["fails"],
@@ -257,7 +347,7 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
         if cfg.get(manual_field) and (due is None or _local_date(due, now) < now.date()):
             cfg[manual_field] = False
             if due is not None and due <= now:
-                cfg["lastError"] = f"Manual {kind} time was missed while the agent was off."
+                _set_last_error(cfg, f"Manual {kind} time was missed while the agent was off.", now)
         if due is not None and _local_date(due, now) >= now.date():
             continue
         if _done_today(account_id, kind, now):
@@ -268,6 +358,19 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
             earliest = now + timedelta(minutes=5)
             candidate = random_daytime(now, rng)
             cfg[field] = _iso(clamp_daytime(max(candidate, earliest), rng))
+    # Exactly one manual time is the owner's chosen next action:
+    # a same-day automatic other action must not jump ahead of it
+    # (that made Next due show a random auto time instead of the
+    # manual 02:14). Both-manual schedules stay exactly as chosen.
+    if bool(cfg.get("manualPost")) != bool(cfg.get("manualStory")):
+        manual_kind = "post" if cfg.get("manualPost") else "story"
+        manual_field = "nextPostAt" if manual_kind == "post" else "nextStoryAt"
+        other_field = "nextStoryAt" if manual_kind == "post" else "nextPostAt"
+        manual_due = _parse(cfg.get(manual_field))
+        other_due = _parse(cfg.get(other_field))
+        if manual_due and other_due and _local_date(other_due, now) == _local_date(manual_due, now) and other_due < manual_due + timedelta(hours=GAP_HOURS[0]):
+            cfg[other_field] = _iso(clamp_daytime(
+                manual_due + timedelta(hours=rng.uniform(*GAP_HOURS)), rng))
     # Enforce the 2-6h gap between the day's two actions: push the
     # later one out (into tomorrow's window if needed).
     post_due, story_due = _parse(cfg["nextPostAt"]), _parse(cfg["nextStoryAt"])
@@ -338,7 +441,10 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
         if not was_enabled:
             cfg["pausedUntil"] = None
             cfg["fails"] = 0
-            cfg["lastError"] = ""
+            _set_last_error(cfg, "", now)
+        elif is_page_load_error(cfg["lastError"]) or is_transient_bitbrowser_error(cfg["lastError"]) or str(cfg["lastError"]).startswith("Due now — waiting"):
+            cfg["fails"] = 0
+            _set_last_error(cfg, "", now)
         cfg = schedule_next(cfg, account_id, now, rng)
         cfg["state"] = "scheduled"
     elif not was_enabled or not cfg.get("nextPostAt"):
@@ -353,7 +459,7 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
         cfg["state"] = "scheduled"
         cfg["pausedUntil"] = None
         cfg["fails"] = 0
-        cfg["lastError"] = ""
+        _set_last_error(cfg, "", now)
     else:
         cfg["state"] = "scheduled"
     save_config(account_id, cfg)
@@ -365,7 +471,7 @@ def pause_account(account_id: str, reason: str, hours: float = PAUSE_HOURS,
     cfg = get_config(account_id)
     cfg["pausedUntil"] = _iso(_now_local(now) + timedelta(hours=hours))
     cfg["state"] = "paused"
-    cfg["lastError"] = reason
+    _set_last_error(cfg, reason, now)
     save_config(account_id, cfg)
     return cfg
 
@@ -896,7 +1002,7 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
     if ok:
         _finish_action(action_id, "published", detail, now)
         cfg["fails"] = 0
-        cfg["lastError"] = ""
+        _set_last_error(cfg, "", now)
         cfg["state"] = "scheduled"
         cfg["lastPostAt" if kind == "post" else "lastStoryAt"] = _iso(now)
         # Next one tomorrow, random daytime.
@@ -935,11 +1041,39 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
     if "administrator" in detail.lower() or "bitbrowser-admin" in detail.lower():
         cfg = get_config(account_id)
         cfg["state"] = "waiting"
-        cfg["lastError"] = ("BitBrowser must be relaunched as administrator, "
-                            "then stable mode will retry automatically.")
+        _set_last_error(cfg, "BitBrowser must be relaunched as administrator, "
+                        "then stable mode will retry automatically.", now)
         cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(now + timedelta(minutes=5))
+        cfg["manualPost" if kind == "post" else "manualStory"] = False
         save_config(account_id, cfg)
         note(f"stable mode: waiting for BitBrowser administrator mode for {account_id}")
+        return "waiting"
+    if is_transient_bitbrowser_error(detail):
+        cfg = get_config(account_id)
+        cfg["state"] = "waiting"
+        _set_last_error(cfg, detail, now)
+        cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(
+            now + timedelta(minutes=5))
+        cfg["manualPost" if kind == "post" else "manualStory"] = False
+        save_config(account_id, cfg)
+        note(f"stable mode: waiting for BitBrowser to answer for {account_id}")
+        return "waiting"
+    if is_page_load_error(detail):
+        cfg = get_config(account_id)
+        cfg["fails"] = int(cfg.get("fails") or 0) + 1
+        delay = (5, 15, 30, 60)[min(cfg["fails"] - 1, 3)]
+        retry = now + timedelta(minutes=delay)
+        cfg["state"] = "waiting"
+        _set_last_error(
+            cfg,
+            "Facebook page did not load. Stable mode will retry "
+            f"automatically at {retry:%H:%M}; if it keeps happening, "
+            "open this account in BitBrowser and check Facebook "
+            "loads and is signed in.", now)
+        cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(retry)
+        cfg["manualPost" if kind == "post" else "manualStory"] = False
+        save_config(account_id, cfg)
+        note(f"stable mode: page did not load for {account_id}; retry in {delay}m")
         return "waiting"
     if any(w in detail.lower() for w in _BLOCK_WORDS):
         pause_account(account_id,
@@ -949,7 +1083,7 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
         return "paused"
     cfg = get_config(account_id)
     cfg["fails"] = int(cfg.get("fails") or 0) + 1
-    cfg["lastError"] = detail or "publishing failed"
+    _set_last_error(cfg, detail or "publishing failed", now)
     if cfg["fails"] >= FAILS_BEFORE_PAUSE:
         cfg["fails"] = 0
         save_config(account_id, cfg)
@@ -1036,7 +1170,7 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
             if cfg["state"] in ("waiting", "error", "publishing"):
                 cfg["state"] = "scheduled"
                 if str(cfg.get("lastError") or "").startswith("Due now — waiting"):
-                    cfg["lastError"] = ""
+                    _set_last_error(cfg, "", now)
                 save_config(account_id, cfg)
             elif (cfg.get("nextPostAt"), cfg.get("nextStoryAt")) != before:
                 save_config(account_id, cfg)
@@ -1049,12 +1183,12 @@ def tick(run_browser, busy=None, note=None, now: datetime | None = None,
                 reason = ""
         if reason:
             cfg["state"] = "waiting"
-            cfg["lastError"] = f"Due now — waiting because {reason}."
+            _set_last_error(cfg, f"Due now — waiting because {reason}.", now)
             save_config(account_id, cfg)
             note(f"stable mode: waiting for {account_id} ({reason})")
             continue
         if str(cfg.get("lastError") or "").startswith("Due now — waiting"):
-            cfg["lastError"] = ""
+            _set_last_error(cfg, "", now)
         save_config(account_id, cfg)
         attempts += 1
         try:

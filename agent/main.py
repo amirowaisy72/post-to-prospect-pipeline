@@ -327,6 +327,8 @@ def _route_matches(path: str, pattern: str) -> bool:
 def _forward_timeout(path: str) -> float:
     if path in ("/agent/status", "/agent/logs", "/health"):
         return 5.0
+    if path == "/agent/stable-mode":
+        return 8.0
     if path in ("/scrape", "/sync", "/collect-sources", "/stop",
                 "/members/scan") or path.endswith(
                     ("/join", "/check-status")):
@@ -3602,6 +3604,19 @@ def _bitbrowser_view() -> dict:
         except Exception as exc:  # noqa: BLE001 - a failed list is not a crash
             found = []
             list_error = str(exc)
+    if available and list_error is None:
+        # A successful health + profile-list check proves an old
+        # "BitBrowser is not answering" stable-mode error is stale.
+        # Clear only mapped accounts whose profiles BitBrowser just
+        # confirmed; genuine checkpoint/login/admin errors remain.
+        try:
+            found_ids = {p["id"] for p in found}
+            mapped = [account_id for account_id, profile_id
+                      in _bb.get_profiles().items()
+                      if profile_id in found_ids]
+            stable_mode.clear_transient_bitbrowser_errors(mapped)
+        except Exception:
+            pass
     return {
         "backend": _bb.get_backend(),
         "apiUrl": api_url,
@@ -4454,6 +4469,26 @@ async def stable_mode_set(request: Request):
     guard = _stable_guard(account_id)
     if guard is not None:
         return guard
+    # Route a sidecar account's save to its owning agent first, so
+    # BT2's own process persists it and ensures its stable thread.
+    # If that sidecar does not answer, fall back to the shared DB
+    # on the hub: the schedule is still saved and the sidecar reads
+    # it on its next tick. A validation answer is never overridden.
+    if (not _agents.is_sidecar() and _agents.multi_agent_active()
+            and account_id != _agents.hub_account_id()):
+        port = _agents.port_for_account(account_id)
+        if port is not None:
+            import json as _json
+            status, raw, content_type = await asyncio.to_thread(
+                _forward_to_sidecar, port, "POST", "/agent/stable-mode",
+                "", _json.dumps(body).encode("utf-8"))
+            if status < 500:
+                from starlette.responses import Response as _Response
+                return _Response(content=raw, status_code=status,
+                                 media_type=content_type)
+            agent_log(
+                f"stable mode save for {account_id}: owning agent "
+                f"answered {status}; saving to shared DB on hub")
     try:
         view = stable_mode.set_enabled(
             account_id, bool(body.get("enabled")),
@@ -5134,17 +5169,21 @@ def _db_activity(account_id: str) -> dict | None:
         if cfg.get("state") == "publishing":
             return {"state": "busy", "detail": "publishing stable post/story",
                     "accountId": account_id}
+        if cfg.get("enabled") and cfg.get("state") in ("waiting", "error") and cfg.get("lastError"):
+            return {"state": "idle", "detail": "stable mode retry scheduled",
+                    "accountId": account_id}
     except Exception:
         pass
     return None
 
 
-def _local_activity() -> dict:
+def _local_activity(include_central_accounts: bool = False) -> dict:
     a = chat.get_activity()
     account_id = (_agents.own_account_id() if _agents.is_sidecar()
                   else _agents.hub_account_id() if _agents.multi_agent_active()
                   else chat.watch_account_id())
     base = {"watching": chat.is_watching(), "accountId": account_id,
+            "watchingAccountId": account_id if chat.is_watching() else "",
             "watchingThreads": chat.watched_count(), "online": True}
     if _running_job_id is not None:
         job = db.get_job(_running_job_id) or {}
@@ -5167,10 +5206,15 @@ def _local_activity() -> dict:
         return {**base, **db_act}
     if not _agents.is_sidecar():
         for kind, run in central.view().items():
+            if not run.get("live"):
+                continue
             for entry in run.get("accounts", []):
-                if account_id and entry.get("accountId") not in (None, "", account_id):
+                if (not include_central_accounts and account_id
+                        and entry.get("accountId") not in (None, "", account_id)):
                     continue
-                if entry.get("status") in ("starting", "running", "stopping"):
+                if entry.get("status") in (
+                        "queued", "waiting", "retrying", "starting",
+                        "running", "stopping"):
                     return {**base, "state": "busy",
                             "detail": f"{kind}: {entry.get('detail') or entry['status']}",
                             "accountId": entry.get("accountId") or account_id}
@@ -5187,7 +5231,7 @@ def agent_activity_endpoint(accountId: str = ""):
     back to shared-DB job activity; never another account's state
     and never a 300s router hang."""
     account_id = (accountId or "").strip()
-    local = _local_activity()
+    local = _local_activity(include_central_accounts=not account_id)
     if _agents.is_sidecar() or not _agents.multi_agent_active():
         return {**local, "watchingAccounts":
                 [local["accountId"]] if local["watching"] and local["accountId"] else [],
@@ -5246,12 +5290,15 @@ def agent_activity_endpoint(accountId: str = ""):
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
             entries.extend(pool.map(_probe, accounts))
     unreachable = [e["accountId"] for e in entries if not e.get("online", True)]
-    watching = [e["accountId"] for e in entries if e.get("watching") and e.get("accountId")]
+    watching = [(e.get("watchingAccountId") or e["accountId"])
+                for e in entries if e.get("watching")
+                and (e.get("watchingAccountId") or e.get("accountId"))]
     busy_entries = [e for e in entries if e.get("state") == "busy"]
     busy = busy_entries[0] if busy_entries else None
     return {
         "state": "busy" if busy else "idle",
-        "detail": (busy or {}).get("detail") or "",
+        "detail": (busy or {}).get("detail") or next(
+            (e.get("detail") for e in entries if e.get("detail")), ""),
         "busyAccountId": (busy or {}).get("accountId") or "",
         "busyAccounts": [e["accountId"] for e in busy_entries if e.get("accountId")],
         "watching": bool(watching),

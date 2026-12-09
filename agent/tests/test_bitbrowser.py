@@ -14,6 +14,7 @@ import threading
 import time
 import types
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +27,7 @@ if str(AGENT_DIR) not in sys.path:
 import bitbrowser  # noqa: E402
 import browser  # noqa: E402
 import db  # noqa: E402
+import stable_mode  # noqa: E402
 from bitbrowser import (  # noqa: E402
     BACKEND_BITBROWSER,
     BACKEND_CHROMIUM,
@@ -528,6 +530,89 @@ class TestBitBrowserEndpoints:
             {"id": PROFILE_A, "name": "acc-1"},
             {"id": PROFILE_B, "name": "acc-2"},
         ]
+
+    def test_connected_check_clears_stale_stable_bitbrowser_error(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        now = datetime.now(timezone.utc)
+        bitbrowser.set_backend(BACKEND_BITBROWSER)
+        bitbrowser.set_profiles({"acc-1": PROFILE_A, "acc-2": PROFILE_B})
+        cfg = stable_mode.get_config("acc-1")
+        cfg.update({
+            "enabled": True, "topic": "stock market learning",
+            "state": "waiting", "fails": 2,
+            "nextPostAt": (now + timedelta(minutes=30)).isoformat(),
+            "nextStoryAt": (now + timedelta(days=1)).isoformat(),
+            "lastError": ("BitBrowser is not answering on "
+                          "http://127.0.0.1:54345. Is BitBrowser open?"),
+            "lastErrorAt": (now - timedelta(minutes=10)).isoformat(),
+        })
+        stable_mode.save_config("acc-1", cfg)
+        genuine = stable_mode.get_config("acc-2")
+        genuine.update({
+            "enabled": True, "topic": "stock market learning",
+            "state": "paused",
+            "lastError": "Facebook needs attention (checkpoint).",
+            "lastErrorAt": (now - timedelta(minutes=10)).isoformat(),
+        })
+        stable_mode.save_config("acc-2", genuine)
+        opener = _FakeOpener({
+            "/health": b"",
+            "/browser/list": _success({"list": [
+                {"id": PROFILE_A, "name": "acc-1"},
+                {"id": PROFILE_B, "name": "acc-2"},
+            ]}),
+        })
+        monkeypatch.setattr(
+            bitbrowser, "get_client",
+            lambda api_url=None: BitBrowserClient(opener=opener),
+        )
+        resp = TestClient(main.app).get("/agent/bitbrowser")
+        assert resp.status_code == 200
+        assert resp.json()["available"] is True
+        cleared = stable_mode.get_config("acc-1")
+        assert cleared["lastError"] == ""
+        assert cleared["lastErrorAt"] is None
+        assert cleared["state"] == "scheduled"
+        retry = datetime.fromisoformat(cleared["nextPostAt"])
+        assert now < retry <= now + timedelta(minutes=2)
+        retained = stable_mode.get_config("acc-2")
+        assert retained["lastError"] == "Facebook needs attention (checkpoint)."
+        assert retained["lastErrorAt"] is not None
+
+    def test_failed_profile_list_does_not_clear_stable_error(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        pytest.importorskip("httpx")
+        from fastapi.testclient import TestClient
+
+        import main
+
+        bitbrowser.set_backend(BACKEND_BITBROWSER)
+        bitbrowser.set_profiles({"acc-1": PROFILE_A})
+        cfg = stable_mode.get_config("acc-1")
+        cfg.update({
+            "enabled": True, "topic": "stock market learning",
+            "state": "waiting",
+            "lastError": "BitBrowser is not answering on http://127.0.0.1:54345.",
+            "lastErrorAt": datetime.now(timezone.utc).isoformat(),
+        })
+        stable_mode.save_config("acc-1", cfg)
+        opener = _FakeOpener({
+            "/health": b"",
+            "/browser/list": {"success": False, "data": None,
+                              "msg": "unauthorized"},
+        })
+        monkeypatch.setattr(
+            bitbrowser, "get_client",
+            lambda api_url=None: BitBrowserClient(opener=opener),
+        )
+        resp = TestClient(main.app).get("/agent/bitbrowser")
+        assert resp.status_code == 200
+        assert "not answering" in stable_mode.get_config("acc-1")["lastError"]
 
     def test_get_returns_list_error_when_list_fails(self, monkeypatch):
         pytest.importorskip("fastapi")

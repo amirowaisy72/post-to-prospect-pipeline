@@ -14,6 +14,7 @@ import {
   centralRunDisplayStatus,
   centralStop,
   orchestrationGet,
+  stableModeSave,
 } from "@/lib/chat-client";
 
 function run(overrides: Partial<CentralRun>): CentralRun {
@@ -40,7 +41,7 @@ const account = (status: string, detail = "", waitingFor?: string) => ({
 describe("central display status", () => {
   it("shows BitBrowser reachability waits as waiting/retrying, never failed", () => {
     expect(
-      centralAccountDisplayStatus(account("failed", "BitBrowser unreachable, will retry")),
+      centralAccountDisplayStatus(account("waiting", "BitBrowser unreachable, will retry")),
     ).toBe("retrying-bitbrowser");
     expect(centralAccountDisplayStatus(account("waiting", "", "bitbrowser"))).toBe(
       "waiting-bitbrowser",
@@ -48,8 +49,13 @@ describe("central display status", () => {
     expect(
       centralAccountDisplayStatus(account("retrying", "BitBrowser connection refused")),
     ).toBe("retrying-bitbrowser");
-    // A real failure stays a failure.
+    // A real/terminal failure stays a failure, including admin mode.
     expect(centralAccountDisplayStatus(account("failed", "Group not found"))).toBe("failed");
+    expect(
+      centralAccountDisplayStatus(
+        account("failed", "relaunch client in administrator mode", "bitbrowser-admin"),
+      ),
+    ).toBe("failed");
     expect(centralAccountDisplayStatus(account("done"))).toBe("done");
   });
 
@@ -58,7 +64,7 @@ describe("central display status", () => {
       centralRunDisplayStatus(
         run({
           accounts: [
-            account("failed", "BitBrowser unreachable, will retry"),
+            account("waiting", "BitBrowser unreachable, will retry"),
             { ...account("queued"), accountId: "acc-2" },
           ],
         }),
@@ -113,11 +119,45 @@ describe("central display status", () => {
     expect(centralCounts(stalePaused)).toMatchObject({ total: 2, done: 1, stopped: 1 });
   });
 
+  it("persisted failed-admin + stopped does not resurrect as active", () => {
+    const persisted = run({
+      live: false,
+      running: false,
+      state: "waiting",
+      mode: "natural",
+      round: 1,
+      accounts: [
+        account(
+          "failed",
+          "BitBrowser refused /browser/open: relaunch client in administrator mode",
+          "bitbrowser-admin",
+        ),
+        { ...account("stopped", "Stop timed out"), accountId: "acc-2" },
+      ],
+    });
+    expect(centralIsActive(persisted)).toBe(false);
+    expect(centralRunDisplayStatus(persisted)).toBe("stopped");
+    expect(centralCounts(persisted)).toMatchObject({
+      total: 2, done: 0, running: 0, waiting: 0, queued: 0, failed: 1, stopped: 1,
+    });
+    const orphanWaiting = run({
+      live: false,
+      running: true,
+      state: "waiting",
+      accounts: [
+        account("waiting", "BitBrowser needs administrator mode", "bitbrowser-admin"),
+        { ...account("stopped", "Stop timed out"), accountId: "acc-2" },
+      ],
+    });
+    expect(centralIsActive(orphanWaiting)).toBe(false);
+    expect(centralRunDisplayStatus(orphanWaiting)).toBe("interrupted");
+  });
+
   it("counts waiting BitBrowser accounts as waiting, not failed", () => {
     const counts = centralCounts(
       run({
         accounts: [
-          account("failed", "BitBrowser unreachable, will retry"),
+          account("waiting", "BitBrowser unreachable, will retry"),
           { ...account("queued"), accountId: "acc-2" },
           { ...account("done"), accountId: "acc-3" },
         ],
@@ -164,5 +204,34 @@ describe("central control client", () => {
       ["http://127.0.0.1:8001/agent/central/resume-all", "POST"],
       ["http://127.0.0.1:8001/agent/central/stop-all", "POST"],
     ]);
+  });
+});
+
+
+describe("stable mode save retry", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("retries the exact manual schedule once after a dropped response", async () => {
+    let calls = 0;
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      bodies.push(String(init?.body ?? ""));
+      if (calls === 1) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({
+        accountId: "acc-2", enabled: true, topic: "stocks", state: "scheduled",
+        nextPostAt: "2026-12-08T21:14:00.000Z", nextStoryAt: null,
+        manualPost: true, manualStory: false,
+        nextDueAt: "2026-12-08T21:14:00.000Z", pausedUntil: null,
+        lastError: "", lastPostAt: null, lastStoryAt: null, fails: 0,
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    const r = await stableModeSave("http://127.0.0.1:8001", {
+      accountId: "acc-2", enabled: true, topic: "stocks",
+      nextPostAt: "2026-12-08T21:14:00.000Z", nextStoryAt: "",
+    });
+    expect(r.ok).toBe(true);
+    expect(calls).toBe(2);
+    expect(bodies[0]).toBe(bodies[1]);
+    if (r.ok) expect(r.value.nextDueAt).toBe("2026-12-08T21:14:00.000Z");
   });
 });
