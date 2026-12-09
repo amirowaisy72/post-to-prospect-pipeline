@@ -1,6 +1,6 @@
 """Central all-account activity runner (Working as all).
 
-The hub owns one latest run per kind (sourcing, scraping, hunting).
+The hub owns one latest run per kind (sourcing, scraping, members, hunting).
 Sidecar-owned work starts in parallel (staggered); work that must
 run in the hub process is queued sequentially. Hunting is always
 sequential because the analysis engine/model is process-global.
@@ -215,11 +215,11 @@ def view() -> dict:
             entry.setdefault("postsScraped", 0)
             entry.setdefault("postsTarget", None)
             entry.setdefault("peopleChecked", int(entry.get("checked") or 0)
-                             if run.get("kind") == "hunting" else 0)
+                             if run.get("kind") in ("hunting", "members") else 0)
             entry.setdefault("peopleTotal", entry.get("target")
-                             if run.get("kind") == "hunting" else None)
+                             if run.get("kind") in ("hunting", "members") else None)
             entry.setdefault("matchesFound", int(entry.get("found") or 0)
-                             if run.get("kind") == "hunting" else 0)
+                             if run.get("kind") in ("hunting", "members") else 0)
             entry.setdefault("matchesTarget", None)
             # Never show stale queued wording for work already running
             # or waiting on the sequential hunting model.
@@ -366,7 +366,8 @@ def note(kind: str, account_id: str, status: str | None = None,
          people_checked: int | None = None,
          people_total: int | None = None,
          matches_found: int | None = None,
-         matches_target: int | None = None) -> None:
+         matches_target: int | None = None,
+         job_id: str | None = None) -> None:
     """Public status/progress update (waiters / preflight in main.py)."""
     fields = {}
     if status:
@@ -400,6 +401,8 @@ def note(kind: str, account_id: str, status: str | None = None,
         fields["found"] = fields["matchesFound"]
     if matches_target is not None:
         fields["matchesTarget"] = max(0, int(matches_target or 0)) or None
+    if job_id is not None:
+        fields["jobId"] = job_id or None
     if fields:
         _set(kind, account_id, run_id, **fields)
 
@@ -579,6 +582,19 @@ class _Control:
              sources_total=sources_total,
              posts_scraped=posts_scraped,
              posts_target=posts_target)
+
+    def note_members_progress(
+            self, *, sources_checked: int, sources_total: int | None,
+            people_checked: int, people_total: int | None,
+            matches_found: int, phase: str | None = None,
+            job_id: str | None = None) -> None:
+        note(self.kind, self.account_id, run_id=self.run_id,
+             checked=people_checked, found=matches_found,
+             target=people_total, phase=phase,
+             sources_checked=sources_checked,
+             sources_total=sources_total,
+             people_checked=people_checked, people_total=people_total,
+             matches_found=matches_found, job_id=job_id)
 
     def note_hunting_progress(
             self, *, people_checked: int, people_total: int | None,

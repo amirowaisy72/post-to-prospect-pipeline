@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/react-router";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createDefaultSettings, createSeedState } from "@/lib/seed";
@@ -103,6 +103,17 @@ function fetchMock(opts?: {
     if (path.endsWith("/chat/friend-settings")) {
       return jsonResponse({ send: true, accept: false });
     }
+    if (path.includes("/analysis/unchecked")) {
+      const accountId = new URL(path, "http://agent").searchParams.get("accountId");
+      return jsonResponse({
+        sources: accountId === "acc-1"
+          ? { s1: { people: 15, unchecked: 4 }, s2: { people: 5, unchecked: 1 } }
+          : { s3: { people: 9, unchecked: 9 } },
+      });
+    }
+    if (path.includes("/members/settings")) {
+      return jsonResponse({ dailyCap: 30, usedToday: 0 });
+    }
     if (path.endsWith("/telegram/config")) {
       return jsonResponse({ hasToken: true, tokenMasked: "…1234", chatId: "-1001", enabled: true });
     }
@@ -110,7 +121,7 @@ function fetchMock(opts?: {
     if (/\/agent\/central\/(pause|resume|stop)-all$/.test(path) && method === "POST") {
       return jsonResponse(centralState);
     }
-    const control = path.match(/\/agent\/central\/(sourcing|scraping|hunting)\/(pause|resume|stop|restart)$/);
+    const control = path.match(/\/agent\/central\/(sourcing|scraping|members|hunting)\/(pause|resume|stop|restart)$/);
     if (control && method === "POST") {
       const run = opts?.controlRuns?.[control[2]!];
       if (!run) return jsonResponse({ detail: "not found" }, 404);
@@ -184,28 +195,44 @@ describe("Working as all dashboard", () => {
     expect(
       screen.getByText("Telegram report (all accounts): On, configured."),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Category / topic")).toBeInTheDocument();
-    expect(screen.getByLabelText("Country (optional)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Data sourcing" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Scraping" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Scan members" })).toBeInTheDocument();
+    expect(await screen.findByText(/20 sourced people · 15 AI checked · 5 new/)).toBeInTheDocument();
+    expect(await screen.findByText(/9 sourced people · 0 AI checked · 9 new/)).toBeInTheDocument();
     expect(screen.getByLabelText("Posts per source")).toBeInTheDocument();
     expect(screen.getByLabelText("Who are you looking for?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Data sourcing" }));
+    expect(await screen.findByLabelText("Category / topic")).toBeInTheDocument();
+    expect(screen.getByLabelText("Country (optional)")).toBeInTheDocument();
     const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "{}") as AppState;
     expect(saved.activeAccountId).toBe("acc-1");
     expect(saved.workingAsAll).toBe(true);
   });
 
-  it("starts central sourcing, scraping and hunting for all active accounts", async () => {
+  it("starts Data sourcing modal, Scraping, Scan members and hunting for all active accounts", async () => {
     const fetch = fetchMock();
     vi.stubGlobal("fetch", fetch);
     await renderAt("/all-accounts");
 
+    fireEvent.click(await screen.findByRole("button", { name: "Data sourcing" }));
     fireEvent.change(await screen.findByLabelText("Category / topic"), {
       target: { value: "stock market Pakistan" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Start sourcing for all accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start search" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Start scraping for all accounts" })).not.toBeDisabled(),
+      expect(screen.getByRole("button", { name: "Scraping" })).not.toBeDisabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Start scraping for all accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Scraping" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Scan members" })).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Scan members" }));
+    const scanDialog = await screen.findByRole("dialog");
+    fireEvent.change(within(scanDialog).getByLabelText("Who are you looking for?"), {
+      target: { value: "People interested stock market" },
+    });
+    fireEvent.click(within(scanDialog).getByRole("button", { name: "Start reading members" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Start hunting for all accounts" })).not.toBeDisabled(),
     );
@@ -221,23 +248,32 @@ describe("Working as all dashboard", () => {
       expect(centralCalls.map(([url]) => String(url).split("/").pop())).toEqual([
         "sourcing",
         "scraping",
+        "members",
         "hunting",
       ]);
       for (const [, init] of centralCalls) {
         const body = JSON.parse(String((init as RequestInit).body));
         expect(body.accountIds).toEqual(["acc-1", "acc-2"]);
-        // Natural rotation actually requested for sourcing,
-        // scraping and hunting, paced (no tight loop).
-        expect(body.mode).toBe("natural");
-        expect(body.natural).toBe(true);
-        expect(body.continuous).toBe(true);
-        expect(body.intervalSeconds).toBeGreaterThanOrEqual(1800);
-        expect(body.dailyCap).toBe(6);
       }
-      const sourcingBody = JSON.parse(String((centralCalls[0]![1] as RequestInit).body));
-      expect(sourcingBody.keyword).toBe("stock market Pakistan");
-      expect(sourcingBody.type).toBe("group");
-      expect(sourcingBody.maxNew).toBe(5);
+      const bodies = centralCalls.map(([, init]) =>
+        JSON.parse(String((init as RequestInit).body)));
+      for (const body of bodies.slice(0, 3)) {
+        expect(body.mode).toBe("once");
+        expect(body.natural).toBe(false);
+        expect(body.continuous).toBe(false);
+        expect(body.rounds).toBe(1);
+        expect(body.dailyCap).toBe(0);
+      }
+      expect(bodies[3].mode).toBe("natural");
+      expect(bodies[3].natural).toBe(true);
+      expect(bodies[3].continuous).toBe(true);
+      expect(bodies[3].dailyCap).toBe(6);
+      expect(bodies[0].keyword).toBe("stock market Pakistan");
+      expect(bodies[0].type).toBe("group");
+      expect(bodies[0].maxNew).toBe(5);
+      expect(bodies[1].allSources).toBe(true);
+      expect(bodies[2].query).toBe("People interested stock market");
+      expect(bodies[2].limit).toBe(15);
     });
   });
 
@@ -465,6 +501,36 @@ describe("Working as all dashboard", () => {
     expect(screen.getAllByText(/0\/\? people checked · 0 matches/).length).toBeGreaterThan(0);
     expect(screen.getByText("waiting for current analysis")).toBeInTheDocument();
     expect(screen.queryByText("queued")).not.toBeInTheDocument();
+  });
+
+  it("shows Scan members collective and per-account progress at the top", async () => {
+    const run = {
+      id: "run-members", kind: "members", running: true, live: true,
+      startedAt: "2026-12-10T01:31:00+05:00", finishedAt: null,
+      progress: {
+        sourcesChecked: 3, sourcesTotal: 7, peopleChecked: 45,
+        peopleTotal: 105, matchesFound: 4,
+      },
+      accounts: [
+        {
+          accountId: "acc-1", status: "running", detail: "Running.",
+          phase: "scanning members", sourcesChecked: 2, sourcesTotal: 4,
+          peopleChecked: 30, peopleTotal: 60, matchesFound: 3,
+        },
+        {
+          accountId: "acc-2", status: "running", detail: "Running.",
+          phase: "scanning members", sourcesChecked: 1, sourcesTotal: 3,
+          peopleChecked: 15, peopleTotal: 45, matchesFound: 1,
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", fetchMock({ central: { members: run } }));
+    await renderAt("/all-accounts");
+    const strip = await screen.findByTestId("central-top-progress");
+    expect(strip).toHaveTextContent("Scanning members");
+    expect(strip).toHaveTextContent("3/7 groups scanned · 45 people read · 4 matches");
+    expect(strip).toHaveTextContent("BT1 · Jerrell Corkery: 2/4 groups scanned · 30 people read · 3 matches");
+    expect(strip).toHaveTextContent("BT2 · Second Person: 1/3 groups scanned · 15 people read · 1 matches");
   });
 
   it("shows daily unique post/story and outreach status per account when reported", async () => {
