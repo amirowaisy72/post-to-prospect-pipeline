@@ -24,7 +24,7 @@ const lead = (i: number, over: Partial<Lead> = {}): Lead => ({
   quoteWhere: "comment",
   firstMessage: `Hi Person ${i}! I read your comment.`,
   firstMessageState: "ready",
-  firstMessageVersion: "fm6",
+  firstMessageVersion: "fm7",
   ...over,
 });
 
@@ -154,7 +154,7 @@ describe("Leads page", () => {
         if (String(url).endsWith("/chat/first-message")) {
           const body = JSON.parse(String(init?.body)) as { name: string };
           asked.push(body.name);
-          return json({ text: `Fresh opener for ${body.name}`, language: "english", source: "ai", error: "", promptVersion: "fm6" });
+          return json({ text: `Fresh opener for ${body.name}`, language: "english", source: "ai", error: "", promptVersion: "fm7" });
         }
         return base(url, init);
       }),
@@ -165,7 +165,7 @@ describe("Leads page", () => {
         seedState("2020-01-01", [
           lead(1, { firstMessage: "Wondering what you think are some common reasons and tips?", firstMessageVersion: "fm1" }),
           lead(2, { firstMessage: "My own words, hand written", firstMessageVersion: "fm1", firstMessageEdited: true }),
-          lead(3, { firstMessage: "Hi Person 3, I can help. What do you need?", firstMessageVersion: "fm6" }),
+          lead(3, { firstMessage: "Hi Person 3, I can help. What do you need?", firstMessageVersion: "fm7" }),
         ]),
       ),
     );

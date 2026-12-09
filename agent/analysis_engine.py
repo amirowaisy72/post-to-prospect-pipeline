@@ -451,6 +451,33 @@ def build_people(db, source_ids, own_name=""):
                     },
                 )
 
+        # Likers/reactors of scraped posts: no words of their own, the
+        # reaction to that post is the interest signal (kind "reaction",
+        # text = the post they reacted to, never claimed as their words).
+        try:
+            reactor_rows = conn.execute(
+                "SELECT r.id, r.post_id, r.profile_url, r.name FROM post_reactors r "
+                f"JOIN posts p ON p.id = r.post_id WHERE p.source_id IN ({q})",
+                source_ids,
+            ).fetchall()
+        except Exception:  # pre-reactors database
+            reactor_rows = []
+        for r in reactor_rows:
+            stats["reactors"] = stats.get("reactors", 0) + 1
+            post = by_id.get(r["post_id"]) or {}
+            add(
+                r["profile_url"],
+                r["name"],
+                {
+                    "kind": "reaction",
+                    "text": post.get("text") or "",
+                    "time": post.get("collected_at"),
+                    "post_id": r["post_id"],
+                    "parent": "",
+                    "permalink": post.get("post_url") or "",
+                },
+            )
+
         # People read from a group's member list (Data Sourcing "People"): their public profile
         # text is their OWN writing, so it counts like their own post.
         for m in conn.execute(
@@ -511,12 +538,16 @@ def dossier(p, limit: int, per_item: int = 300, context: bool = True) -> str:
     items = sorted(p["items"], key=lambda i: 0 if i["kind"] == "post" else 1)
     own, ctx, used = [], [], 0
     for n, it in enumerate(items, 1):
-        line = f"{n}. [their own {it['kind']}] {_clip(it['text'], per_item)}"
+        if it["kind"] == "reaction":
+            line = (f"{n}. [they reacted to a post about this - interest signal only, "
+                    f"NOT their words] {_clip(it['text'], per_item)}")
+        else:
+            line = f"{n}. [their own {it['kind']}] {_clip(it['text'], per_item)}"
         if used + len(line) > limit and own:
             break
         own.append(line)
         used += len(line)
-        if not context or it["kind"] == "post":
+        if not context or it["kind"] in ("post", "reaction"):
             continue
         post = p["posts_by_id"].get(it["post_id"]) or {}
         if post.get("text"):
@@ -964,7 +995,8 @@ def _build_verdict(p, where, quote, who, solves, need, category, quote_ok, note=
         "pv": PROMPT_VERSION,
         "evidence": "explicit" if (quote_ok and asks) else ("implied" if quote_ok else "none"),
         "promo": who == "provider",
-        "role": "poster" if where["kind"] == "post" else "commenter",
+        "role": ("poster" if where["kind"] == "post"
+                 else "reactor" if where["kind"] == "reaction" else "commenter"),
         "reason": _clip(reason, 300),
         "quote": quote,
         "where": where["kind"],
@@ -988,12 +1020,51 @@ def _build_verdict(p, where, quote, who, solves, need, category, quote_ok, note=
     }
 
 
+def is_reactor_only(p) -> bool:
+    items = p.get("items") or []
+    return bool(items) and all(i.get("kind") == "reaction" for i in items)
+
+
+def reactor_verdict(p, relevant: bool = True):
+    """Shortlist verdict for a liker/reactor: interest signal only.
+
+    ``relevant`` is the caller's relevance gate (the reacted-to post
+    matched the hunting criteria by meaning/keywords). A relevant
+    reactor is a lower-scored match the owner reviews like any other;
+    never presented as having written or asked anything."""
+    where = max(p["items"], key=lambda i: len(i["text"]))
+    excerpt = _clip(re.sub(r"\s+", " ", where["text"] or "").strip(), 180)
+    v = _build_verdict(
+        p, where, f"Reacted to a post: {excerpt}", "reactor",
+        "partly" if relevant else "no", "", "other", False,
+        note=("Liked/reacted to a relevant post - interest signal only, "
+              "no words of their own" if relevant else
+              "Liked/reacted to a post that does not match the search"),
+    )
+    v.update({
+        "score": 50 if relevant else 10,
+        "match": bool(relevant),
+        "candidate": False,
+        "evidence": "reaction" if relevant else "none",
+        "fit": "maybe" if relevant else "no",
+        "relevant": bool(relevant),
+        "wants_to_buy": False,
+        "wants_query_thing": bool(relevant),
+        "byRule": True,
+    })
+    return v
+
+
 def rule_verdict(p):
-    """Verdict for a person the cheap rules already rule out (no AI call), or None."""
-    role = roles.person_role(p["items"])
+    """Verdict for a person the cheap rules already rule out (no AI call), or None.
+    Reaction items are not the person's words and never rule them in/out."""
+    own = [i for i in p["items"] if i.get("kind") != "reaction"]
+    if not own:
+        return None
+    role = roles.person_role(own)
     if role not in roles.BLOCKED:
         return None
-    where = max(p["items"], key=lambda i: len(i["text"]))
+    where = max(own, key=lambda i: len(i["text"]))
     v = _build_verdict(
         p, where, own_substring(where["text"]), role, "no", "", "other", False,
         note=f"{'Promoter / seller' if role == 'provider' else 'Helper' if role == 'helper' else 'No need'}: {roles.BLOCK_REASON[role]}",
@@ -1018,7 +1089,8 @@ def _verdict(text, p, training=None):
     model_quote = _clip(str(d.get("quote") or ""), 220)
 
     # evidence may only come from a text of THIS person that can show their own need
-    usable = [i for i in p["items"] if roles.may_be_need(roles.text_role(i["text"], i["kind"]))]
+    usable = [i for i in p["items"] if i.get("kind") != "reaction"
+              and roles.may_be_need(roles.text_role(i["text"], i["kind"]))]
     pool = usable or p["items"]
     where, share = _find_quote(model_quote, pool)
     quote_ok = bool(usable) and where is not None and share >= QUOTE_MIN
@@ -1026,7 +1098,8 @@ def _verdict(text, p, training=None):
     if not quote_ok:
         other, other_share = _find_quote(model_quote, p["items"])
         _, ctx_share = _find_quote(model_quote, _context_texts(p))
-        asking = [i for i in p["items"] if roles.text_role(i["text"], i["kind"]) == "ask"]
+        asking = [i for i in p["items"] if i.get("kind") != "reaction"
+                  and roles.text_role(i["text"], i["kind"]) == "ask"]
         if other is not None and other_share >= QUOTE_MIN:
             where = other
             note = "Rejected: the quote is from a text that promotes or advises, not from their own need"
@@ -1039,7 +1112,8 @@ def _verdict(text, p, training=None):
         else:
             where = None
     if where is None:
-        where = (usable or [max(p["items"], key=lambda i: len(i["text"]))])[0]
+        own_items = [i for i in p["items"] if i.get("kind") != "reaction"] or p["items"]
+        where = (usable or [max(own_items, key=lambda i: len(i["text"]))])[0]
         model_quote = ""
     quote = own_substring(where["text"], model_quote)
     cats = (training or {}).get("categories") or []
@@ -1065,6 +1139,8 @@ def _as_seeker(p, v):
 def judge_person(cfg, vcfg, criteria, p, training=None):
     """The whole two-stage decision for ONE person -> (verdict, error). Used by the audit
     and the gold tools; a run does the same steps in batches. ``vcfg`` None = no strong model."""
+    if is_reactor_only(p):
+        return reactor_verdict(p), ""
     v = rule_verdict(p)
     if v is not None:
         return v, ""
@@ -1334,6 +1410,8 @@ def _worker(db, run_id, params):
         "candidates": 0,
         "toCheck": 0,
         "checked": 0,
+        "peopleChecked": 0,
+        "peopleTotal": 0,
         "unrelated": 0,
         "judged": 0,
         "matches": 0,
@@ -1386,6 +1464,16 @@ def _worker(db, run_id, params):
             if msg:
                 prog["message"] = msg
             prog["matches"] = len(matches)
+            # People accounted for, not only people AI-judged in this
+            # run: Round 2 reuses saved verdicts and filters trivial /
+            # rule / unrelated people without an AI call. Counting only
+            # prog["checked"] made a completed round read Done 0/5.
+            total_people = int(prog.get("candidates") or prog.get("people") or 0)
+            accounted = sum(int(prog.get(k) or 0) for k in (
+                "trivial", "reused", "prefiltered", "unrelated", "checked"))
+            prog["peopleTotal"] = total_people
+            prog["peopleChecked"] = (
+                min(total_people, accounted) if total_people else accounted)
             _save_run(
                 db,
                 run_id,
@@ -1564,6 +1652,22 @@ def _worker(db, run_id, params):
                 break
             p = todo[key]
             t1 = time.time()
+            if is_reactor_only(p):
+                # No words to judge: shortlist only when the post they
+                # reacted to is relevant to the criteria (meaning rank
+                # or keyword hit), capped by the normal target/stop rules.
+                relevant = rel >= 0.30 or kw.get(key, 0.0) >= 0.25
+                v = reactor_verdict(p, relevant)
+                v["relevance"] = round(rel, 3)
+                v["at"] = _iso()
+                prog["checked"] += 1
+                upsert(p, s2=v)
+                if v["match"]:
+                    add_match(p, v)
+                else:
+                    matches.pop(key, None)
+                push(f"AI check: {prog['checked']} / {prog['toCheck']} · matches {len(matches)}")
+                continue
             v, err = _judge(cfg, criteria, p, training, examples)
             print(
                 f"analysis: judged {p['name'][:30]} rel={rel:.2f} in {time.time() - t1:.0f}s err={err[:80]}",
@@ -1605,6 +1709,16 @@ def _worker(db, run_id, params):
             status, error = "failed", ctl["failed"]
         elif st["stop"]:
             status = "stopped"
+        push()
+        total_people = int(prog.get("peopleTotal") or 0)
+        accounted = int(prog.get("peopleChecked") or 0)
+        if (status == "done" and not st["finish"] and total_people
+                and accounted < total_people):
+            # Never report Done while people remain unaccounted for.
+            status = "failed"
+            error = (
+                f"Hunting ended before checking everyone "
+                f"({accounted}/{total_people} people checked)")
         n = len(matches)
         if status == "done" and st["finish"]:
             prog["partial"] = True
@@ -1612,6 +1726,24 @@ def _worker(db, run_id, params):
                 f"Target reached: {n} matching people found. The rest were not checked - "
                 "you can Resume to check the rest too."
             )
+        elif status == "done" and total_people == 0:
+            prog["message"] = (
+                "Complete: no people to check in the scraped data. "
+                f"{n} matching people found.")
+        elif status == "done" and int(prog.get("checked") or 0) == 0:
+            reasons = []
+            if prog.get("reused"):
+                reasons.append(f"{prog['reused']} already checked")
+            if prog.get("trivial"):
+                reasons.append(f"{prog['trivial']} with too little text")
+            if prog.get("prefiltered"):
+                reasons.append(f"{prog['prefiltered']} skipped by rules")
+            if prog.get("unrelated"):
+                reasons.append(f"{prog['unrelated']} unrelated")
+            prog["message"] = (
+                f"Complete: {accounted}/{total_people} people checked "
+                f"({', '.join(reasons) or 'no new people to check'}). "
+                f"{n} matching people found.")
         else:
             prog["message"] = {
                 "done": f"Complete: {n} matching people found.",

@@ -338,7 +338,7 @@ function RowActions({
   const [joinBusy, setJoinBusy] = useState(false);
   const [answersOpen, setAnswersOpen] = useState(false);
   const [answers, setAnswers] = useState<string[]>([]);
-  const isPage = source.type === "page";
+  const isPage = source.type !== "group";
   // Joined / Not joined does not matter for Scrap or Sync All; a Join / Follow button
   // shows only while the source is not joined yet.
   // The Join / Follow button stays while the source is Not joined or the request is only "sent"
@@ -497,7 +497,7 @@ function RowActions({
 /** Set the status by hand when the agent cannot read it (it never overrides what you set until it reads the page again). */
 function StatusPicker({ source, onChanged }: { source: AgentSource; onChanged: () => void }) {
   const { state } = useStore();
-  const isPage = source.type === "page";
+  const isPage = source.type !== "group";
   const value = source.status === "questions" ? "not-joined" : source.status;
   const change = async (next: "not-joined" | "requested" | "joined" | "following") => {
     const r = await setSourceStatus(state.settings.agentUrl, source.id, next);
@@ -751,7 +751,7 @@ function AddSourceDialog({
   const [acceptQuiet, setAcceptQuiet] = useState(false);
   const [membersQuery, setMembersQuery] = useState("");
   const [qty, setQty] = useState("5");
-  const [kind, setKind] = useState<"group" | "page" | "both">("group");
+  const [kind, setKind] = useState<"group" | "page" | "profile" | "both" | "all">("group");
   const [join, setJoin] = useState(true);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -825,7 +825,7 @@ function AddSourceDialog({
         <DialogHeader>
           <DialogTitle>{tr("Add source")}</DialogTitle>
           <DialogDescription>
-            {tr("Let the agent find them, or add your own group/page.")}
+            {tr("Let the agent find them, or add your own group/page/profile.")}
           </DialogDescription>
         </DialogHeader>
         <Tabs value={mode} onValueChange={(v) => setMode(v as Mode)}>
@@ -854,10 +854,10 @@ function AddSourceDialog({
             <div className="space-y-1.5">
               <Label>{tr("What to look for")}</Label>
               <div className="flex flex-wrap gap-4 text-sm">
-                {(["group", "page", "both"] as const).map((k) => (
+                {(["group", "page", "profile", "both", "all"] as const).map((k) => (
                   <label key={k} className="flex items-center gap-1.5">
                     <input type="radio" name="src-kind" checked={kind === k} onChange={() => setKind(k)} />
-                    {k === "group" ? "Groups" : k === "page" ? "Pages" : "Both"}
+                    {k === "group" ? "Groups" : k === "page" ? "Pages" : k === "profile" ? "Profiles" : k === "both" ? "Groups + Pages" : "All"}
                   </label>
                 ))}
               </div>
@@ -867,7 +867,7 @@ function AddSourceDialog({
               <div className="space-y-1 text-sm">
                 <label className="flex items-center gap-1.5">
                   <input type="radio" name="src-join" checked={join} onChange={() => setJoin(true)} />
-                  {tr("Join groups / follow pages (and save in records)")}
+                  {tr("Join groups / follow pages and profiles (and save in records)")}
                 </label>
                 <label className="flex items-center gap-1.5">
                   <input type="radio" name="src-join" checked={!join} onChange={() => setJoin(false)} />

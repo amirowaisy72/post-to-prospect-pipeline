@@ -30,7 +30,7 @@ export interface ChatStartInput {
   messageId: string;
   profileUrl: string;
   profileName: string;
-  sourceType: "comment" | "post";
+  sourceType: "comment" | "post" | "reaction";
   sourceText: string;
   firstMessage: string;
   /** Who wrote it ("ai" with its prompt version, or "hand") and the text shown to you. */
@@ -60,7 +60,7 @@ export interface ChatWatchThread {
   threadId: string;
   profileUrl: string;
   profileName: string;
-  sourceType: "comment" | "post";
+  sourceType: "comment" | "post" | "reaction";
   sourceText: string;
   /** Your instructions for this chat. */
   topic?: string;
@@ -164,7 +164,7 @@ export async function chatStartBatch(
 
 export interface FirstMessageInput {
   name: string;
-  where: "post" | "comment";
+  where: "post" | "comment" | "reaction";
   quote: string;
   postText?: string;
   /** Instructions that apply to this lead (own or default): the opener should fit them. */
@@ -580,7 +580,7 @@ export interface CommentStartItem {
   profileName: string;
   commentUrl: string;
   postUrl: string;
-  sourceType: "comment" | "post";
+  sourceType: "comment" | "post" | "reaction";
   sourceText: string;
   topic?: string;
   endGoal?: string;

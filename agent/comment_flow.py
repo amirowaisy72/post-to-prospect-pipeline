@@ -141,8 +141,15 @@ def build_comment_prompt(
         lines.append("Never write any link, phone number, WhatsApp or other contact detail in the comment.")
     if (end_goal or "").strip():
         lines.append(f"Goal: {end_goal.strip()[:300]}")
-    who = "their own post" if is_post_author else "their comment"
-    lines.append(f"{profile_name} wrote ({who}): “{(their_text or '').strip()[:400]}”")
+    if isinstance(is_post_author, str) and is_post_author.strip().lower() in ("reaction", "liker", "reactor"):
+        lines.append(
+            f"{profile_name} reacted to (liked) a post about: “{(their_text or '').strip()[:400]}”. "
+            "They wrote nothing themselves: never claim they wrote or asked anything. "
+            "Comment helpfully on that post's topic and invite them to message me in Inbox if it interests them."
+        )
+    else:
+        who = "their own post" if is_post_author else "their comment"
+        lines.append(f"{profile_name} wrote ({who}): “{(their_text or '').strip()[:400]}”")
     if previous:
         lines.append("Earlier comments (do NOT repeat their wording):")
         lines += [f"- {p[:160]}" for p in previous[-5:]]
@@ -182,7 +189,8 @@ def draft_comment(action: dict, followup: bool = False, model="", ollama_url="",
     """(text, error). Up to 3 tries; every try is checked by acceptable_comment."""
     generate = generate or local_llm.generate
     previous = _previous_texts(action["thread_id"])
-    is_author = (action.get("source_type") or "comment") == "post"
+    _st = (action.get("source_type") or "comment").strip().lower()
+    is_author = _st if _st in ("reaction", "liker", "reactor") else _st == "post"
     last_reason = ""
     for i in range(len(_ANGLES)):
         prompt = build_comment_prompt(
@@ -232,8 +240,12 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
             if rec.get("opt_out") or rec.get("stage") in ("opted_out", "blocked", "unavailable", "duplicate"):
                 rejected.append({"threadId": tid, "reason": f"no contact: {rec.get('stage')}"})
                 continue
-            if rec.get("strategy") != "comment":
-                rejected.append({"threadId": tid, "reason": "AI contact strategy is not comment for this client"})
+            route, route_why = outreach_orchestrator.route_for(rec)
+            started_comment = (rec.get("strategy") == "comment"
+                               and rec.get("contact_state") in ("started", "sent"))
+            if route != "comment" and not started_comment:
+                rejected.append({"threadId": tid, "reason": route_why or
+                                 "contact route is not comment for this client"})
                 continue
             # contact_state "started" is dispatch() marking this very enqueue;
             # duplicate queueing is stopped by the existing-action check below.
@@ -346,6 +358,11 @@ def _outreach_gate(thread_id: str) -> str:
     except Exception:  # noqa: BLE001
         return ""
     if step["action"] == "comment":
+        return ""
+    # Route is comment (pending friend) but strategy bookkeeping has
+    # not run yet: an already-approved comment may post.
+    route, _why = outreach_orchestrator.route_for(rec)
+    if route == "comment" and not rec.get("opt_out"):
         return ""
     # contact_state 'started' is our own dispatch marking this very comment
     if rec.get("strategy") == "comment" and rec.get("contact_state") in ("started", "sent") \

@@ -37,7 +37,7 @@ def classify_membership(texts, kind: str = "group") -> str:
     Group: "Joined" / "Join group" / "Cancel request". Page: "Following" / "Follow"."""
     low = [" ".join(str(t or "").lower().split()) for t in (texts or [])]
     low = [t for t in low if t]
-    if kind == "page":
+    if kind in ("page", "profile"):
         if any(t.startswith("following") or t == "liked" for t in low):
             return "following"
         if any(t == "follow" or t.startswith("follow ") or t == "like" for t in low):

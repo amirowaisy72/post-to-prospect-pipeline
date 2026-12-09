@@ -34,7 +34,7 @@ export function toLead(m: AnalysisMatch, accountId: string, query = ""): Lead {
     sourcePostTitle: m.postTitle,
     accountId,
     status: "new",
-    quoteWhere: m.where === "post" ? "post" : "comment",
+    quoteWhere: m.where === "post" ? "post" : m.where === "reaction" ? "reaction" : "comment",
     contextText: (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
     firstMessageState: "pending",
     ...(query ? { query } : {}),

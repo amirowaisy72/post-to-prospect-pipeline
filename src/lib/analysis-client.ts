@@ -66,10 +66,10 @@ export interface AnalysisMatch {
   score: number;
   bonus: number;
   combined: number;
-  role: "poster" | "commenter";
+  role: "poster" | "commenter" | "reactor";
   reason: string;
   quote: string;
-  where: "post" | "comment" | "reply";
+  where: "post" | "comment" | "reply" | "reaction";
   postId: string;
   postUrl: string;
   postTitle: string;

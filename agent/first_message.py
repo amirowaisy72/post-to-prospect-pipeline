@@ -28,7 +28,7 @@ import safety
 
 # Bump when the prompt / validation changes: the app regenerates older,
 # not hand-edited opening messages just before a chat starts.
-PROMPT_VERSION = "fm6"
+PROMPT_VERSION = "fm7"
 
 _SCRIPT_LIMIT = 1500
 
@@ -44,7 +44,12 @@ def _first_name(name: str) -> str:
 
 
 def _kind_word(where: str) -> str:
-    return "post" if (where or "").lower() == "post" else "comment"
+    w = (where or "").lower()
+    return w if w in ("post", "reaction", "liker", "reactor") else "comment"
+
+
+def _is_reaction(where: str) -> bool:
+    return (where or "").lower() in ("reaction", "liker", "reactor")
 
 
 def _trim(text: str, limit: int) -> str:
@@ -93,6 +98,19 @@ def build_prompt(
         lines.append("Do not put their sentence in quotation marks: say the need briefly in your own words.")
     # the post they answered is someone else's text: it is never shown to the writer
     # (that is how a first message once claimed something the person never wrote)
+    if _is_reaction(where):
+        # A liker/reactor wrote nothing: the quote is the post they reacted
+        # to. Situational opener about that topic, no invented need/words.
+        lines = [
+            "You are a helpful expert writing the FIRST Messenger message to a person who "
+            "REACTED TO (liked) a post on a topic. Output the message text only.",
+            safety.language_rule(lang),
+            f"Person's first name: {_first_name(name) or 'unknown'}",
+            f"THE POST THEY REACTED TO (written by someone else): “{_trim(quote, 280)}”",
+            "They wrote nothing and asked for nothing. Never claim they wrote, commented, "
+            "asked or need anything. Say you noticed they reacted to a post about the topic, "
+            "offer help with that topic, and ask ONE small question about their interest in it.",
+        ]
     tone = (script.get("tone") or "").strip()
     if tone:
         lines.append(f"Tone: {_trim(tone, 80)}")
@@ -111,6 +129,19 @@ def build_prompt(
         lines.append(
             f"End goal of the whole chat (keep it in mind, do NOT push it in the first message): {_trim(end_goal, 200)}."
         )
+    if _is_reaction(where):
+        lines += [
+            "",
+            "Default format (unless the script above says otherwise), 3 short sentences:",
+            "1) Greet them by name and say you saw they reacted to a post about the topic, in a few plain words.",
+            "2) OFFER HELP: say you can help with that topic.",
+            "3) Ask ONE small question about THEIR interest or situation with that topic.",
+            "You are the one who helps. NEVER ask them for advice, tips, ideas, opinions or what they think. "
+            "No links, no emojis, no long dashes. Never describe or guess their feelings.",
+            "",
+            safety.SAFETY_RULES,
+        ]
+        return "\n".join(lines)
     lines += [
         "",
         "Default format (unless the script above says otherwise), 3 short sentences:",
@@ -217,7 +248,11 @@ def pastes_foreign(message: str, quote: str) -> bool:
 
 
 def wrong_kind(text: str, where: str) -> bool:
-    """Calls their post a comment, or the other way round: a false claim."""
+    """Calls their post a comment, or the other way round: a false claim.
+    A reactor wrote neither: "your post/comment" is always false for them."""
+    if _is_reaction(where):
+        return bool(re.search(r"(?i)\byour\s+(recent\s+)?(post|comment)\b"
+                              r"|\byou\s+(wrote|commented|asked)\b", text or ""))
     other = "comment" if _kind_word(where) == "post" else "post"
     return bool(re.search(rf"(?i)\byour\s+(recent\s+)?{other}\b", text or ""))
 
@@ -272,7 +307,8 @@ def generate(
     """{'text', 'language', 'source': 'ai' | 'none', 'error', 'promptVersion', 'noNeed'?,
     'failed'?}. Never raises. Local model only. 'none' = there is NO message."""
     lang = detect_language(quote)
-    if not roles.states_need(quote, "post" if (where or "").lower() == "post" else "comment"):
+    if not _is_reaction(where) and not roles.states_need(
+            quote, "post" if (where or "").lower() == "post" else "comment"):
         return {
             "text": "",
             "language": lang,

@@ -343,6 +343,58 @@ describe("Working as all dashboard", () => {
     expect(screen.getAllByText("finding groups/pages")).toHaveLength(2);
   });
 
+  it("shows the Data Sourcing strip at the top of All accounts for three sourcing accounts", async () => {
+    const state = seedState();
+    state.accounts.push({
+      id: "acc-3",
+      name: "BT3",
+      facebookName: "Ananya Sharma",
+      status: "active",
+      createdAt: "2026-12-09T00:00:00.000Z",
+      facebookCreatedAt: null,
+    });
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const run = sourcingRun({
+      progress: { checked: 0, found: 0, target: 9, targetPerAccount: 3 },
+      accounts: [
+        {
+          accountId: "acc-1", status: "waiting", waitingFor: "agent",
+          detail: "Waiting to retry — agent is not answering yet (attempt 5)",
+          checked: 0, found: 0, target: 3, attempts: 5,
+        },
+        {
+          accountId: "acc-2", status: "skipped",
+          detail: "Daily limit reached (6 starts today).",
+          checked: 0, found: 0, target: 3, attempts: 1,
+        },
+        {
+          accountId: "acc-3", status: "waiting", waitingFor: "bitbrowser",
+          detail: "Waiting to retry — interrupted (agent restarted) (attempt 4)",
+          checked: 0, found: 0, target: 3, attempts: 4,
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetchMock({ central: { sourcing: run } }));
+    await renderAt("/all-accounts");
+
+    const strip = await screen.findByTestId("central-top-progress");
+    expect(strip).toHaveTextContent("Finding new groups/pages");
+    expect(strip).toHaveTextContent("0 checked, 0 found");
+    expect(strip).toHaveTextContent("· waiting in the queue");
+    expect(strip).toHaveTextContent("BT1 · Jerrell Corkery: 0 checked, 0 found · Retrying");
+    expect(strip).toHaveTextContent("BT2 · Second Person: 0 checked, 0 found · Skipped");
+    expect(strip).toHaveTextContent("BT3 · Ananya Sharma: 0 checked, 0 found · Retrying BitBrowser connection");
+    // The strip is above the All accounts card, not buried in the
+    // sourcing card further down the page.
+    const allAccountsHeading = screen.getByText(
+      "Every account, its agent, current activity, stable mode and errors.",
+    );
+    expect(
+      strip.compareDocumentPosition(allAccountsHeading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it("shows scraping sources/posts progress per account and total when both run", async () => {
     const run = {
       id: "run-scraping", kind: "scraping", running: true, live: true,
@@ -360,7 +412,8 @@ describe("Working as all dashboard", () => {
         },
         {
           accountId: "acc-2", status: "running", detail: "Running.",
-          phase: "scraping sources", attempts: 1, sourcesChecked: 1,
+          phase: "Stock Talk: scraping post 4/20", attempts: 1,
+          sourcesChecked: 1,
           sourcesTotal: 3, postsScraped: 25, postsTarget: 60,
         },
       ],
@@ -370,9 +423,12 @@ describe("Working as all dashboard", () => {
 
     expect(await screen.findByText(/Total progress: 3\/7 sources checked · 62 posts scraped/)).toBeInTheDocument();
     expect(screen.getByText(/up to 140 posts/)).toBeInTheDocument();
-    expect(screen.getByText(/2\/4 sources checked · 37 posts scraped/)).toBeInTheDocument();
-    expect(screen.getByText(/1\/3 sources checked · 25 posts scraped/)).toBeInTheDocument();
-    expect(screen.getAllByText("scraping sources")).toHaveLength(2);
+    expect(screen.getAllByText(/2\/4 sources checked · 37 posts scraped/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/1\/3 sources checked · 25 posts scraped/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("scraping sources")).toHaveLength(1);
+    expect(screen.getByTestId("central-top-progress")).toHaveTextContent(
+      "Stock Talk: scraping post 4/20",
+    );
     expect(screen.queryByText("queued")).not.toBeInTheDocument();
   });
 
@@ -403,7 +459,7 @@ describe("Working as all dashboard", () => {
     vi.stubGlobal("fetch", fetchMock({ central: { hunting: run } }));
     await renderAt("/all-accounts");
 
-    expect(await screen.findByText(/42\/100 people checked · 3 matches found/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/42\/100 people checked · 3 matches found/)).length).toBeGreaterThan(0);
     expect(screen.getByText(/Total progress: 42\/100 people checked · 3 matches found/)).toBeInTheDocument();
     expect(screen.getAllByText(/42\/100 people checked · 3 matches/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/0\/\? people checked · 0 matches/).length).toBeGreaterThan(0);

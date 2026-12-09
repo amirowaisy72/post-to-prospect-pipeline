@@ -146,6 +146,9 @@ _TRANSIENT_BITBROWSER_PATTERNS = (
     "bitbrowser profile is not alive",
     "page closed",
     "browser disconnected",
+    "bitbrowser refused /browser/open",
+    "browser/open",
+    "bitbrowser refused",
 )
 
 
@@ -212,8 +215,10 @@ def clear_transient_bitbrowser_errors(account_ids,
                 or is_page_load_error(cfg["lastError"])
                 or is_composer_error(cfg["lastError"])):
             continue
-        if is_composer_error(cfg["lastError"]) and _is_paused(cfg, now):
-            # Legacy day-long pause for a recoverable composer fault:
+        if (is_composer_error(cfg["lastError"])
+                or is_transient_bitbrowser_error(cfg["lastError"])) and _is_paused(cfg, now):
+            # Legacy day-long pause for a recoverable composer or
+            # transient BitBrowser browser-open fault:
             # recover to a plain automatic retry in five minutes.
             retry = now + timedelta(minutes=5)
             cfg["pausedUntil"] = None
@@ -222,9 +227,14 @@ def clear_transient_bitbrowser_errors(account_ids,
             cfg["manualPost"] = False
             _set_last_error(
                 cfg,
-                f"Facebook composer did not open correctly. Nothing "
-                f"was posted. Stable mode will retry automatically at "
-                f"{retry:%H:%M}; you can also set a new manual time.",
+                (f"BitBrowser could not open this account's profile. "
+                 f"Nothing was posted. Stable mode will retry "
+                 f"automatically at {retry:%H:%M}; keep BitBrowser "
+                 "open and signed in."
+                 if is_transient_bitbrowser_error(cfg["lastError"]) else
+                 f"Facebook composer did not open correctly. Nothing "
+                 f"was posted. Stable mode will retry automatically at "
+                 f"{retry:%H:%M}; you can also set a new manual time."),
                 now)
             save_config(account_id, cfg)
             cleared.append(account_id)
@@ -386,8 +396,8 @@ def schedule_next(cfg: dict, account_id: str, now: datetime,
         due = _parse(cfg.get(field))
         if cfg.get(manual_field) and due is not None and _local_date(due, now) >= now.date():
             continue
-        if cfg.get(manual_field) and due is not None and due <= now and (now - due).total_seconds() <= 12 * 3600 and not _done_today(account_id, kind, now, _local_date(due, now).isoformat()) and not _done_today(account_id, kind, now):
-            continue  # overdue manual time (restart/midnight): run it now
+        if cfg.get(manual_field) and due is not None and due <= now and (now - due).total_seconds() <= 12 * 3600:
+            continue  # overdue manual override (restart/midnight): run it now
         if cfg.get(manual_field) and (due is None or _local_date(due, now) < now.date()):
             cfg[manual_field] = False
             if due is not None and due <= now:
@@ -447,6 +457,14 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
     if len(topic) > TOPIC_MAX:
         raise ValueError(f"Topic is too long (max {TOPIC_MAX} characters).")
     if enabled and not topic:
+        # A brand-new account (BT3) has no topic yet while the other
+        # accounts do: inherit theirs instead of refusing the save.
+        for other in enabled_accounts():
+            if other != account_id:
+                topic = get_config(other)["topic"]
+                if topic:
+                    break
+    if enabled and not topic:
         raise ValueError("Write a topic first, then switch stable mode on.")
     manual: dict[str, datetime | None] = {}
     for kind, value in (("post", next_post_at), ("story", next_story_at)):
@@ -461,10 +479,10 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
             raise ValueError(f"Next {kind} time is not a valid date/time.")
         if parsed < now - timedelta(minutes=1):
             raise ValueError(f"Next {kind} time must be in the future.")
-        if _local_date(parsed, now) == now.date() and _done_today(account_id, kind, now):
-            raise ValueError(
-                f"Today's {kind} is already done — choose tomorrow or later."
-            )
+        # An explicit manual time is the owner's override: it saves
+        # and runs even if today's automatic post/story already
+        # went out (BT1/BT2 22:35 saves were refused this way and
+        # Next due stayed on the old paused time).
         manual[kind] = parsed
     cfg = get_config(account_id)
     was_enabled = cfg["enabled"]
@@ -482,7 +500,13 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
             flag = "manualPost" if kind == "post" else "manualStory"
             cfg[field] = _iso(parsed) if parsed else None
             cfg[flag] = parsed is not None
-        if not was_enabled:
+        if any(parsed is not None for parsed in manual.values()):
+            # Manual schedule overrides a legacy day pause / error:
+            # Next due must become the new manual time and execute.
+            cfg["pausedUntil"] = None
+            cfg["fails"] = 0
+            _set_last_error(cfg, "", now)
+        elif not was_enabled:
             cfg["pausedUntil"] = None
             cfg["fails"] = 0
             _set_last_error(cfg, "", now)
@@ -1101,6 +1125,11 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
                      f"today's {kind}. Nothing was posted. Keep BitBrowser "
                      "open and signed in; stable mode will retry "
                      "automatically in 2 minutes.")
+        elif "browser/open" in detail.lower() or "bitbrowser refused" in detail.lower():
+            plain = (f"BitBrowser could not open this account's profile "
+                     f"while preparing today's {kind}. Nothing was "
+                     "posted. Keep BitBrowser open and signed in; "
+                     "stable mode will retry automatically.")
         elif any(word in detail.lower() for word in (
                 "enotfound", "getaddrinfo", "serviceapi", "bitbrowser.cn")):
             plain = ("BitBrowser could not reach its service (network/DNS). "
@@ -1205,7 +1234,8 @@ def due_kind(cfg: dict, account_id: str, now: datetime) -> str | None:
         return None
     for kind, field in (("post", "nextPostAt"), ("story", "nextStoryAt")):
         due = _parse(cfg.get(field))
-        if due is not None and due <= now and not _done_today(account_id, kind, now):
+        manual = cfg.get("manualPost" if kind == "post" else "manualStory")
+        if due is not None and due <= now and (manual or not _done_today(account_id, kind, now)):
             return kind
     return None
 

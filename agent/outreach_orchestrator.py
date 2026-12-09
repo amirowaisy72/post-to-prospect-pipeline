@@ -7,13 +7,16 @@ One durable record per client thread, stored in the existing settings table
    dispatched until the friend step reaches a usable state
    (sent/pending, already-pending, or already friends). Blocked and
    unavailable profiles are skipped, never contacted through another route.
-2. Exactly one contact strategy per person, across ALL accounts:
-   ``comment`` (engage under their comment/post so they message first) or
-   ``messenger`` (direct first message). The local AI chooses from the
-   client's actual situation and its rationale is recorded; a deterministic
-   fallback is used only when the model is unavailable or answers invalidly,
-   and that is recorded too. The first account to claim a person owns them:
-   no second account may friend, comment or message the same person.
+2. Exactly one contact strategy per person, across ALL accounts, decided
+   by the friend state (final-overview approach order): accepted
+   (``friends``) -> a situational first Messenger message; sent/pending
+   (not accepted yet) -> situational comment engagement under their
+   comment/post inviting them toward Messenger, never a direct Messenger
+   first message. Pending with no comment/post target waits for
+   acceptance. If acceptance arrives before contact starts, the route
+   switches to Messenger; a contact already started is never switched or
+   duplicated. The first account to claim a person owns them: no second
+   account may friend, comment or message the same person.
 3. Replies (comment + Messenger, every account) enter an immediate
    priority queue with dedupe. Only approved threads are accepted, and a
    reply whose account does not match the thread's account is refused.
@@ -43,6 +46,8 @@ _LOCK = threading.Lock()
 STRATEGIES = ("comment", "messenger")
 # Friend states after which outreach may proceed.
 FRIEND_OK = ("sent", "pending", "already", "friends")
+FRIEND_ACCEPTED = ("friends",)
+FRIEND_PENDING = ("sent", "pending", "already")
 # Friend states that end outreach for this person entirely.
 FRIEND_SKIP = ("blocked", "unavailable")
 TERMINAL_STAGES = ("opted_out", "blocked", "unavailable", "duplicate", "reported")
@@ -296,6 +301,8 @@ def pending_dispatch_clients() -> list[dict]:
         friend = rec.get("friend_status") or friend_request.status_of(rec["thread_id"])
         if friend not in FRIEND_OK:
             continue
+        if route_for({**rec, "friend_status": friend})[0] not in STRATEGIES:
+            continue  # e.g. pending with no comment target: wait for acceptance
         out.append(rec)
     return out
 
@@ -320,85 +327,86 @@ def _feasible(rec: dict) -> list[str]:
     return out
 
 
-def _fallback_strategy(rec: dict, feasible: list[str], why: str) -> tuple[str, str]:
-    """Deterministic choice when the model cannot decide. Comment-first is
-    the less intrusive route when there is a real comment/post to engage
-    under; a direct message is used when there is nothing to comment on or
-    the person explicitly asked for details/a link."""
-    text = (rec.get("source_text") or "").lower()
-    asks_direct = bool(re.search(r"\b(send|share|give)\b[^.?!]{0,30}\b(link|details|info)\b|\blink\b.{0,20}\b(please|plz)\b", text))
-    if "comment" in feasible and not asks_direct:
-        return "comment", f"{why} Comment engagement fits: there is a comment/post to answer publicly and let the client message first."
-    if "messenger" in feasible:
-        reason = "they explicitly asked for details/a link" if asks_direct else "there is no comment/post target to engage under"
-        return "messenger", f"{why} Direct Messenger fits: {reason}."
-    return feasible[0], f"{why} Only the {feasible[0]} route is available for this client."
+def _situation(rec: dict) -> str:
+    kind = (rec.get("source_type") or "comment").strip().lower()
+    if kind in ("reaction", "liker", "reactor"):
+        return "they reacted to a relevant post (interest signal, no words of their own)"
+    if kind == "post":
+        return "their own post states their situation"
+    if kind == "member":
+        return "their public profile matched the search"
+    return "their comment states their situation"
 
 
-def _strategy_prompt(rec: dict, feasible: list[str]) -> str:
-    facts = {
-        "source_type": rec.get("source_type"),
-        "their_words": (rec.get("source_text") or "")[:400],
-        "has_comment_or_post_target": bool(rec.get("comment_url") or rec.get("post_url")),
-        "group_joined": rec.get("group_joined"),
-        "friend_status": rec.get("friend_status") or "not attempted yet",
-        "feasible_strategies": feasible,
-    }
-    return "\n".join([
-        "Choose ONE first-contact strategy for this hunted client. Use ONLY these facts; do not invent anything about the person.",
-        "comment = reply helpfully under their comment/post and invite them to message first (less intrusive, public, slower).",
-        "messenger = send the first direct Messenger message (private, faster, colder).",
-        "Prefer comment when there is a real comment/post to engage under and nothing urgent was asked.",
-        "Prefer messenger when there is no comment target, the group is not joined, or they explicitly asked for a link/details.",
-        f"Facts: {json.dumps(facts)}",
-        'Return ONLY JSON: {"strategy": "comment" or "messenger", "rationale": "one short sentence naming the fact that decided it"}',
-    ])
+def route_for(rec: dict) -> tuple[str, str]:
+    """(route, rationale) from the friend state alone.
+
+    route is "comment" | "messenger" | "wait" | "" (friend step not done).
+    Accepted friends get the direct situational first Messenger message;
+    a sent/pending (unaccepted) request gets comment engagement toward
+    Messenger only - never a direct Messenger first message - and waits
+    when there is no comment/post target to engage under."""
+    friend = (rec.get("friend_status") or "").strip().lower()
+    feasible = _feasible(rec)
+    if friend in FRIEND_ACCEPTED:
+        if "messenger" in feasible:
+            return "messenger", (f"Friend request accepted, so a situational first "
+                                  f"Messenger message fits: {_situation(rec)}.")
+        if "comment" in feasible:
+            return "comment", ("Already friends but no profile link for Messenger, so "
+                               f"comment engagement fits: {_situation(rec)}.")
+        return "wait", "Already friends but no profile link and no comment/post target."
+    if friend in FRIEND_PENDING:
+        if "comment" in feasible:
+            return "comment", (f"Friend request sent but not accepted yet, so comment "
+                               f"engagement toward Messenger fits (no direct Messenger "
+                               f"first): {_situation(rec)}.")
+        return "wait", ("Friend request sent but not accepted yet and there is no "
+                        "comment/post target to engage under - waiting for acceptance "
+                        "before any Messenger message.")
+    return "", "Friend request goes before any outreach."
 
 
 def choose_strategy(thread_id: str, generate=None, model: str = "", ollama_url: str = "") -> dict:
-    """AI chooses comment vs Messenger for this client; rationale recorded.
-    An existing choice (or any contact already started) is never switched."""
+    """Record the friend-state route for this client (see route_for).
+
+    ``generate``/``model`` are accepted for caller compatibility; the
+    approach order is a fixed safety rule, not a model choice, so no AI
+    answer can send a direct Messenger message to an unaccepted request.
+    A route is re-chosen when acceptance arrives before contact starts;
+    a started/sent contact is never switched."""
     with _LOCK:
         rec = _load(thread_id)
         if not rec:
             return {"ok": False, "reason": "client is not registered"}
-        if rec.get("strategy"):
+        if rec.get("contact_state") in ("started", "sent") and rec.get("strategy"):
             return {"ok": True, "strategy": rec["strategy"], "rationale": rec["strategy_rationale"],
                     "source": rec["strategy_source"], "record": rec}
         if rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
             return {"ok": False, "reason": f"no contact: {rec.get('stage')}", "record": rec}
-        feasible = _feasible(rec)
-        if not feasible:
-            return {"ok": False, "reason": "no feasible contact route (no comment/post target and no profile link)", "record": rec}
-        gen = generate or local_llm.generate
-        strategy, rationale, source = "", "", "ai"
-        try:
-            text, err = gen(_strategy_prompt(rec, feasible), model, ollama_url,
-                            num_ctx=1024, num_predict=120, temperature=0.0, timeout=120)
-        except Exception as exc:  # noqa: BLE001
-            text, err = "", f"{type(exc).__name__}"
-        if not err and text:
-            m = re.search(r"\{.*\}", text, re.S)
-            try:
-                data = json.loads(m.group(0)) if m else {}
-            except ValueError:
-                data = {}
-            cand = str(data.get("strategy") or "").strip().lower()
-            why = re.sub(r"\s+", " ", str(data.get("rationale") or "")).strip()[:300]
-            if cand in feasible and why and not re.search(r"https?://|www\.|\b\d[\d\s().-]{7,}\d\b", why):
-                strategy, rationale = cand, why
-            elif cand and cand not in feasible:
-                strategy, rationale = _fallback_strategy(rec, feasible, f"AI chose {cand}, which is not feasible here.")
-                source = "fallback"
-        if not strategy:
-            strategy, rationale = _fallback_strategy(rec, feasible, "AI strategy choice unavailable.")
-            source = "fallback"
-        rec["strategy"] = strategy
-        rec["strategy_rationale"] = rationale
-        rec["strategy_source"] = source
-        _save(rec)
-        _event(thread_id, "info", f"Contact strategy: {strategy} - {rationale}")
-        return {"ok": True, "strategy": strategy, "rationale": rationale, "source": source, "record": rec}
+        if not rec.get("friend_status"):
+            known = friend_request.status_of(thread_id)
+            if known:
+                rec["friend_status"] = known
+        route, rationale = route_for(rec)
+        if not route:
+            return {"ok": False, "reason": rationale, "record": rec}
+        if route == "wait":
+            if rec.get("strategy"):
+                rec["strategy"] = ""
+                rec["strategy_rationale"] = rationale
+                rec["strategy_source"] = "rule"
+                _save(rec)
+            return {"ok": True, "strategy": "", "rationale": rationale,
+                    "source": "rule", "waiting": True, "record": rec}
+        if rec.get("strategy") != route or rec.get("strategy_rationale") != rationale:
+            rec["strategy"] = route
+            rec["strategy_rationale"] = rationale
+            rec["strategy_source"] = "rule"
+            _save(rec)
+            _event(thread_id, "info", f"Contact strategy: {route} - {rationale}")
+        return {"ok": True, "strategy": route, "rationale": rationale,
+                "source": "rule", "record": rec}
 
 
 # ----------------------------------------------------------------- plan ---
@@ -428,16 +436,20 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
         return {**base, "action": "friend_request", "reason": "friend request goes before any outreach"}
     if rec.get("contact_state") in ("started", "sent"):
         return {**base, "action": "wait", "reason": f"{rec.get('strategy')} contact already {rec['contact_state']}"}
-    if not rec.get("strategy"):
-        return {**base, "action": "choose_strategy", "reason": "friend step done; AI strategy not chosen yet"}
-    if rec["strategy"] == "comment":
+    route, route_why = route_for({**rec, "friend_status": friend})
+    if route == "wait":
+        return {**base, "action": "wait", "reason": route_why}
+    if rec.get("strategy") != route:
+        return {**base, "strategy": route, "action": "choose_strategy",
+                "reason": route_why}
+    if route == "comment":
         import comment_flow
 
         if comment_flow.comments_today(rec.get("account_id") or "") >= comment_flow.comment_cap():
             return {**base, "action": "wait", "reason": "daily comment cap reached for this account"}
-    if rec["strategy"] == "messenger" and messenger_cap_remaining is not None and messenger_cap_remaining <= 0:
+    if route == "messenger" and messenger_cap_remaining is not None and messenger_cap_remaining <= 0:
         return {**base, "action": "wait", "reason": "daily Messenger cap reached for this account"}
-    return {**base, "action": rec["strategy"], "reason": rec.get("strategy_rationale") or ""}
+    return {**base, "strategy": route, "action": route, "reason": route_why}
 
 
 def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generate=None,
@@ -453,7 +465,8 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
         known = friend_request.status_of(thread_id)
         if known:
             rec = record_friend_result(thread_id, known, "", rec.get("account_id") or "") or rec
-    if rec and not rec.get("strategy") and (rec.get("friend_status") in FRIEND_OK):
+    if rec and rec.get("friend_status") in FRIEND_OK \
+            and rec.get("contact_state") not in ("started", "sent"):
         choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
     step = plan(thread_id, messenger_cap_remaining=messenger_cap_remaining)
     if step["action"] not in STRATEGIES:

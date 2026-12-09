@@ -386,7 +386,7 @@ GOOD = "Hi Sana! I saw your comment about needing a tool for AI videos. I can he
 
 
 def test_prompt_version_was_bumped_and_prompt_forbids_feelings():
-    assert first_message.PROMPT_VERSION == "fm6"
+    assert first_message.PROMPT_VERSION == "fm7"
     prompt = first_message.build_prompt("Sana Mirza", "comment", "I need a tool for AI videos")
     assert "NEED" in prompt and "feelings" in prompt.lower()
 
@@ -405,7 +405,7 @@ def test_model_answer_with_feelings_is_never_used(monkeypatch):
     assert res["source"] == "none" and res["text"] == ""
     monkeypatch.setattr(first_message.local_llm, "generate", lambda *a, **k: (GOOD, ""))
     res = first_message.generate("Sana Mirza", "comment", "I need a tool for AI videos")
-    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm6"
+    assert res["source"] == "ai" and res["text"] == GOOD and res["promptVersion"] == "fm7"
 
 
 # ---------------------------------------------------------------- link / WhatsApp only in Messenger

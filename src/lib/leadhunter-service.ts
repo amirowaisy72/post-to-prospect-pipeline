@@ -949,7 +949,7 @@ export function leadHasChat(state: AppState, lead: Lead): boolean {
 
 /** Current opening-message prompt version (must equal
  * first_message.PROMPT_VERSION in the agent; a test checks it). */
-export const FIRST_MESSAGE_VERSION = "fm6";
+export const FIRST_MESSAGE_VERSION = "fm7";
 
 /** A lead that is still to be worked: no chat yet and not set aside
  * by an older Reject. Leads with a chat live in "In Inbox". */
@@ -1175,7 +1175,7 @@ export function moveLeadsToInbox(
       accountId,
       profileUrl: lead.profileUrl,
       profileName: lead.name,
-      sourceType: lead.quoteWhere === "post" ? "post" : "comment",
+      sourceType: lead.quoteWhere ?? "comment",
       sourceText: lead.quotedComment,
       sourceUrl: lead.sourcePostUrl ?? "",
       shortlistNote: lead.category ?? "",
@@ -1304,7 +1304,7 @@ export function createLeadChats(
         id: newId("thread"),
         profileUrl: lead.profileUrl,
         profileName: lead.name,
-        sourceType: lead.quoteWhere === "post" ? "post" : "comment",
+        sourceType: lead.quoteWhere ?? "comment",
         sourceText: lead.quotedComment,
         sourceUrl: lead.sourcePostUrl ?? "",
         shortlistNote: lead.category ?? "",

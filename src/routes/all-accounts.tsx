@@ -3,6 +3,7 @@ import {
   BrainCircuit,
   CalendarCheck,
   Database,
+  Loader2,
   Pause,
   Play,
   RefreshCw,
@@ -149,6 +150,119 @@ function inProgressLabel(kind: CentralKind): string {
   if (kind === "sourcing") return tr("Sourcing in progress");
   if (kind === "scraping") return tr("Scraping in progress");
   return tr("Hunting in progress");
+}
+
+
+/** The same live strip Data Sourcing shows at its top
+ * ("Finding new groups/pages · 0 checked, 0 found · waiting in
+ * the queue"), lifted to the top of All accounts for every active
+ * central run, with total + per-account progress. */
+function CentralTopProgressStrip({
+  central,
+  nameFor,
+}: {
+  central: CentralView;
+  nameFor: (accountId: string) => string;
+}) {
+  const kinds = (["sourcing", "scraping", "hunting"] as CentralKind[]).filter(
+    (kind) => centralIsActive(central[kind]),
+  );
+  if (kinds.length === 0) return null;
+  const labelFor = (kind: CentralKind) =>
+    kind === "sourcing"
+      ? tr("Finding new groups/pages")
+      : kind === "scraping"
+        ? tr("Scraping posts")
+        : tr("Finding people");
+  const totalFor = (kind: CentralKind, run: CentralRun) => {
+    const accounts = run.accounts ?? [];
+    const progress = run.progress;
+    if (kind === "sourcing") {
+      const checked = progress?.checked ?? accounts.reduce((n, a) => n + (a.checked ?? 0), 0);
+      const found = progress?.found ?? accounts.reduce((n, a) => n + (a.found ?? 0), 0);
+      return `${checked} checked, ${found} found`;
+    }
+    if (kind === "scraping") {
+      const checked =
+        progress?.sourcesChecked ??
+        accounts.reduce((n, a) => n + (a.sourcesChecked ?? a.checked ?? 0), 0);
+      const total =
+        progress?.sourcesTotal ??
+        (accounts.reduce((n, a) => n + (a.sourcesTotal ?? a.target ?? 0), 0) || null);
+      const posts =
+        progress?.postsScraped ??
+        accounts.reduce((n, a) => n + (a.postsScraped ?? a.found ?? 0), 0);
+      return `${checked}/${total ?? "?"} sources checked · ${posts} posts scraped`;
+    }
+    const checked =
+      progress?.peopleChecked ??
+      accounts.reduce((n, a) => n + (a.peopleChecked ?? a.checked ?? 0), 0);
+    const total =
+      progress?.peopleTotal ??
+      (accounts.reduce((n, a) => n + (a.peopleTotal ?? a.target ?? 0), 0) || null);
+    const matches =
+      progress?.matchesFound ??
+      accounts.reduce((n, a) => n + (a.matchesFound ?? a.found ?? 0), 0);
+    return `${checked}/${total ?? "?"} people checked · ${matches} matches found`;
+  };
+  const accountFor = (kind: CentralKind, a: NonNullable<CentralRun["accounts"]>[number]) =>
+    kind === "sourcing"
+      ? `${a.checked ?? 0} checked, ${a.found ?? 0} found`
+      : kind === "scraping"
+        ? `${a.sourcesChecked ?? a.checked ?? 0}/${a.sourcesTotal ?? a.target ?? "?"} sources checked · ${a.postsScraped ?? a.found ?? 0} posts scraped`
+        : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches found`;
+
+  return (
+    <div className="space-y-2" data-testid="central-top-progress">
+      {kinds.map((kind) => {
+        const run = central[kind]!;
+        const accounts = run.accounts ?? [];
+        const waiting = accounts.some((a) =>
+          ["queued", "waiting", "retrying", "starting"].includes(
+            centralAccountDisplayStatus(a),
+          ),
+        );
+        const anyRunning = accounts.some(
+          (a) => centralAccountDisplayStatus(a) === "running",
+        );
+        const stripClass =
+          kind === "sourcing"
+            ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-950 shadow-sm dark:text-emerald-50"
+            : kind === "scraping"
+              ? "border-sky-500/70 bg-sky-500/15 text-sky-950 shadow-sm dark:text-sky-50"
+              : "border-violet-500/70 bg-violet-500/15 text-violet-950 shadow-sm dark:text-violet-50";
+        return (
+          <div
+            key={kind}
+            className={`rounded-md border-2 px-3 py-2 text-sm font-medium ${stripClass}`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Loader2 className="size-4 animate-spin" />
+              <span className="font-semibold">{labelFor(kind)}</span>
+              <span className="font-semibold">{totalFor(kind, run)}</span>
+              {waiting && (
+                <span className="text-muted-foreground">
+                  {tr(anyRunning ? "· some waiting in the queue" : "· waiting in the queue")}
+                </span>
+              )}
+            </div>
+            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 pl-6 opacity-90">
+              {accounts.map((a) => (
+                <span key={a.accountId}>
+                  {nameFor(a.accountId)}: {accountFor(kind, a)} ·{" "}
+                  {statusLabel(centralAccountDisplayStatus(a))}
+                  {kind === "scraping" &&
+                    a.phase &&
+                    !["scraping sources", "queued", "running"].includes(a.phase) &&
+                    ` · ${a.phase}`}
+                </span>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 /** Overall + per-account status of one central run, with the
@@ -574,7 +688,7 @@ function AllAccounts() {
   const [topic, setTopic] = useState("");
   const [country, setCountry] = useState("");
   const [qty, setQty] = useState("5");
-  const [kind, setKind] = useState<"group" | "page" | "both">("group");
+  const [kind, setKind] = useState<"group" | "page" | "profile" | "both" | "all">("group");
   const [join, setJoin] = useState(true);
   const [recheck, setRecheck] = useState(false);
   const [acceptQuiet, setAcceptQuiet] = useState(false);
@@ -631,7 +745,7 @@ function AllAccounts() {
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
+    const timer = window.setInterval(() => void refresh(), 2500);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -813,6 +927,7 @@ function AllAccounts() {
         description={tr("Control sourcing, scraping and hunting for every active account from one place.")}
       />
       {note && <p className="text-sm text-muted-foreground">{note}</p>}
+      <CentralTopProgressStrip central={central} nameFor={nameFor} />
       {(["sourcing", "scraping", "hunting"] as CentralKind[]).some((k) =>
         centralIsActive(central[k]),
       ) && (
@@ -982,7 +1097,7 @@ function AllAccounts() {
             <Database /> {tr("Sourcing for all accounts")}
           </CardTitle>
           <CardDescription>
-            {tr("Find new groups/pages in every active account with the same settings. Accounts run one at a time in a natural queue; pause or stop the whole run at any time.")}
+            {tr("Find new groups/pages/profiles in every active account with the same settings. Accounts run one at a time in a natural queue; pause or stop the whole run at any time.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -1002,10 +1117,10 @@ function AllAccounts() {
             <div className="space-y-1.5">
               <Label>{tr("What to look for")}</Label>
               <div className="flex flex-wrap gap-4 text-sm">
-                {(["group", "page", "both"] as const).map((k) => (
+                {(["group", "page", "profile", "both", "all"] as const).map((k) => (
                   <label key={k} className="flex items-center gap-1.5">
                     <input type="radio" name="central-kind" checked={kind === k} onChange={() => setKind(k)} />
-                    {k === "group" ? tr("Groups") : k === "page" ? tr("Pages") : tr("Both")}
+                    {k === "group" ? tr("Groups") : k === "page" ? tr("Pages") : k === "profile" ? tr("Profiles") : k === "both" ? tr("Groups + Pages") : tr("All")}
                   </label>
                 ))}
               </div>
@@ -1016,7 +1131,7 @@ function AllAccounts() {
             <div className="space-y-1 text-sm">
               <label className="flex items-center gap-1.5">
                 <input type="radio" name="central-join" checked={join} onChange={() => setJoin(true)} />
-                {tr("Join groups / follow pages (and save in records)")}
+                {tr("Join groups / follow pages and profiles (and save in records)")}
               </label>
               <label className="flex items-center gap-1.5">
                 <input type="radio" name="central-join" checked={!join} onChange={() => setJoin(false)} />

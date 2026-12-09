@@ -36,7 +36,10 @@ _LIVE: set[str] = set()
 _LOADED = False
 
 _SETTING_RUNS = "centralRuns:v1"
-_SETTING_CAPS = "centralDailyCaps:v1"
+# v2: v1 counted every transient retry as a daily "start", so an
+# account could be skipped before doing useful work. Those counts
+# are unreliable and are deliberately not carried forward.
+_SETTING_CAPS = "centralDailyCaps:v2"
 
 _ACTIVE_STATUSES = (
     "queued", "waiting", "retrying", "starting", "running", "paused",
@@ -646,6 +649,26 @@ def _is_transient(status: int, detail: str) -> bool:
     return any(word in text for word in _TRANSIENT_WORDS)
 
 
+_CONNECTION_WORDS = (
+    "agent is not answering", "not answering yet", "bitbrowser is not",
+    "bitbrowser refused", "bitbrowser timed out", "could not reach bitbrowser",
+    "connection refused", "connection reset", "timed out", "timeout",
+    "interrupted (agent restarted)", "agent restarted",
+    "serviceapi", "enotfound", "getaddrinfo",
+)
+
+
+def _is_connection_transient(status: int, detail: str) -> bool:
+    """Agent/BitBrowser reachability is a wait state, not a failure
+    budget. Three accounts starting together can make one agent or
+    BitBrowser slow to answer; exhausting five attempts left BT1
+    Failed while BT3 was still retrying in the same run."""
+    if status in (502, 503, 504):
+        return True
+    text = (detail or "").lower()
+    return any(word in text for word in _CONNECTION_WORDS)
+
+
 def _sleep_while(kind: str, seconds: float, sleep, *,
                  honor_pause: bool = True, run_id: str = "") -> bool:
     """Sleep in small slices so pause/stop stay responsive and no
@@ -923,6 +946,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                 "jobId": None,
                 "runId": None,
                 "attempts": 0,
+                "capCountedRound": 0,
                 "checked": 0,
                 "found": 0,
                 "target": (int((meta or {}).get("maxNew") or 0) or None)
@@ -982,11 +1006,16 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
         """Preflight + starter with retry/backoff. One account's
         transient timeout waits and retries — it never fails
         immediately while another account starts."""
-        if daily_cap and _cap_count(kind, account_id) >= daily_cap:
+        entry = _entry(kind, account_id)
+        current_round = int(run.get("round") or 1)
+        already_counted = int(entry.get("capCountedRound") or 0) == current_round
+        if (daily_cap and not already_counted
+                and _cap_count(kind, account_id) >= daily_cap):
             _set(kind, account_id, run["id"], status="skipped",
                  detail=f"Daily limit reached ({daily_cap} starts today).")
             return False, {}
         attempt = 0
+        base_attempts = int(entry.get("attempts") or 0)
         while True:
             if is_account_stopped(kind, account_id, run["id"]):
                 _set(kind, account_id, run["id"], status="stopped",
@@ -1003,8 +1032,8 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
             attempt += 1
             _set(kind, account_id, run["id"], status="starting",
                  detail="Checking the account is ready…" if attempt == 1
-                 else f"Retrying (attempt {attempt} of {max_attempts})…",
-                 attempts=attempt)
+                 else f"Retrying (attempt {base_attempts + attempt})…",
+                 attempts=base_attempts + attempt)
             ok, detail, retryable = _preflight(account_id)
             status, content = 0, {}
             if ok:
@@ -1015,14 +1044,30 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                     status, detail, retryable = 503, str(exc), True
                 else:
                     if status < 400:
-                        _cap_increment(kind, account_id)
+                        # One useful round counts once. Reused jobs
+                        # and transient retries of that same round
+                        # must not burn the daily start limit.
+                        counted_round = current_round
+                        if not already_counted and not content.get("reused"):
+                            _cap_increment(kind, account_id)
+                        elif already_counted:
+                            counted_round = current_round
+                        else:
+                            counted_round = int(
+                                entry.get("capCountedRound") or 0)
+                        job_queued = str(
+                            content.get("jobStatus") or "").lower() == "queued"
                         _set(
-                            kind, account_id,
-                            status="running",
-                            detail=str(content.get("detail") or "Running."),
+                            kind, account_id, run["id"],
+                            capCountedRound=counted_round,
+                            status="queued" if job_queued else "running",
+                            detail=("Waiting in the queue." if job_queued
+                                    else str(content.get("detail")
+                                             or "Running.")),
                             jobId=content.get("jobId"),
                             runId=content.get("id") or content.get("runId"),
-                            phase=("checking people" if kind == "hunting"
+                            phase=("waiting in queue" if job_queued
+                                   else "checking people" if kind == "hunting"
                                    else "working"),
                             waitingFor=None, retryAt=None,
                         )
@@ -1050,23 +1095,29 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
             admin = is_admin_mode_error(detail)
             if admin:
                 detail, retryable = ADMIN_MODE_DETAIL, True
-            # Administrator mode is an action-required wait, not a
-            # failure budget: keep retrying (stoppable, paced) until
-            # BitBrowser is relaunched correctly. Exhausting attempts
-            # left a permanently waiting run that claimed it would
-            # retry automatically but never did.
-            if not admin and (not retryable or attempt >= max_attempts):
+            connection_wait = admin or _is_connection_transient(status, detail)
+            # Administrator mode and agent/BitBrowser reachability
+            # are wait states, not failure budgets: keep retrying
+            # (stoppable, paced) until the owner fixes BitBrowser
+            # or the agent answers. Exhausting attempts left BT1
+            # Failed while another account was still retrying.
+            if not connection_wait and (not retryable or attempt >= max_attempts):
                 _set(kind, account_id, run["id"], status="failed", detail=detail,
                      waitingFor=None)
                 return False, content
-            base_delay = retry_delay if retry_delay else (30.0 if admin else 0.0)
+            base_delay = retry_delay if retry_delay else (
+                30.0 if admin else 10.0 if connection_wait else 0.0)
             delay = min(base_delay * (2 ** min(attempt - 1, 3)), 120.0) \
                 if base_delay else 0.0
+            attempt_label = (
+                f"attempt {base_attempts + attempt}" if connection_wait
+                else f"attempt {attempt} of {max_attempts}")
             _set(kind, account_id, run["id"], status="waiting",
-                 detail=(f"Waiting to retry — {detail} "
-                         f"(attempt {attempt} of {max_attempts})"),
+                 detail=f"Waiting to retry — {detail} ({attempt_label})",
+                 attempts=base_attempts + attempt,
                  waitingFor=("bitbrowser-admin" if admin else
                              "bitbrowser" if "bitbrowser" in detail.lower()
+                             or "interrupted" in detail.lower()
                              else "agent"),
                  retryAt=(datetime.now(timezone.utc)
                           + timedelta(seconds=delay)).isoformat())
@@ -1097,16 +1148,47 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                 _set(kind, account_id, run["id"], status="stopped",
                      detail=str(detail or "Stopped."))
                 return
+            # Completed work stays completed: if progress already
+            # reached its total (e.g. scraping 3/3 sources, phase
+            # done) and the agent then stopped answering, do not
+            # turn Done into Retrying.
+            entry_now = _entry(kind, account_id)
+            progress_complete = bool(
+                entry_now.get("phase") == "done" and (
+                    (entry_now.get("sourcesTotal")
+                     and int(entry_now.get("sourcesChecked") or 0)
+                     >= int(entry_now.get("sourcesTotal") or 0))
+                    or (kind == "sourcing" and entry_now.get("target")
+                        and int(entry_now.get("found") or 0)
+                        >= int(entry_now.get("target") or 0))))
+            if not done and progress_complete:
+                _set(kind, account_id, run["id"], status="done",
+                     detail="Done.", waitingFor=None, retryAt=None)
+                return
             admin = is_admin_mode_error(str(detail or ""))
-            transient = admin or _is_transient(503, str(detail or ""))
-            if not done and transient and (admin or outer_attempt < max_attempts):
-                base_delay = retry_delay if retry_delay else (30.0 if admin else 5.0)
+            connection_wait = admin or _is_connection_transient(
+                503, str(detail or ""))
+            transient = connection_wait or _is_transient(
+                503, str(detail or ""))
+            if not done and transient and (
+                    connection_wait or outer_attempt < max_attempts):
+                base_delay = retry_delay if retry_delay else (
+                    30.0 if admin else 10.0 if connection_wait else 5.0)
                 delay = min(base_delay * (2 ** min(outer_attempt - 1, 3)), 120.0)
+                attempt_label = (
+                    f"attempt {outer_attempt}" if connection_wait
+                    else f"attempt {outer_attempt} of {max_attempts}")
                 _set(kind, account_id, run["id"], status="waiting",
                      detail=(f"Waiting to retry — "
                              f"{ADMIN_MODE_DETAIL if admin else detail} "
-                             f"(attempt {outer_attempt} of {max_attempts})"),
-                     waitingFor="bitbrowser-admin" if admin else "bitbrowser",
+                             f"({attempt_label})"),
+                     attempts=max(
+                         int(_entry(kind, account_id).get("attempts") or 0),
+                         outer_attempt),
+                     waitingFor=("bitbrowser-admin" if admin else
+                                 "bitbrowser" if "bitbrowser" in str(detail).lower()
+                                 or "interrupted" in str(detail).lower()
+                                 else "agent"),
                      retryAt=(datetime.now(timezone.utc)
                               + timedelta(seconds=delay)).isoformat(),
                      jobId=None, runId=None)
@@ -1142,6 +1224,7 @@ def start(kind: str, account_ids: list[str], starter, waiter=None,
                                 entry.update(
                                     status="queued", detail="Waiting its turn.",
                                     jobId=None, runId=None, attempts=0,
+                                    capCountedRound=0,
                                     checked=0, found=0,
                                     sourcesChecked=0, sourcesTotal=None,
                                     postsScraped=0, postsTarget=None,

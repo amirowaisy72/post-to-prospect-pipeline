@@ -75,7 +75,7 @@ describe("Inbox new chat delivery", () => {
       if (u.includes("/health")) return jsonResponse({ chat: { watching: false, threads: 0 } });
       if (u.includes("/chat/threads")) return jsonResponse({ watching: false, threads: [] });
       if (u.endsWith("/chat/first-message"))
-        return jsonResponse({ text: "Hi Sana! I can help you start. What have you tried?", language: "english", source: "ai", error: "", promptVersion: "fm6" });
+        return jsonResponse({ text: "Hi Sana! I can help you start. What have you tried?", language: "english", source: "ai", error: "", promptVersion: "fm7" });
       return jsonResponse({}, 404);
     });
     vi.stubGlobal("fetch", fetchMock);

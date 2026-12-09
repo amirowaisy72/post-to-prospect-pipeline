@@ -10,7 +10,7 @@ export type SrcResult<T> = { ok: true; value: T } | { ok: false; error: string }
 export interface AgentSource {
   id: string;
   name: string;
-  type: "group" | "page";
+  type: "group" | "page" | "profile";
   url: string;
   memberCount: number | null;
   /** requested = join request sent (waiting for an admin); questions = needs YOUR answers. */
@@ -67,7 +67,7 @@ export interface FullPost {
 export interface RejectedSource {
   name: string;
   url: string;
-  type: "group" | "page";
+  type: "group" | "page" | "profile";
   memberCount: number | null;
   why: string;
 }
@@ -96,7 +96,7 @@ export const isJobLive = (j: { status: string } | null | undefined) =>
 export interface SyncAllSource {
   id: string;
   name: string;
-  type: "group" | "page";
+  type: "group" | "page" | "profile";
   status: "pending" | "running" | "done" | "failed" | "skipped" | "stopped";
   message: string;
   newPosts: number;
@@ -200,7 +200,7 @@ export const startCollect = (
     keyword: string;
     country: string;
     recheck: boolean;
-    type: "group" | "page" | "both";
+    type: "group" | "page" | "profile" | "both" | "all";
     maxNew: number;
     join: boolean;
     minComments: number;

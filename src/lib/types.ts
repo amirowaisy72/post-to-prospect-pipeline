@@ -14,7 +14,7 @@ export interface Account {
   facebookCreatedAt: string | null;
 }
 
-export type SourceType = "group" | "page";
+export type SourceType = "group" | "page" | "profile";
 /** requested = join request sent, waiting for an admin; following = a page we follow;
  * questions = the group asks join questions and needs YOUR answers. */
 export type SourceStatus = "joined" | "not-joined" | "requested" | "following" | "questions";
@@ -90,7 +90,7 @@ export interface Lead {
   accountId: string;
   status: LeadStatus;
   /** Where the quote came from: the person's own post or a comment. */
-  quoteWhere?: "post" | "comment";
+  quoteWhere?: "post" | "comment" | "reaction";
   /** Short context (the post the comment was under) for the first message. */
   contextText?: string;
   /** Instructions copied to the chat when it starts (what to talk about / end goal). */
@@ -224,7 +224,7 @@ export interface Activity {
 /* ---------------- Inbox (DM chats with shortlisted candidates) ---------------- */
 
 /** Which kind of Facebook activity the person was shortlisted from. */
-export type InboxSourceType = "comment" | "post";
+export type InboxSourceType = "comment" | "post" | "reaction";
 
 /** active = the agent chats; done = you closed it; completed = the end
  * goal was reached (the AI never writes to it again). */

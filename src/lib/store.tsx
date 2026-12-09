@@ -1114,7 +1114,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               accountIds = accountIds.filter((id) => served.has(id));
             }
           }
-          const failures: string[] = [];
+          const failures: { accountId: string; text: string }[] = [];
           const results = await Promise.all(accountIds.map(async (accountId) => {
             if (chatStoppedRef.current) return false;
             if ((stateRef.current.workingAsAll === true) !== workingAsAll) return false;
@@ -1144,15 +1144,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 chatStoppedRef.current = true;
                 setChatStopped(true);
               } else if (!/not linked|no agent linked|stale account|agent is starting/i.test(r.error)) {
-                failures.push(`${account.name}: ${r.error}`);
+                failures.push({ accountId, text: `${account.name}: ${r.error}` });
               }
               return false;
             }
             return true;
           }));
-          const failureText = failures.join(" · ");
-          const busyOnly = failureText !== "" && failures.every((f) =>
-            /agent is busy|did not answer this request|took too long to answer/i.test(f));
+          // A busy re-arm is not a failure when the watcher is
+          // already armed: header can show watching 3/3 while a
+          // redundant /chat/watch re-arm times out on BT1/BT2.
+          // Recheck live activity and drop busy failures for
+          // accounts already watching — never red-toast those.
+          let liveFailures = failures;
+          if (failures.some((f) =>
+            /agent is busy|did not answer this request|took too long to answer/i.test(f.text))) {
+            const live = await agentsGet(s.settings.agentUrl);
+            if (live.ok) {
+              const watching = new Set(live.value.agents
+                .filter((a) => a.activity?.watching)
+                .map((a) => a.accountId));
+              liveFailures = failures.filter((f) =>
+                !(/agent is busy|did not answer this request|took too long to answer/i.test(f.text)
+                  && watching.has(f.accountId)));
+            }
+          }
+          const failureText = liveFailures.map((f) => f.text).join(" · ");
+          const busyOnly = failureText !== "" && liveFailures.every((f) =>
+            /agent is busy|did not answer this request|took too long to answer/i.test(f.text));
           if (busyOnly) {
             // Refresh/startup can briefly contend with sidecars.
             // Retry silently; only a persistent busy failure is
