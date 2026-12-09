@@ -51,6 +51,7 @@ import {
   orchestrationGet,
   telegramConfig,
 } from "@/lib/chat-client";
+import { isAgentDownError } from "@/lib/agent-error";
 import { fmtDate } from "@/lib/format";
 import { translate as tr } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
@@ -551,8 +552,8 @@ function AllAccounts() {
       continuous: true,
       rounds: 0,
       intervalSeconds: 3600,
-      paceSeconds: 15,
-      staggerSeconds: 10,
+      paceSeconds: 2,
+      staggerSeconds: 2,
       dailyCap: 6,
     });
     setBusy(null);
@@ -741,7 +742,7 @@ function AllAccounts() {
         </div>
       )}
       {error && !agents && (
-        <EmptyState title={tr("Agent offline")}>{error}</EmptyState>
+        <EmptyState title={tr(isAgentDownError(error) ? "Agent offline" : "Agent busy")}>{error}</EmptyState>
       )}
 
       <Card className="shadow-card">

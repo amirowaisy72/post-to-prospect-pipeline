@@ -3,6 +3,8 @@
  * sources, scraped posts and the collect / scrape / sync / stop jobs.
  * Never throws: every call returns { ok, value } or { ok:false, error }.
  */
+import { agentDownOrBusy, AGENT_DOWN } from "./agent-error";
+
 export type SrcResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 export interface AgentSource {
@@ -120,7 +122,7 @@ export const getSyncAll = (url: string) => call<SyncAllState>(url, "/sync-all", 
 
 export const stopSyncAll = (url: string) => call<SyncAllState>(url, "/sync-all/stop", post({}));
 
-const DOWN = "The agent is not running — start run-agent.bat.";
+const DOWN = AGENT_DOWN;
 
 async function call<T>(
   agentUrl: string,
@@ -142,12 +144,13 @@ async function call<T>(
     return { ok: true, value: data as T };
   } catch (err) {
     const timedOut = err instanceof DOMException && err.name === "AbortError";
-    return {
-      ok: false,
-      error: timedOut
-        ? "The agent took too long to answer — it may still be working. Check Agents/Data Sourcing before retrying."
-        : DOWN,
-    };
+    if (timedOut) {
+      return {
+        ok: false,
+        error: "The agent took too long to answer — it may still be working. Check Agents/Data Sourcing before retrying.",
+      };
+    }
+    return { ok: false, error: await agentDownOrBusy(base, DOWN) };
   } finally {
     window.clearTimeout(timer);
   }
@@ -208,11 +211,12 @@ export const startCollect = (
   },
 ) => call<{ jobId: string }>(url, "/collect-sources", post(b));
 
-export const startScrape = (
+export const startScrape = async (
   url: string,
   b: { accountId: string; source: AgentSource; limit: number },
-) =>
-  call<{ jobId: string }>(
+): Promise<SrcResult<{ jobId: string; starting?: boolean }>> => {
+  const clickedAt = Date.now();
+  const r = await call<{ jobId: string }>(
     url,
     "/scrape",
     post({
@@ -223,7 +227,31 @@ export const startScrape = (
       sourceType: b.source.type,
       limit: b.limit,
     }),
+    45000,
   );
+  if (r.ok || !/busy|too long/i.test(r.error)) return r;
+  // The hub may accept the job while its response is lost/slow.
+  // Reconcile against the shared job list instead of showing a
+  // false agent-down error minutes before scraping appears.
+  for (let i = 0; i < 45; i += 1) {
+    const jobs = await call<{ jobs: AgentJob[] }>(url, "/jobs", undefined, 15000);
+    if (jobs.ok) {
+      const job = jobs.value.jobs.find(
+        (j) =>
+          j.kind === "scrape" &&
+          j.sourceId === b.source.id &&
+          (!j.accountId || j.accountId === b.accountId) &&
+          (!j.startedAt || Date.parse(j.startedAt) >= clickedAt - 5000),
+      );
+      if (job) return { ok: true, value: { jobId: job.id, starting: true } };
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 2000));
+  }
+  return {
+    ok: false,
+    error: "Scraping is still starting — check Data Sourcing before retrying.",
+  };
+};
 
 export const startSync = (
   url: string,
@@ -242,7 +270,7 @@ export const stopJob = (url: string, jobId: string, accountId?: string) =>
   call<{ jobId: string; status: string; detail?: string }>(
     url, "/stop", post({ jobId, accountId: accountId ?? "" }));
 
-export const listJobs = (url: string) => call<{ jobs: AgentJob[] }>(url, "/jobs", undefined, 8000);
+export const listJobs = (url: string) => call<{ jobs: AgentJob[] }>(url, "/jobs", undefined, 15000);
 
 /** Set a source's status by hand (when the agent cannot read it). */
 export const setSourceStatus = (url: string, sourceId: string, status: "not-joined" | "requested" | "joined" | "following") =>

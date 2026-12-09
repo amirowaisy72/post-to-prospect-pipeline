@@ -136,6 +136,13 @@ _TRANSIENT_BITBROWSER_PATTERNS = (
     "bitbrowser is not answering",
     "could not reach bitbrowser",
     "bitbrowser timed out",
+    "bitbrowser could not reach its service",
+    "enotfound",
+    "eai_again",
+    "getaddrinfo",
+    "serviceapi",
+    "bitbrowser.cn",
+    "network/dns",
 )
 
 
@@ -158,6 +165,17 @@ def plain_stable_error(message: str) -> str:
                 "happening, open this account in BitBrowser and check "
                 "Facebook loads and is signed in.")
     return str(message or "")
+
+
+def is_composer_error(message: str) -> bool:
+    """Recoverable Facebook composer failures: nothing was posted,
+    so retry later today instead of pausing for a full day."""
+    text = str(message or "").lower()
+    return any(word in text for word in (
+        "post composer not found", "post textbox did not open",
+        "caption incomplete", "image preview did not appear",
+        "story image preview did not appear", "post button not found",
+        "share to story button not found"))
 
 
 def is_transient_bitbrowser_error(message: str) -> bool:
@@ -187,7 +205,25 @@ def clear_transient_bitbrowser_errors(account_ids,
         cfg = get_config(account_id)
         if not cfg["enabled"] or not (
                 is_transient_bitbrowser_error(cfg["lastError"])
-                or is_page_load_error(cfg["lastError"])):
+                or is_page_load_error(cfg["lastError"])
+                or is_composer_error(cfg["lastError"])):
+            continue
+        if is_composer_error(cfg["lastError"]) and _is_paused(cfg, now):
+            # Legacy day-long pause for a recoverable composer fault:
+            # recover to a plain automatic retry in five minutes.
+            retry = now + timedelta(minutes=5)
+            cfg["pausedUntil"] = None
+            cfg["state"] = "waiting"
+            cfg["nextPostAt"] = _iso(retry)
+            cfg["manualPost"] = False
+            _set_last_error(
+                cfg,
+                f"Facebook composer did not open correctly. Nothing "
+                f"was posted. Stable mode will retry automatically at "
+                f"{retry:%H:%M}; you can also set a new manual time.",
+                now)
+            save_config(account_id, cfg)
+            cleared.append(account_id)
             continue
         _set_last_error(cfg, "", now)
         if not _is_paused(cfg, now):
@@ -1051,7 +1087,13 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
     if is_transient_bitbrowser_error(detail):
         cfg = get_config(account_id)
         cfg["state"] = "waiting"
-        _set_last_error(cfg, detail, now)
+        plain = detail
+        if any(word in detail.lower() for word in (
+                "enotfound", "getaddrinfo", "serviceapi", "bitbrowser.cn")):
+            plain = ("BitBrowser could not reach its service (network/DNS). "
+                     "Check the internet connection, keep BitBrowser open "
+                     "and signed in; stable mode will retry automatically.")
+        _set_last_error(cfg, plain, now)
         cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(
             now + timedelta(minutes=5))
         cfg["manualPost" if kind == "post" else "manualStory"] = False
@@ -1074,6 +1116,23 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
         cfg["manualPost" if kind == "post" else "manualStory"] = False
         save_config(account_id, cfg)
         note(f"stable mode: page did not load for {account_id}; retry in {delay}m")
+        return "waiting"
+    if is_composer_error(detail):
+        cfg = get_config(account_id)
+        cfg["fails"] = int(cfg.get("fails") or 0) + 1
+        delay = (5, 15, 30, 60)[min(cfg["fails"] - 1, 3)]
+        retry = now + timedelta(minutes=delay)
+        cfg["state"] = "waiting"
+        _set_last_error(
+            cfg,
+            f"Facebook composer did not open correctly ({detail}). "
+            f"Nothing was posted. Stable mode will retry automatically "
+            f"at {retry:%H:%M}; you can also set a new manual time.",
+            now)
+        cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(retry)
+        cfg["manualPost" if kind == "post" else "manualStory"] = False
+        save_config(account_id, cfg)
+        note(f"stable mode: composer retry for {account_id} in {delay}m")
         return "waiting"
     if any(w in detail.lower() for w in _BLOCK_WORDS):
         pause_account(account_id,

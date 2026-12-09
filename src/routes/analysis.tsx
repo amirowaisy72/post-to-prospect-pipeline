@@ -23,6 +23,7 @@ import {
   type AnalysisSummary,
   type Training,
 } from "@/lib/analysis-client";
+import { isAgentDownError } from "@/lib/agent-error";
 import { fmtDate } from "@/lib/format";
 import { accountName } from "@/lib/leadhunter-service";
 import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
@@ -94,7 +95,7 @@ function AnalysisHome() {
     if (r.ok) {
       setRuns(r.value.runs);
       setOffline(false);
-    } else setOffline(true);
+    } else setOffline(isAgentDownError(r.error));
   }, [agentUrl, accountId]);
 
   useEffect(() => {
@@ -104,7 +105,7 @@ function AnalysisHome() {
     void (async () => {
       const [s] = await Promise.all([listAgentSources(agentUrl, accountId), loadRuns()]);
       if (off) return;
-      setOffline(!s.ok);
+      setOffline(!s.ok && isAgentDownError(s.error));
       if (s.ok) {
         const withPosts = s.value.sources.filter((x) => x.postCount > 0 || (x.peopleCount ?? 0) > 0);
         setSources(withPosts);

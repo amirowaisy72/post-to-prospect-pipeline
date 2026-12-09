@@ -145,6 +145,23 @@ def is_admin_mode_message(message: str) -> bool:
     return "administrator mode" in text or "run as administrator" in text
 
 
+NETWORK_MESSAGE = (
+    "BitBrowser could not reach its service (network/DNS). Check the "
+    "internet connection, keep BitBrowser open and signed in, then "
+    "retry — LeadHunter will also retry automatically."
+)
+
+
+def is_network_message(message: str) -> bool:
+    text = (message or "").lower()
+    return any(pattern in text for pattern in (
+        "enotfound", "eai_again", "getaddrinfo", "dns",
+        "network is unreachable", "connection reset",
+        "connection refused", "socket hang up", "etimedout",
+        "serviceapi", "bitbrowser.cn",
+    ))
+
+
 def agent_is_elevated() -> bool | None:
     """Windows: is THIS agent process elevated? BitBrowser's own
     elevation cannot be read through its Local API, so this is only
@@ -251,6 +268,10 @@ class BitBrowserClient:
                 raise BitBrowserError(
                     ADMIN_MODE_MESSAGE, transient=True,
                     code="bitbrowser-admin", action_required=True)
+            if is_network_message(msg):
+                raise BitBrowserError(
+                    NETWORK_MESSAGE, transient=True,
+                    code="bitbrowser-network", action_required=True)
             raise BitBrowserError(
                 f"BitBrowser refused {path}"
                 + (f": {msg}" if msg else

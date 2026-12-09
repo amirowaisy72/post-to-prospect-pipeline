@@ -50,6 +50,7 @@ answered twice.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -77,6 +78,7 @@ __all__ = [
     "draft_reply",
     "split_messages",
     "set_watch",
+    "restore_watch",
     "clear_watch",
     "is_watching",
     "watch_account_id",
@@ -423,8 +425,8 @@ def split_messages(text: str, max_parts: int = 2, max_chars: int = 500) -> list[
 
 
 # ----------------------------------------------------------------------
-# Watcher state (in memory only — a restart forgets it; the app
-# re-sends the watch list when it sees watching=false)
+# Watcher state (persisted per account so an agent restart restores
+# the owner's already-approved watch list; Stop/unwatch clears it)
 # ----------------------------------------------------------------------
 # "Review replies before sending" is ON unless the owner switches it off.
 REVIEW_DEFAULT = True
@@ -443,10 +445,32 @@ _STOP = threading.Event()
 _WAKE = threading.Event()  # new work for the drafter
 
 
+def _watch_setting(account_id: str) -> str:
+    return f"chatWatch:{account_id}"
+
+
+def _persist_watch_locked() -> None:
+    account_id = str(_WATCH.get("account_id") or "")
+    if not account_id:
+        return
+    try:
+        db.set_setting(_watch_setting(account_id), json.dumps({
+            "accountId": account_id,
+            "threads": list(_WATCH.get("threads") or []),
+            "script": dict(_WATCH.get("script") or {}),
+            "model": _WATCH.get("model") or DEFAULT_MODEL,
+            "ollamaUrl": _WATCH.get("ollama_url") or "",
+            "dailyCap": int(_WATCH.get("daily_cap") or 0),
+            "reviewReplies": bool(_WATCH.get("review", REVIEW_DEFAULT)),
+        }))
+    except Exception:
+        pass
+
+
 def set_watch(config: dict) -> None:
-    """Replace the watch list + script (memory only). Replies are
-    always drafted by the local model; a cloud provider / model name
-    in the config is ignored."""
+    """Replace + persist the approved watch list + script. Replies
+    are always drafted by the local model; a cloud provider / model
+    name in the config is ignored."""
     with _WATCH_LOCK:
         _WATCH.update(
             {
@@ -462,15 +486,45 @@ def set_watch(config: dict) -> None:
                 "review": bool(config.get("reviewReplies", REVIEW_DEFAULT)),
             }
         )
+        _persist_watch_locked()
     _STOP.clear()
     if _WATCH.get("review"):
         db.hold_ready_replies()  # review just switched on: unapproved drafts wait for you too
     _WAKE.set()
 
 
+def restore_watch(account_id: str) -> bool:
+    """Restore this process account's persisted approved watcher.
+    Done/completed/forgotten threads are dropped; owner Stop wins."""
+    account_id = (account_id or "").strip()
+    if not account_id or stopped_by_owner():
+        return False
+    if is_watching() and watch_account_id() == account_id:
+        return True
+    try:
+        config = json.loads(db.get_setting(_watch_setting(account_id), "") or "{}")
+    except Exception:
+        return False
+    if not isinstance(config, dict) or config.get("accountId") != account_id:
+        return False
+    threads = []
+    for thread in config.get("threads") or []:
+        if not isinstance(thread, dict) or not thread.get("threadId"):
+            continue
+        row = db.get_chat_thread(thread["threadId"])
+        if row is not None and row.get("status") in ("done", "completed"):
+            continue
+        threads.append(thread)
+    config = {**config, "threads": threads}
+    set_watch(config)
+    return True
+
+
 def clear_watch() -> None:
-    """Forget the watch list and script. Called on stop."""
+    """Forget the watch list and script, including its persisted
+    copy. Called on stop/unwatch so it cannot auto-resume."""
     with _WATCH_LOCK:
+        account_id = str(_WATCH.get("account_id") or "")
         _WATCH.update(
             {
                 "active": False,
@@ -482,6 +536,11 @@ def clear_watch() -> None:
                 "daily_cap": 0,
             }
         )
+    if account_id:
+        try:
+            db.set_setting(_watch_setting(account_id), "")
+        except Exception:
+            pass
 
 
 def is_watching() -> bool:
@@ -523,6 +582,7 @@ def add_watch_thread(account_id: str, thread: dict) -> bool:
             "topic": thread.get("topic") or "",
             "endGoal": thread.get("endGoal") or "",
         }]
+        _persist_watch_locked()
     _WAKE.set()
     return True
 

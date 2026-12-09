@@ -15,6 +15,8 @@ import {
 } from "react";
 import { toast } from "sonner";
 
+import { isAgentDownError } from "./agent-error";
+
 import {
   agentBrowserRelaunch,
   agentLogs,
@@ -22,6 +24,7 @@ import {
   agentSessionCheck,
   agentSignin,
   agentStatus,
+  agentsGet,
   agentUnwatch,
   chatComplete,
   chatFirstMessage,
@@ -264,6 +267,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [chatStopped, setChatStopped] = useState(false);
   const chatStoppedRef = useRef(false);
   const chatWatchInFlight = useRef<Promise<boolean> | null>(null);
+  const chatWatchFailure = useRef("");
   chatStoppedRef.current = chatStopped;
   const [auditProgress, setAuditProgress] = useState<AuditProgress | null>(null);
 
@@ -1039,7 +1043,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       refreshChatLive: async (openThreadId) => {
         const s = stateRef.current;
         const health = await chatHealth(s.settings.agentUrl, s.activeAccountId);
-        if (!health.ok) return { online: false, watching: false };
+        if (!health.ok)
+          return { online: !isAgentDownError(health.error), watching: false };
         const threads = await chatThreads(s.settings.agentUrl, {
           light: true,
           accountId: s.activeAccountId,
@@ -1098,7 +1103,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (!accountId || !account) return true;
             const active = svc.threadsForAccount(s, accountId)
               .filter((t) => t.status === "active" && t.channel !== "comment");
-            if (active.length === 0) return true;
+            // Arm the watcher even with no active chats yet; the
+            // agent persists it and restores it after restart.
             const r = await chatWatch(s.settings.agentUrl, {
               accountId,
               threads: active.map((t) => ({
@@ -1118,16 +1124,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               if (/chatting is stopped/i.test(r.error)) {
                 chatStoppedRef.current = true;
                 setChatStopped(true);
-              } else {
+              } else if (!/not linked to an agent|stale account/i.test(r.error)) {
                 failures.push(`${account.name}: ${r.error}`);
               }
               return false;
             }
             return true;
           }));
-          if (failures.length > 0) {
-            toast.error(tr("Chat watcher failed: {error}", { error: failures.join(" · ") }));
+          const failureText = failures.join(" · ");
+          if (failureText && failureText !== chatWatchFailure.current) {
+            toast.error(tr("Chat watcher failed: {error}", { error: failureText }));
           }
+          chatWatchFailure.current = failureText;
           return results.every(Boolean);
         })();
         chatWatchInFlight.current = run;
@@ -1279,9 +1287,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     .map((t) => t.id)
     .join(",");
   useEffect(() => {
-    if (hydrated && activeKey) void value.sendChatWatch();
+    if (!hydrated) return;
+    void value.sendChatWatch();
+    const retry = window.setInterval(() => void value.sendChatWatch(), 60000);
+    return () => window.clearInterval(retry);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey, hydrated, state.activeAccountId, state.workingAsAll]);
+
+  // A browser with stale local data (old "Master" account) must not
+  // sit on an account the agent does not serve: reconcile to
+  // Working as all, preserving the Agents online count.
+  useEffect(() => {
+    if (!hydrated || state.workingAsAll) return;
+    let off = false;
+    void agentsGet(state.settings.agentUrl).then((r) => {
+      if (off || !r.ok) return;
+      const served = (r.value.agents ?? []).map((a) => a.accountId).filter(Boolean);
+      if (served.length > 0 && !served.includes(stateRef.current.activeAccountId)) {
+        setState((s) => ({ ...s, workingAsAll: s.accounts.length > 0 }));
+      }
+    });
+    return () => {
+      off = true;
+    };
+  }, [hydrated, state.settings.agentUrl, state.workingAsAll]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

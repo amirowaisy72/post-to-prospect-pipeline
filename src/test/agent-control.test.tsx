@@ -364,6 +364,46 @@ describe("Agent Control page", () => {
     });
   });
 
+  it("Working as all stale Master: header 2/2 and status card online agree", async () => {
+    const seed = seedState();
+    seed.accounts = [
+      { ...seed.accounts[0]!, id: "acc-b37fe7d3", name: "Master" },
+      { ...seed.accounts[0]!, id: "acc-1", name: "BT1" },
+      { ...seed.accounts[0]!, id: "acc-2", name: "BT2" },
+    ];
+    seed.activeAccountId = "acc-b37fe7d3";
+    seed.defaultAccountId = "acc-b37fe7d3";
+    seed.workingAsAll = true;
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+    const base = agentUpFetch();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path.includes("/agent/activity")) return jsonResponse({
+        state: "idle", detail: "", watching: true,
+        watchingAccounts: ["acc-1", "acc-2"], agentsOnline: 2, agentsTotal: 2,
+      });
+      if (path.endsWith("/agent/agents")) return jsonResponse({
+        multiAgent: true, backend: "bitbrowser",
+        agents: ["acc-1", "acc-2"].map((accountId, i) => ({
+          accountId, facebookName: "", profileId: `p${i}`, port: 8001 + i,
+          role: i ? "sidecar" : "hub", status: "running",
+          activity: { state: "idle", detail: "", watching: true },
+          browser: "alive", sendsToday: 0, lastError: null,
+          startedAt: null, logFile: "", stableMode: null,
+        })),
+      });
+      if (path.includes("/agent/status")) return jsonResponse({
+        ...STATUS, staleAccount: true, accountId: "acc-1",
+      });
+      return (base as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+    }));
+    await renderAt("/agent-control");
+    expect(await screen.findByText(/Agents online 2\/2/)).toBeInTheDocument();
+    expect(await screen.findByText("Online")).toBeInTheDocument();
+    expect(screen.queryByText("Agent offline")).toBeNull();
+    expect(screen.queryByText(/Chat agent is not running/)).toBeNull();
+  });
+
   it("shows the list error plainly when BitBrowser answers but its profile list fails", async () => {
     const fetchMock = agentUpFetch("ok", {
       profileCount: 0,

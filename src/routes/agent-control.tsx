@@ -37,6 +37,7 @@ import type {
   SessionDiagnostic,
 } from "@/lib/chat-client";
 import { bitbrowserGet, bitbrowserSave } from "@/lib/chat-client";
+import { isAgentDownError } from "@/lib/agent-error";
 import { fmtAgo } from "@/lib/format";
 import {
   dailyChatLimit,
@@ -156,7 +157,7 @@ function AgentControl() {
       setStatus(s.value);
       setStatusError(null);
     } else {
-      setStatus(null);
+      if (isAgentDownError(s.error)) setStatus(null);
       setStatusError(s.error);
     }
     const l = await refreshAgentLogs();
@@ -373,8 +374,8 @@ function AgentControl() {
         </CardHeader>
         <CardContent>
           {statusError && !status ? (
-            <EmptyState title={tr("Agent offline")}>
-              {statusError} {tr("Check the agent window (run-agent.bat) — if it is closed, start it again.")}
+            <EmptyState title={tr(isAgentDownError(statusError) ? "Agent offline" : "Agent busy")}>
+              {statusError} {isAgentDownError(statusError) && tr("Check the agent window (run-agent.bat) — if it is closed, start it again.")}
             </EmptyState>
           ) : !status ? (
             <EmptyState title={tr("Checking agent…")} />
