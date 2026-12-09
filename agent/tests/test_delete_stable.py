@@ -587,6 +587,36 @@ class TestStableLoop:
         assert cfg["state"] == "paused"
         assert "checkpoint" in cfg["lastError"]
 
+    def test_transient_bitbrowser_failure_waits_without_fail_count(self):
+        _enable_due()
+        cfg = stable_mode.get_config("A")
+        cfg["fails"] = 2
+        stable_mode.save_config("A", cfg)
+        worker = _FakeWorker((False, "BitBrowser is not answering on http://127.0.0.1:54345."))
+        out = stable_mode.publish_one(
+            "A", "post", lambda acc, fn: fn(object()), now=NOW,
+            generate=lambda *a, **k: ("", "down"), fetch=lambda t: [],
+            worker_factory=lambda: worker)
+        assert out == "waiting"
+        cfg = stable_mode.get_config("A")
+        assert cfg["state"] == "waiting"
+        assert cfg["fails"] == 2
+        assert cfg["lastErrorAt"] == NOW.isoformat()
+        assert cfg["nextPostAt"] == (NOW + timedelta(minutes=5)).isoformat()
+        assert stable_mode.clear_transient_bitbrowser_errors(["A"], now=NOW) == ["A"]
+        cfg = stable_mode.get_config("A")
+        assert cfg["lastError"] == "" and cfg["lastErrorAt"] is None
+        assert cfg["nextPostAt"] == (NOW + timedelta(minutes=1)).isoformat()
+
+    def test_admin_error_is_not_cleared_as_transient(self):
+        _enable_due()
+        cfg = stable_mode.get_config("A")
+        cfg["lastError"] = "BitBrowser must be relaunched as administrator"
+        cfg["lastErrorAt"] = NOW.isoformat()
+        stable_mode.save_config("A", cfg)
+        assert stable_mode.clear_transient_bitbrowser_errors(["A"], now=NOW) == []
+        assert "administrator" in stable_mode.get_config("A")["lastError"]
+
     def test_unconfirmed_never_resent_and_pauses(self):
         _enable_due()
         worker = _FakeWorker((False, "sent but not confirmed - check Facebook"))
@@ -628,7 +658,7 @@ class TestStableEndpoints:
         r = http.get("/agent/status", params={"accountId": "A"})
         assert r.json()["stableMode"]["enabled"] is True
 
-    def test_hub_saves_stable_mode_in_shared_db_without_sidecar_round_trip(self, client, monkeypatch):
+    def test_hub_routes_stable_mode_to_owner_and_shared_db(self, client, monkeypatch):
         main, http = client
         bitbrowser.set_backend(BACKEND_BITBROWSER)
         bitbrowser.set_profiles({"A": "pa", "B": "pb"})
@@ -636,7 +666,8 @@ class TestStableEndpoints:
 
         def fake_forward(port, method, path, query, body):
             forwarded.append((port, method, path))
-            return 200, json.dumps({"enabled": True}).encode(), "application/json"
+            view = stable_mode.set_enabled("B", True, "x")
+            return 200, json.dumps(view).encode(), "application/json"
 
         monkeypatch.setattr(main, "_forward_to_sidecar", fake_forward)
         r = http.post("/agent/stable-mode",
@@ -644,9 +675,9 @@ class TestStableEndpoints:
         assert r.status_code == 200
         r = http.get("/agent/stable-mode", params={"accountId": "B"})
         assert r.status_code == 200
-        # Shared DB: hub persists for sidecar accounts directly, so a
-        # slow/dead sidecar cannot fail the save.
-        assert forwarded == []
+        # Save routes to the owning sidecar; shared DB makes the
+        # saved config visible to the hub immediately.
+        assert forwarded == [(8002, "POST", "/agent/stable-mode")]
         assert r.json()["topic"] == "x"
 
     def test_probe_carries_stable_mode(self, monkeypatch):

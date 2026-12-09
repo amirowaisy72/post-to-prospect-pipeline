@@ -222,11 +222,22 @@ function Agents() {
           : "",
       });
       if (r.ok) {
+        const wantedPost = postDrafts[accountId]
+          ? new Date(postDrafts[accountId]).getTime() : null;
+        const wantedStory = storyDrafts[accountId]
+          ? new Date(storyDrafts[accountId]).getTime() : null;
+        const savedPost = r.value.nextPostAt ? new Date(r.value.nextPostAt).getTime() : null;
+        const savedStory = r.value.nextStoryAt ? new Date(r.value.nextStoryAt).getTime() : null;
+        if (r.value.enabled && ((wantedPost !== null && savedPost !== wantedPost) ||
+            (wantedStory !== null && savedStory !== wantedStory))) {
+          setRunNote(`${tr("Could not save stable mode:")} ${tr("the agent returned a different time — please save again.")}`);
+          return;
+        }
         dirtyStable.current[accountId] = false;
         mergeStable(accountId, r.value);
         setRunNote(
           r.value.enabled
-            ? `${tr("Stable mode on for")} ${displayName(accountId)} — ${tr("one post and one story a day about")} ${r.value.topic}.`
+            ? `${tr("Saved")} — ${tr("Stable mode on for")} ${displayName(accountId)}${r.value.nextDueAt ? ` · ${tr("Next due")} ${fmtDate(r.value.nextDueAt)}` : ""}.`
             : `${tr("Stable mode off for")} ${displayName(accountId)}.`,
         );
       } else {
@@ -436,7 +447,11 @@ function Agents() {
                               </div>
                             )}
                             {stable?.lastError && (
-                              <p className="text-sm text-destructive">{stable.lastError}</p>
+                              <p className="text-sm text-destructive">
+                                {stable.lastErrorAt
+                                  ? `${tr("Last error")} ${fmtDate(stable.lastErrorAt)}: ${stable.lastError}`
+                                  : stable.lastError}
+                              </p>
                             )}
                           </>
                         )}

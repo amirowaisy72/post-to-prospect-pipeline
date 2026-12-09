@@ -149,8 +149,13 @@ def test_manual_stable_time_utc_early_morning_local():
 def test_stable_save_for_sidecar_account_via_hub_shared_db(monkeypatch):
     bitbrowser.set_backend(bitbrowser.BACKEND_BITBROWSER)
     bitbrowser.set_profiles({"acc-a": "pa", "acc-b": "pb"})
+    # Owning sidecar does not answer the save: hub shared-DB fallback.
+    monkeypatch.setattr(main._agents, "multi_agent_active", lambda: True)
+    monkeypatch.setattr(main._agents, "is_sidecar", lambda: False)
+    monkeypatch.setattr(main._agents, "hub_account_id", lambda: "acc-a")
+    monkeypatch.setattr(main._agents, "port_for_account", lambda a: 8002)
     monkeypatch.setattr(main, "_forward_to_sidecar",
-                        lambda *a: (_ for _ in ()).throw(AssertionError("forwarded")))
+                        lambda *a: (502, b'{"detail":"not answering"}', "application/json"))
     http = TestClient(main.app)
     r = http.post("/agent/stable-mode", json={
         "accountId": "acc-b", "enabled": True, "topic": "stocks",
@@ -336,3 +341,211 @@ def test_stable_overdue_manual_after_midnight_runs_and_recovery_scoped():
     assert stable_mode.recover_publishing(now=now, account_ids=["acc-a"]) == []
     with db._connect() as conn:
         assert conn.execute("SELECT state FROM stable_actions WHERE id='x1'").fetchone()[0] == "publishing"
+
+
+# 1.8.11 screenshot: persisted natural run, BT1 terminal failed
+# administrator-mode, BT2 stopped after timeout. It must not
+# resurrect as in-progress/waiting, and Pause/Stop must settle.
+def test_persisted_failed_admin_plus_stopped_does_not_resurrect():
+    db.set_setting("centralRuns:v1", json.dumps({"sourcing": {
+        "id": "old", "kind": "sourcing", "state": "waiting",
+        "running": False, "paused": False, "stopRequested": False,
+        "mode": "natural", "round": 1, "rounds": 0,
+        "phase": "working",
+        "accounts": [
+            {"accountId": "acc-a", "status": "failed",
+             "detail": "BitBrowser refused /browser/open: relaunch client in administrator mode",
+             "waitingFor": "bitbrowser-admin", "attempts": 1},
+            {"accountId": "acc-b", "status": "stopped",
+             "detail": "Stop timed out — the job did not confirm stopping.",
+             "accountStopped": True, "jobId": "jb"},
+        ]}}))
+    central._RUNS.clear(); central._LIVE.clear(); central._LOADED = False
+    run = central.recover()["sourcing"]
+    assert run["live"] is False and run["running"] is False
+    assert run["state"] == "stopped"
+    assert run["counts"] == {"failed": 1, "stopped": 1}
+    paused = central.pause("sourcing")
+    assert paused["state"] == "stopped" and paused["live"] is False
+    stopped = central.stop("sourcing")
+    assert stopped["state"] == "stopped"
+    assert [a["status"] for a in stopped["accounts"]] == ["failed", "stopped"]
+
+
+def test_persisted_waiting_admin_recovers_interrupted_and_stop_settles():
+    db.set_setting("centralRuns:v1", json.dumps({"sourcing": {
+        "id": "old", "kind": "sourcing", "state": "waiting",
+        "running": True, "paused": False, "stopRequested": False,
+        "mode": "natural", "round": 1, "rounds": 0,
+        "accounts": [
+            {"accountId": "acc-a", "status": "waiting",
+             "detail": "Waiting to retry — BitBrowser needs administrator mode",
+             "waitingFor": "bitbrowser-admin", "attempts": 1},
+            {"accountId": "acc-b", "status": "stopped",
+             "detail": "Stop timed out.", "accountStopped": True},
+        ]}}))
+    central._RUNS.clear(); central._LIVE.clear(); central._LOADED = False
+    run = central.recover()["sourcing"]
+    assert run["live"] is False and run["running"] is False
+    assert run["state"] == "interrupted"
+    assert run["accounts"][0]["status"] == "interrupted"
+    assert "administrator mode" in run["accounts"][0]["detail"]
+    assert run["accounts"][0]["waitingFor"] is None
+    paused = central.pause("sourcing")
+    assert paused["state"] == "interrupted"
+    stopped = central.stop("sourcing")
+    assert stopped["state"] == "stopped"
+    assert stopped["accounts"][0]["status"] == "stopped"
+
+
+def test_activity_reports_live_central_waiting_admin(monkeypatch):
+    central._RUNS["sourcing"] = {
+        "id": "live-run", "kind": "sourcing", "state": "waiting",
+        "running": True, "paused": False, "stopRequested": False,
+        "mode": "natural", "round": 1, "rounds": 0,
+        "accounts": [
+            {"accountId": "acc-a", "status": "waiting",
+             "detail": "Waiting to retry — BitBrowser needs administrator mode",
+             "waitingFor": "bitbrowser-admin"},
+            {"accountId": "acc-b", "status": "stopped",
+             "detail": "Stop timed out."},
+        ]}
+    central._LIVE.add("live-run")
+    monkeypatch.setattr(main._agents, "multi_agent_active", lambda: True)
+    monkeypatch.setattr(main._agents, "is_sidecar", lambda: False)
+    monkeypatch.setattr(main._agents, "hub_account_id", lambda: "acc-a")
+    monkeypatch.setattr(main._agents, "sidecar_accounts", lambda: ["acc-b"])
+    monkeypatch.setattr(main._agents, "port_for_account", lambda a: 8002)
+    monkeypatch.setattr(
+        main._agents, "http_json",
+        lambda *a, **k: (200, {"state": "idle", "detail": "",
+                               "watching": False, "watchingThreads": 0}))
+    view = main.agent_activity_endpoint()
+    assert view["state"] == "busy"
+    assert view["busyAccounts"] == ["acc-a"]
+    assert "administrator mode" in view["detail"]
+
+
+# 1.8.11: exact manual BT2 schedule 12/09/2026 02:14 AM PKT.
+def test_manual_bt2_0214_survives_restart_and_posts_at_due():
+    pkt = timezone(timedelta(hours=5))
+    saved = stable_mode.set_enabled(
+        "acc-b", True, "Stock market learning",
+        now=datetime(2026, 12, 8, 23, 0, tzinfo=pkt),
+        next_post_at="2026-12-08T21:14:00+00:00", next_story_at="")
+    assert saved["manualPost"] is True
+    assert saved["nextDueAt"] == "2026-12-08T21:14:00+00:00"
+    assert datetime.fromisoformat(saved["nextStoryAt"]) > datetime(
+        2026, 12, 9, 4, 14, tzinfo=pkt)
+    # Simulated restart: config is re-read from the shared DB.
+    after_restart = stable_mode.status_view(
+        "acc-b", now=datetime(2026, 12, 9, 2, 13, tzinfo=pkt))
+    assert after_restart["nextDueAt"] == saved["nextDueAt"]
+
+    class Worker:
+        calls = []
+        def create_post(self, page, text, image_path, ctx):
+            self.calls.append((text, image_path))
+            return True, "post published"
+        def create_story(self, page, text, image_path, ctx):
+            return True, "story published"
+
+    worker = Worker()
+    out = stable_mode.tick(
+        lambda acc, fn: fn(object()), busy=lambda: "",
+        now=datetime(2026, 12, 9, 2, 14, 30, tzinfo=pkt),
+        generate=lambda *a, **k: ("", "down"), fetch=lambda topic: [],
+        worker_factory=lambda: worker)
+    assert out == "acc-b"
+    assert len(worker.calls) == 1
+    assert stable_mode.get_config("acc-b")["lastError"] == ""
+
+
+def test_stable_save_routes_to_bt2_owner_then_falls_back(monkeypatch):
+    monkeypatch.setattr(main._agents, "multi_agent_active", lambda: True)
+    monkeypatch.setattr(main._agents, "is_sidecar", lambda: False)
+    monkeypatch.setattr(main._agents, "hub_account_id", lambda: "acc-a")
+    monkeypatch.setattr(main._agents, "port_for_account", lambda a: 8002)
+    seen = {}
+    def owner_save(port, method, path, query, body):
+        seen.update(port=port, method=method, path=path,
+                    body=json.loads(body))
+        view = stable_mode.set_enabled(
+            "acc-b", True, "stocks",
+            next_post_at="2999-01-01T02:14:00+00:00", next_story_at="")
+        return 200, json.dumps(view).encode(), "application/json"
+    monkeypatch.setattr(main, "_forward_to_sidecar", owner_save)
+    http = TestClient(main.app)
+    r = http.post("/agent/stable-mode", json={
+        "accountId": "acc-b", "enabled": True, "topic": "stocks",
+        "nextPostAt": "2999-01-01T02:14:00+00:00", "nextStoryAt": ""})
+    assert r.status_code == 200
+    assert seen["port"] == 8002 and seen["path"] == "/agent/stable-mode"
+    assert r.json()["nextPostAt"] == "2999-01-01T02:14:00+00:00"
+    # Sidecar Running in Agents but save round-trip fails: still saved.
+    monkeypatch.setattr(main, "_forward_to_sidecar",
+                        lambda *a: (502, b'{"detail":"slow"}', "application/json"))
+    r = http.post("/agent/stable-mode", json={
+        "accountId": "acc-b", "enabled": True, "topic": "stocks",
+        "nextPostAt": "2999-01-02T02:14:00+00:00", "nextStoryAt": ""})
+    assert r.status_code == 200
+    assert r.json()["nextPostAt"] == "2999-01-02T02:14:00+00:00"
+    assert stable_mode.get_config("acc-b")["manualPost"] is True
+
+
+def test_stable_page_did_not_load_plain_retry_backoff_and_clear():
+    pkt = timezone(timedelta(hours=5))
+    now = datetime(2026, 12, 9, 13, 40, tzinfo=pkt)
+    for account in ("acc-a", "acc-b"):
+        cfg = stable_mode.get_config(account)
+        cfg.update(enabled=True, topic="stocks", state="error",
+                   nextPostAt=datetime(2026, 12, 9, 13, 50, tzinfo=pkt).isoformat(),
+                   nextStoryAt=datetime(2026, 12, 9, 18, 0, tzinfo=pkt).isoformat(),
+                   lastError="page did not load",
+                   lastErrorAt=datetime(2026, 12, 9, 13, 35, tzinfo=pkt).isoformat())
+        stable_mode.save_config(account, cfg)
+        view = stable_mode.status_view(account, now=now)
+        assert view["state"] == "waiting"
+        assert view["lastErrorAt"].startswith("2026-12-09T13:35")
+        assert "Facebook page did not load" in view["lastError"]
+        assert "retry automatically" in view["lastError"]
+        assert "BitBrowser" in view["lastError"]
+    out = stable_mode._failure_outcome(
+        "acc-b", "post", "page did not load", now,
+        __import__("random").Random(1), lambda m: None)
+    cfg = stable_mode.get_config("acc-b")
+    assert out == "waiting" and cfg["fails"] == 1
+    assert cfg["nextPostAt"] == (now + timedelta(minutes=5)).isoformat()
+    assert "retry automatically at 13:45" in cfg["lastError"]
+    out = stable_mode._failure_outcome(
+        "acc-b", "post", "page did not load", now + timedelta(minutes=5),
+        __import__("random").Random(1), lambda m: None)
+    cfg = stable_mode.get_config("acc-b")
+    assert cfg["fails"] == 2
+    assert cfg["nextPostAt"] == (now + timedelta(minutes=20)).isoformat()
+    cleared = stable_mode.clear_transient_bitbrowser_errors(
+        ["acc-a", "acc-b"], now=now + timedelta(minutes=6))
+    assert cleared == ["acc-a", "acc-b"]
+    assert stable_mode.get_config("acc-b")["lastError"] == ""
+    assert stable_mode.get_config("acc-b")["nextPostAt"] == (
+        now + timedelta(minutes=7)).isoformat()
+
+
+def test_header_activity_bt2_running_idle_stable_retry(monkeypatch):
+    cfg = stable_mode.get_config("acc-b")
+    cfg.update(enabled=True, topic="stocks", state="waiting",
+               lastError="page did not load")
+    stable_mode.save_config("acc-b", cfg)
+    assert main._db_activity("acc-b")["detail"] == "stable mode retry scheduled"
+    monkeypatch.setattr(main._agents, "multi_agent_active", lambda: True)
+    monkeypatch.setattr(main._agents, "is_sidecar", lambda: False)
+    monkeypatch.setattr(main._agents, "hub_account_id", lambda: "acc-a")
+    monkeypatch.setattr(main._agents, "sidecar_accounts", lambda: ["acc-b"])
+    monkeypatch.setattr(main._agents, "port_for_account", lambda a: 8002)
+    monkeypatch.setattr(main._agents, "http_json", lambda *a, **k: (
+        200, {"state": "idle", "detail": "stable mode retry scheduled",
+              "watching": False, "watchingThreads": 0}))
+    view = main.agent_activity_endpoint()
+    assert view["agentsOnline"] == 2 and view["agentsTotal"] == 2
+    assert view["state"] == "idle" and view["watching"] is False
+    assert view["detail"] == "stable mode retry scheduled"

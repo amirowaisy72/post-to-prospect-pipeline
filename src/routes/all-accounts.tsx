@@ -246,7 +246,7 @@ function CentralRunPanel({
             <Pause /> {busyAction("pause") ? tr("Pausing…") : controlLabel(kind, "pause")}
           </Button>
         )}
-        {display === "paused" && (
+        {active && display === "paused" && (
           <Button
             variant="outline"
             size="sm"

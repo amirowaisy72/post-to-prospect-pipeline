@@ -104,13 +104,17 @@ export function AgentStatusBadge({ allAccounts = false }: { allAccounts?: boolea
             const watching = act.watchingAccounts?.length ?? 0;
             label =
                 allAccounts && total > 1
-                    ? `Agent free · watching ${watching}/${total}`
-                    : "Agent free · watching";
+                    ? `Agents online ${act.agentsOnline ?? total}/${total} · idle · watching chats ${watching}/${total}`
+                    : "Agent online · idle · watching chats";
             if (unreachable.length > 0)
                 label += ` · ${unreachable.length} not answering`;
         } else {
-            dot = "bg-muted-foreground";
-            label = "Agent free · not watching";
+            dot = "bg-green-500";
+            label =
+                allAccounts && (act.agentsTotal ?? 0) > 1
+                    ? `Agents online ${act.agentsOnline ?? act.agentsTotal}/${act.agentsTotal} · idle · not watching chats`
+                    : "Agent online · idle · not watching chats";
+            if (act.detail) label += ` · ${act.detail}`;
             if (unreachable.length > 0)
                 label += ` · ${unreachable.length} not answering`;
         }
