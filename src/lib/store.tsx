@@ -268,6 +268,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const chatStoppedRef = useRef(false);
   const chatWatchInFlight = useRef<Promise<boolean> | null>(null);
   const chatWatchFailure = useRef("");
+  const chatWatchBusy = useRef({ text: "", count: 0, shown: false });
+  const chatWatchRetry = useRef<number | null>(null);
   chatStoppedRef.current = chatStopped;
   const [auditProgress, setAuditProgress] = useState<AuditProgress | null>(null);
 
@@ -449,6 +451,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           pick(s.activeAccountId) || pick(s.defaultAccountId) || accounts[0]?.id || "",
         defaultAccountId: pick(s.defaultAccountId) || accounts[0]?.id || "",
         workingAsAll: s.workingAsAll === true && accounts.length > 0,
+        staleAccountIds: arrays<string>(s.staleAccountIds).filter((id) =>
+          accounts.some((a) => a.id === id)),
+        agentKnownAccountIds: arrays<string>(s.agentKnownAccountIds),
         settings: svc.mergeSettings(createDefaultSettings(), s.settings),
       }));
       return true;
@@ -1093,7 +1098,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const s = stateRef.current;
           const workingAsAll = s.workingAsAll === true;
           const accountIds = workingAsAll
-            ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
+            ? s.accounts.filter((a) => a.status === "active"
+              && !(s.staleAccountIds ?? []).includes(a.id)).map((a) => a.id)
             : [s.activeAccountId];
           const failures: string[] = [];
           const results = await Promise.all(accountIds.map(async (accountId) => {
@@ -1132,8 +1138,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             return true;
           }));
           const failureText = failures.join(" · ");
-          if (failureText && failureText !== chatWatchFailure.current) {
-            toast.error(tr("Chat watcher failed: {error}", { error: failureText }));
+          const busyOnly = failureText !== "" && failures.every((f) =>
+            /agent is busy|did not answer this request|took too long to answer/i.test(f));
+          if (busyOnly) {
+            // Refresh/startup can briefly contend with sidecars.
+            // Retry silently; only a persistent busy failure is
+            // actionable enough for a red toast.
+            const busy = chatWatchBusy.current;
+            if (busy.text === failureText) busy.count += 1;
+            else chatWatchBusy.current = { text: failureText, count: 1, shown: false };
+            if (chatWatchBusy.current.count >= 3 && !chatWatchBusy.current.shown) {
+              toast.error(tr("Chat watcher failed: {error}", { error: failureText }));
+              chatWatchBusy.current.shown = true;
+            } else if (chatWatchRetry.current === null) {
+              const delay = chatWatchBusy.current.count === 1 ? 5000 : 15000;
+              chatWatchRetry.current = window.setTimeout(() => {
+                chatWatchRetry.current = null;
+                void value.sendChatWatch();
+              }, delay);
+            }
+          } else {
+            chatWatchBusy.current = { text: "", count: 0, shown: false };
+            if (failureText && failureText !== chatWatchFailure.current) {
+              toast.error(tr("Chat watcher failed: {error}", { error: failureText }));
+            }
           }
           chatWatchFailure.current = failureText;
           return results.every(Boolean);
@@ -1211,11 +1239,51 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return true;
       },
       // --- Agent Control (no toasts — the page renders outcomes) ---
-      refreshAgentStatus: () =>
-        agentStatus(
-          stateRef.current.settings.agentUrl,
-          stateRef.current.activeAccountId,
-        ),
+      refreshAgentStatus: async () => {
+        const s = stateRef.current;
+        const visible = s.accounts.filter((a) =>
+          !(s.staleAccountIds ?? []).includes(a.id));
+        const accountId = s.workingAsAll
+          ? (visible.find((a) => a.id === s.defaultAccountId)?.id
+            ?? visible[0]?.id ?? s.activeAccountId)
+          : s.activeAccountId;
+        let r = await agentStatus(s.settings.agentUrl, accountId);
+        if (!r.ok && /agent is busy|did not answer|took too long|not answering/i.test(r.error)) {
+          // Status is a health read and must not contradict the
+          // header. Retry once silently, then fall back to the
+          // aggregated agents view (same source as Agents online).
+          await new Promise((resolve) => window.setTimeout(resolve, 750));
+          r = await agentStatus(s.settings.agentUrl, accountId);
+          if (!r.ok) {
+            const agents = await agentsGet(s.settings.agentUrl);
+            const entry = agents.ok
+              ? agents.value.agents.find((a) => a.accountId === accountId && a.status === "running")
+                ?? agents.value.agents.find((a) => a.status === "running")
+              : undefined;
+            if (entry) {
+              return {
+                ok: true as const,
+                value: {
+                  online: true,
+                  profile: entry.profileId || entry.accountId,
+                  profileExists: !!entry.profileId,
+                  headed: false,
+                  browser: entry.browser === "alive" || entry.browser === "dead"
+                    ? entry.browser : "not-started" as const,
+                  watching: !!entry.activity?.watching,
+                  watchedThreads: 0,
+                  chatStartBusy: false,
+                  lastSessionCheck: null,
+                  sendsToday: entry.sendsToday ?? 0,
+                  sendsTodayDate: new Date().toISOString().slice(0, 10),
+                  stableMode: entry.stableMode ?? null,
+                },
+              };
+            }
+          }
+        }
+        return r;
+      },
       runAgentSessionCheck: () =>
         agentSessionCheck(
           stateRef.current.settings.agentUrl,
@@ -1294,23 +1362,64 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeKey, hydrated, state.activeAccountId, state.workingAsAll]);
 
-  // A browser with stale local data (old "Master" account) must not
-  // sit on an account the agent does not serve: reconcile to
-  // Working as all, preserving the Agents online count.
+  // Reconcile browser-local accounts with the mapped accounts the
+  // agent actually serves. A default browser may contain only old
+  // Master while Chrome/agent serve BT1/BT2: import BT1/BT2 locally,
+  // retain Master and all its data, but hide Master from the selector.
+  // This runs in Working-as-all too; the old effect stopped there,
+  // which left Master in the dropdown in the partner screenshot.
   useEffect(() => {
-    if (!hydrated || state.workingAsAll) return;
+    if (!hydrated) return;
     let off = false;
-    void agentsGet(state.settings.agentUrl).then((r) => {
+    const reconcile = async () => {
+      const r = await agentsGet(stateRef.current.settings.agentUrl);
       if (off || !r.ok) return;
-      const served = (r.value.agents ?? []).map((a) => a.accountId).filter(Boolean);
-      if (served.length > 0 && !served.includes(stateRef.current.activeAccountId)) {
-        setState((s) => ({ ...s, workingAsAll: s.accounts.length > 0 }));
-      }
-    });
+      const served = (r.value.agents ?? []).filter((a) =>
+        a.accountId && (r.value.backend !== "bitbrowser" || a.profileId));
+      if (served.length === 0) return;
+      const servedIds = served.map((a) => a.accountId);
+      setState((s) => {
+        const known = s.agentKnownAccountIds?.length
+          ? s.agentKnownAccountIds : s.accounts.map((a) => a.id);
+        const accounts = [...s.accounts];
+        for (const entry of served) {
+          if (accounts.some((a) => a.id === entry.accountId)) continue;
+          accounts.push({
+            id: entry.accountId,
+            name: entry.accountName || entry.facebookName || entry.accountId,
+            facebookName: entry.facebookName || entry.accountName || "",
+            status: (["active", "paused", "blocked"].includes(entry.accountStatus ?? "")
+              ? entry.accountStatus : "active") as AccountStatus,
+            createdAt: entry.accountCreatedAt || nowIso(),
+            facebookCreatedAt: null,
+          });
+        }
+        const staleAccountIds = known.filter((id) =>
+          accounts.some((a) => a.id === id) && !servedIds.includes(id));
+        const agentKnownAccountIds = [...new Set([...known, ...servedIds])];
+        const activeStale = staleAccountIds.includes(s.activeAccountId)
+          || !accounts.some((a) => a.id === s.activeAccountId);
+        const defaultStale = staleAccountIds.includes(s.defaultAccountId)
+          || !accounts.some((a) => a.id === s.defaultAccountId);
+        const next = {
+          ...s,
+          accounts,
+          staleAccountIds,
+          agentKnownAccountIds,
+          activeAccountId: activeStale ? servedIds[0]! : s.activeAccountId,
+          defaultAccountId: defaultStale ? servedIds[0]! : s.defaultAccountId,
+          workingAsAll: s.workingAsAll || activeStale,
+        };
+        return JSON.stringify(next) === JSON.stringify(s) ? s : next;
+      });
+    };
+    void reconcile();
+    const every = window.setInterval(() => void reconcile(), 45000);
     return () => {
       off = true;
+      window.clearInterval(every);
     };
-  }, [hydrated, state.settings.agentUrl, state.workingAsAll]);
+  }, [hydrated, state.settings.agentUrl]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

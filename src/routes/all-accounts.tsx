@@ -185,9 +185,60 @@ function CentralRunPanel({
     target: accounts.reduce((sum, a) => sum + (a.target ?? 0), 0) || null,
     targetPerAccount: accounts.find((a) => a.target)?.target ?? null,
   };
+  const scrapingProgress = {
+    sourcesChecked:
+      progress.sourcesChecked ??
+      accounts.reduce((sum, a) => sum + (a.sourcesChecked ?? a.checked ?? 0), 0),
+    sourcesTotal:
+      progress.sourcesTotal ??
+      (accounts.reduce((sum, a) => sum + (a.sourcesTotal ?? a.target ?? 0), 0) || null),
+    postsScraped:
+      progress.postsScraped ??
+      accounts.reduce((sum, a) => sum + (a.postsScraped ?? a.found ?? 0), 0),
+    postsTarget:
+      progress.postsTarget ??
+      (accounts.reduce((sum, a) => sum + (a.postsTarget ?? 0), 0) || null),
+  };
+
+  const huntingProgress = {
+    peopleChecked:
+      progress.peopleChecked ??
+      accounts.reduce((sum, a) => sum + (a.peopleChecked ?? a.checked ?? 0), 0),
+    peopleTotal:
+      progress.peopleTotal ??
+      (accounts.reduce((sum, a) => sum + (a.peopleTotal ?? a.target ?? 0), 0) || null),
+    matchesFound:
+      progress.matchesFound ??
+      accounts.reduce((sum, a) => sum + (a.matchesFound ?? a.found ?? 0), 0),
+    matchesTarget:
+      progress.matchesTarget ??
+      (accounts.reduce((sum, a) => sum + (a.matchesTarget ?? 0), 0) || null),
+  };
+  const accountProgress = (a: (typeof accounts)[number]) =>
+    kind === "sourcing"
+      ? `${a.checked ?? 0} checked · ${a.found ?? 0} found${a.target ? ` / target ${a.target}` : ""}`
+      : kind === "scraping"
+        ? `${a.sourcesChecked ?? a.checked ?? 0}/${a.sourcesTotal ?? a.target ?? "?"} sources · ${a.postsScraped ?? a.found ?? 0} posts`
+        : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches`;
+  const totalProgress =
+    kind === "sourcing"
+      ? `${progress.checked} checked, ${progress.found} found${progress.target ? ` · target ${progress.target} total (${progress.targetPerAccount ?? progress.target} per account)` : ""}`
+      : kind === "scraping"
+        ? `${scrapingProgress.sourcesChecked}/${scrapingProgress.sourcesTotal ?? "?"} sources checked · ${scrapingProgress.postsScraped} posts scraped${scrapingProgress.postsTarget ? ` · up to ${scrapingProgress.postsTarget} posts` : ""}`
+        : `${huntingProgress.peopleChecked}/${huntingProgress.peopleTotal ?? "?"} people checked · ${huntingProgress.matchesFound} matches found${huntingProgress.matchesTarget ? ` · target ${huntingProgress.matchesTarget} matches` : ""}`;
 
   return (
     <div className="space-y-3 rounded-lg border p-3">
+      <div className="rounded-md bg-muted/60 px-3 py-2 text-sm">
+        <div className="font-medium">{tr("Total progress")}: {totalProgress}</div>
+        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+          {accounts.map((a) => (
+            <span key={a.accountId}>
+              {nameFor(a.accountId)}: {accountProgress(a)}
+            </span>
+          ))}
+        </div>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">{tr("Overall status")}</span>
         <Badge variant={statusVariant(display)}>{statusLabel(display)}</Badge>
@@ -204,20 +255,6 @@ function CentralRunPanel({
           {counts.interrupted > 0 ? ` · ${counts.interrupted} ${tr("Interrupted")}` : ""}
         </span>
       </div>
-      {kind === "sourcing" && (
-        <p className="text-sm text-muted-foreground">
-          {tr("Total progress: {checked} checked, {found} found", {
-            checked: progress.checked,
-            found: progress.found,
-          })}
-          {progress.target
-            ? ` · ${tr("target {target} total ({perAccount} per account)", {
-                target: progress.target,
-                perAccount: progress.targetPerAccount ?? progress.target,
-              })}`
-            : ""}
-        </p>
-      )}
       {run.phase === "waiting-next-round" && run.nextRoundAt && (
         <p className="text-sm text-muted-foreground">
           {tr("Waiting for the next round")} · {new Date(run.nextRoundAt).toLocaleString()}
@@ -312,7 +349,10 @@ function CentralRunPanel({
                     #{a.queuePosition ?? i + 1} {tr("in queue")}
                   </span>
                 )}
-                {a.phase && <span className="text-muted-foreground">{a.phase}</span>}
+                {a.phase &&
+                  !(aDisplay === "running" && ["queued", "running"].includes(a.phase)) && (
+                    <span className="text-muted-foreground">{a.phase}</span>
+                  )}
                 {kind === "sourcing" && (
                   <span className="text-muted-foreground">
                     {tr("{checked} checked, {found} found", {
@@ -322,7 +362,31 @@ function CentralRunPanel({
                     {a.target ? ` / ${tr("target {target}", { target: a.target })}` : ""}
                   </span>
                 )}
-                {a.detail && <span className="text-muted-foreground">{a.detail}</span>}
+                {kind === "scraping" && (
+                  <span className="text-muted-foreground">
+                    {tr("{checked}/{total} sources checked · {posts} posts scraped", {
+                      checked: a.sourcesChecked ?? a.checked ?? 0,
+                      total: a.sourcesTotal ?? a.target ?? "?",
+                      posts: a.postsScraped ?? a.found ?? 0,
+                    })}
+                    {a.postsTarget
+                      ? ` · ${tr("up to {target} posts", { target: a.postsTarget })}`
+                      : ""}
+                  </span>
+                )}
+                {kind === "hunting" && (
+                  <span className="text-muted-foreground">
+                    {tr("{checked}/{total} people checked · {matches} matches", {
+                      checked: a.peopleChecked ?? a.checked ?? 0,
+                      total: a.peopleTotal ?? a.target ?? "?",
+                      matches: a.matchesFound ?? a.found ?? 0,
+                    })}
+                  </span>
+                )}
+                {a.detail &&
+                  !["Running.", "Waiting its turn.", "queued"].includes(a.detail) && (
+                    <span className="text-muted-foreground">{a.detail}</span>
+                  )}
                 {(a.attempt ?? a.attempts) != null && (a.attempt ?? a.attempts)! > 0 && (
                   <span className="text-muted-foreground">
                     {tr("Attempt {n}", { n: (a.attempt ?? a.attempts)! })}
@@ -488,7 +552,10 @@ function AllAccounts() {
   const { state, setWorkingAsAll } = useStore();
   useEffect(() => { if (!state.workingAsAll) setWorkingAsAll(true); }, [state.workingAsAll, setWorkingAsAll]);
   const agentUrl = state.settings.agentUrl;
-  const activeAccounts = state.accounts.filter((a) => a.status === "active");
+  const activeAccounts = state.accounts.filter((a) => a.status === "active"
+    && !(state.staleAccountIds ?? []).includes(a.id));
+  const visibleAccounts = state.accounts.filter((a) =>
+    !(state.staleAccountIds ?? []).includes(a.id));
   const accountIds = activeAccounts.map((a) => a.id);
   const [agents, setAgents] = useState<AgentsView | null>(null);
   const [central, setCentral] = useState<CentralView>({});
@@ -496,6 +563,7 @@ function AllAccounts() {
   const [friendAuto, setFriendAuto] = useState<FriendAuto | null>(null);
   const [telegram, setTelegram] = useState<TelegramConfig | null>(null);
   const [error, setError] = useState("");
+  const busyErrorFailures = useRef(0);
   const [busy, setBusy] = useState<CentralKind | null>(null);
   const [controlBusy, setControlBusy] = useState<string | null>(null);
   const [note, setNote] = useState("");
@@ -519,7 +587,7 @@ function AllAccounts() {
 
   const nameFor = (accountId: string) => {
     const a = state.accounts.find((x) => x.id === accountId);
-    return a ? (a.facebookName ? `${a.name} · ${a.facebookName}` : a.name) : accountId;
+    return a ? (a.facebookName ? `${a.name} · ${a.facebookName}` : a.name) : tr("Account");
   };
 
   const entryFor = (accountId: string) =>
@@ -541,9 +609,15 @@ function AllAccounts() {
       telegramConfig(agentUrlRef.current),
     ]);
     if (a.ok) {
+      busyErrorFailures.current = 0;
       setAgents(a.value);
       setError("");
+    } else if (/agent is busy|did not answer|took too long|not answering/i.test(a.error)
+      && !isAgentDownError(a.error)) {
+      busyErrorFailures.current += 1;
+      if (busyErrorFailures.current >= 3) setError(a.error);
     } else {
+      busyErrorFailures.current = 0;
       setError(a.error);
     }
     if (c.ok) {
@@ -784,11 +858,11 @@ function AllAccounts() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {state.accounts.length === 0 ? (
+          {visibleAccounts.length === 0 ? (
             <EmptyState title={tr("No accounts yet")} />
           ) : (
             <ul className="space-y-3">
-              {state.accounts.map((account) => {
+              {visibleAccounts.map((account) => {
                 const entry = entryFor(account.id);
                 return (
                   <li key={account.id} className="rounded-lg border p-3">
@@ -811,6 +885,7 @@ function AllAccounts() {
                     {entry?.stableMode?.enabled && (
                       <p className="mt-1 text-sm text-muted-foreground">
                         {tr("Stable mode")} · {tr("Next due")} {fmtDate(entry.stableMode.nextDueAt)}
+                        {entry.stableMode.nextDueKind ? ` (${entry.stableMode.nextDueKind})` : ""}
                       </p>
                     )}
                     {entry?.lastError && <p className="mt-1 text-sm text-destructive">{entry.lastError}</p>}
@@ -838,11 +913,11 @@ function AllAccounts() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {state.accounts.length === 0 ? (
+          {visibleAccounts.length === 0 ? (
             <EmptyState title={tr("No accounts yet")} />
           ) : (
             <ul className="space-y-3">
-              {state.accounts.map((account) => {
+              {visibleAccounts.map((account) => {
                 const orch = orchestration?.accounts.find(
                   (a) => a.accountId === account.id,
                 );

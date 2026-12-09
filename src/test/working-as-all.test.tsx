@@ -343,6 +343,74 @@ describe("Working as all dashboard", () => {
     expect(screen.getAllByText("finding groups/pages")).toHaveLength(2);
   });
 
+  it("shows scraping sources/posts progress per account and total when both run", async () => {
+    const run = {
+      id: "run-scraping", kind: "scraping", running: true, live: true,
+      startedAt: "2026-12-09T18:20:00+05:00", finishedAt: null,
+      mode: "natural", round: 1,
+      progress: {
+        checked: 3, found: 62, target: 7, sourcesChecked: 3,
+        sourcesTotal: 7, postsScraped: 62, postsTarget: 140,
+      },
+      accounts: [
+        {
+          accountId: "acc-1", status: "running", detail: "Running.",
+          phase: "scraping sources", attempts: 1, sourcesChecked: 2,
+          sourcesTotal: 4, postsScraped: 37, postsTarget: 80,
+        },
+        {
+          accountId: "acc-2", status: "running", detail: "Running.",
+          phase: "scraping sources", attempts: 1, sourcesChecked: 1,
+          sourcesTotal: 3, postsScraped: 25, postsTarget: 60,
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", fetchMock({ central: { scraping: run } }));
+    await renderAt("/all-accounts");
+
+    expect(await screen.findByText(/Total progress: 3\/7 sources checked · 62 posts scraped/)).toBeInTheDocument();
+    expect(screen.getByText(/up to 140 posts/)).toBeInTheDocument();
+    expect(screen.getByText(/2\/4 sources checked · 37 posts scraped/)).toBeInTheDocument();
+    expect(screen.getByText(/1\/3 sources checked · 25 posts scraped/)).toBeInTheDocument();
+    expect(screen.getAllByText("scraping sources")).toHaveLength(2);
+    expect(screen.queryByText("queued")).not.toBeInTheDocument();
+  });
+
+  it("shows hunting people/matches progress strip per account and total, no stale queued", async () => {
+    const run = {
+      id: "run-hunting", kind: "hunting", running: true, live: true,
+      startedAt: "2026-12-09T18:20:00+05:00", finishedAt: null,
+      mode: "natural", round: 1,
+      progress: {
+        checked: 42, found: 3, target: 100, peopleChecked: 42,
+        peopleTotal: 100, matchesFound: 3, matchesTarget: 20,
+      },
+      accounts: [
+        {
+          accountId: "acc-1", status: "running", detail: "queued",
+          phase: "queued", attempts: 1, peopleChecked: 42,
+          peopleTotal: 100, matchesFound: 3, matchesTarget: 20,
+        },
+        {
+          accountId: "acc-2", status: "waiting",
+          detail: "Waiting for the current analysis to finish.",
+          phase: "waiting for current analysis", attempts: 1,
+          queuePosition: 1, peopleChecked: 0, peopleTotal: null,
+          matchesFound: 0, matchesTarget: 20,
+        },
+      ],
+    };
+    vi.stubGlobal("fetch", fetchMock({ central: { hunting: run } }));
+    await renderAt("/all-accounts");
+
+    expect(await screen.findByText(/42\/100 people checked · 3 matches found/)).toBeInTheDocument();
+    expect(screen.getByText(/Total progress: 42\/100 people checked · 3 matches found/)).toBeInTheDocument();
+    expect(screen.getAllByText(/42\/100 people checked · 3 matches/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/0\/\? people checked · 0 matches/).length).toBeGreaterThan(0);
+    expect(screen.getByText("waiting for current analysis")).toBeInTheDocument();
+    expect(screen.queryByText("queued")).not.toBeInTheDocument();
+  });
+
   it("shows daily unique post/story and outreach status per account when reported", async () => {
     const now = new Date().toISOString();
     const agents = {

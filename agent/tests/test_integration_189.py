@@ -365,7 +365,7 @@ def test_manual_complete_whatsapp_goal_triggers_background_report(monkeypatch):
 
 def test_stable_composer_truncated_caption_does_not_post():
     worker = facebook.FacebookWorker.__new__(facebook.FacebookWorker)
-    worker._load = lambda p, url, ctx, label: True
+    worker._load = lambda p, url, ctx, label, timeout_ms=20000: True
     worker.check_session = lambda p, ctx=None: "ok"
     worker.detect_block = lambda p: None
     worker.dismiss_known_popups = lambda p, ctx=None: 0

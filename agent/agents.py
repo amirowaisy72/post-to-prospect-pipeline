@@ -180,6 +180,29 @@ def port_for_account(account_id: str) -> int | None:
         return None
 
 
+def account_meta_for(account_id: str) -> dict:
+    """Account identity from the agent DB, used to reconcile a browser
+    whose local account list is stale (for example only old Master)
+    with the mapped BT accounts the agent actually serves."""
+    try:
+        with _db._connect() as conn:
+            row = conn.execute(
+                "SELECT name, facebook_name, status, created_at "
+                "FROM accounts WHERE id=?",
+                (account_id or "",),
+            ).fetchone()
+        if not row:
+            return {}
+        return {
+            "accountName": row["name"] or "",
+            "facebookName": row["facebook_name"] or "",
+            "accountStatus": row["status"] or "active",
+            "accountCreatedAt": row["created_at"] or "",
+        }
+    except Exception:
+        return {}
+
+
 def facebook_name_for(account_id: str) -> str:
     """Display name of an account from the agent's accounts table,
     "" when unknown. Best effort only — the app's own store is the
@@ -247,9 +270,13 @@ def _log_path(account_id: str) -> Path:
 # Registry entries
 # ----------------------------------------------------------------------
 def _new_entry(account_id: str, port: int, role_name: str) -> dict:
+    meta = account_meta_for(account_id)
     return {
         "accountId": account_id,
-        "facebookName": facebook_name_for(account_id),
+        "accountName": meta.get("accountName", ""),
+        "facebookName": meta.get("facebookName", ""),
+        "accountStatus": meta.get("accountStatus", "active"),
+        "accountCreatedAt": meta.get("accountCreatedAt", ""),
         "profileId": _bb.get_profiles().get(account_id, ""),
         "port": port,
         "role": role_name,
@@ -664,7 +691,7 @@ def agents_view() -> dict:
     entries: list[dict] = []
     hub_account = hub_account_id()
     hub_entry = _new_entry(hub_account, own_port(), "hub")
-    hub_entry["facebookName"] = facebook_name_for(hub_account)
+    hub_entry.update(account_meta_for(hub_account))
     hub_entry["profileId"] = _bb.get_profiles().get(hub_account, "")
     entries.append(hub_entry)
     if active:

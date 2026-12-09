@@ -1265,6 +1265,10 @@ def _stage(ctx: dict | None, stage: str, detail: str = "") -> None:
 DECLINED_COMMENT = "Facebook declined the comment - open it on Facebook and press See feedback"
 
 
+class _StableBlocked(Exception):
+    """Internal control flow for a detected Facebook block marker."""
+
+
 class FacebookWorker:
     """Facebook browsing worker. Methods take a live ``page`` + ``ctx``."""
 
@@ -3323,25 +3327,112 @@ class FacebookWorker:
         return (os.environ.get("LEADHUNTER_STABLE_DRY_RUN") or "").strip().lower() in (
             "1", "true", "yes")
 
+    @staticmethod
+    def _stable_page_alive(page) -> bool:
+        """Explicit closed/disconnected probe; fake/minimal pages
+        without Playwright handles are not condemned by absence."""
+        try:
+            is_closed = getattr(page, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                return False
+        except Exception:
+            return False
+        try:
+            context = getattr(page, "context", None)
+            browser = getattr(context, "browser", None)
+            is_connected = getattr(browser, "is_connected", None)
+            if callable(is_connected) and not is_connected():
+                return False
+        except Exception:
+            return False
+        return True
+
     def _stable_gate(self, page, url, ctx, label) -> str:
-        """Load a page for stable mode. '' when usable, else a plain
-        detail naming checkpoint / logged_out / blocked so the
-        caller pauses the account. Never raises."""
-        if not self._load(page, url, ctx, label):
-            try:
-                state = self.check_session(page, ctx)
-            except Exception:
-                state = "empty"
+        """Load a page for stable mode, recovering in the SAME run.
+
+        A transient empty Facebook page gets: primary navigation
+        (with _goto's own retry), one reload, then home/profile
+        warm-up navigation back to the target. Checkpoint/logged-out/
+        blocked stops immediately. '' when usable, else plain detail.
+        Never raises."""
+        if not self._stable_page_alive(page):
+            return ("BitBrowser profile is not alive (page closed or "
+                    "browser disconnected); stable mode will retry "
+                    "automatically.")
+        warm_urls = []
+        for candidate in (self.base_url, f"{self.base_url}/me"):
+            if candidate != url and candidate not in warm_urls:
+                warm_urls.append(candidate)
+
+        def usable() -> bool:
+            marker = self.detect_block(page)
+            if marker:
+                self._stable_snap(page, f"stable-{label}-blocked", ctx)
+                raise _StableBlocked(marker)
+            self.dismiss_known_popups(page, ctx)
+            return True
+
+        try:
+            if self._load(page, url, ctx, label, timeout_ms=45000):
+                usable()
+                return ""
+            state = self.check_session(page, ctx)
             if state in ("checkpoint", "logged_out", "blocked"):
                 self._stable_snap(page, f"stable-{label}-{state}", ctx)
                 return f"{state}: Facebook session is not usable"
-            return "page did not load"
-        marker = self.detect_block(page)
-        if marker:
-            self._stable_snap(page, f"stable-{label}-blocked", ctx)
-            return f"blocked: {marker}"
-        self.dismiss_known_popups(page, ctx)
-        return ""
+            if not self._stable_page_alive(page):
+                return ("BitBrowser profile is not alive (page closed or "
+                        "browser disconnected); stable mode will retry "
+                        "automatically.")
+
+            # Reload the hung/empty tab before giving up this run.
+            _note(ctx, f"stable {label}: page did not load, reloading once")
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=45000)
+            except Exception as exc:  # noqa: BLE001
+                _note(ctx, f"stable {label}: reload failed: {exc}")
+            self._wait_ready(page, ctx)
+            state = self.check_session_with_retry(page, ctx)
+            if state == "ok":
+                usable()
+                return ""
+            if state in ("checkpoint", "logged_out", "blocked"):
+                self._stable_snap(page, f"stable-{label}-{state}", ctx)
+                return f"{state}: Facebook session is not usable"
+
+            # Warm the session on home/profile, then return to the
+            # exact post/story target in this same run.
+            for warm_url in warm_urls:
+                if not self._stable_page_alive(page):
+                    return ("BitBrowser profile is not alive (page closed or "
+                            "browser disconnected); stable mode will retry "
+                            "automatically.")
+                _note(ctx, f"stable {label}: trying {warm_url} then target")
+                if not self._load(
+                        page, warm_url, ctx, f"{label}-warm",
+                        timeout_ms=45000):
+                    state = self.check_session(page, ctx)
+                    if state in ("checkpoint", "logged_out", "blocked"):
+                        self._stable_snap(
+                            page, f"stable-{label}-{state}", ctx)
+                        return f"{state}: Facebook session is not usable"
+                    continue
+                if self._load(page, url, ctx, label, timeout_ms=45000):
+                    usable()
+                    return ""
+                state = self.check_session(page, ctx)
+                if state in ("checkpoint", "logged_out", "blocked"):
+                    self._stable_snap(page, f"stable-{label}-{state}", ctx)
+                    return f"{state}: Facebook session is not usable"
+        except _StableBlocked as exc:
+            return f"blocked: {exc}"
+        except Exception as exc:  # noqa: BLE001 - gate never raises
+            _note(ctx, f"stable {label}: load recovery failed: {exc}")
+            if not self._stable_page_alive(page):
+                return ("BitBrowser profile is not alive (page closed or "
+                        "browser disconnected); stable mode will retry "
+                        "automatically.")
+        return "page did not load"
 
     def _stable_first_visible(self, page, selectors):
         for selector in selectors:
@@ -3578,10 +3669,14 @@ class FacebookWorker:
                 '[aria-label="Create post"]',
                 'div[role="button"]:has-text("Write something")',
             )
+            last_gate = ""
             for url in (f"{self.base_url}/me", self.base_url,
                         f"{self.base_url}/me"):
                 gate = self._stable_gate(page, url, ctx, "stable-post")
                 if gate:
+                    last_gate = gate
+                    if gate == "page did not load":
+                        continue  # profile -> home -> profile fallback
                     return False, gate
                 try:
                     page.wait_for_timeout(2000)
@@ -3608,6 +3703,8 @@ class FacebookWorker:
                     pass
             if box is None:
                 self._stable_snap(page, "stable-post-no-composer", ctx)
+                if last_gate == "page did not load":
+                    return False, last_gate
                 if self._stable_first_visible(page, ('div[role="dialog"]',)):
                     return False, "post textbox did not open (nothing posted)"
                 return False, "post composer not found (nothing posted)"
@@ -3669,6 +3766,131 @@ class FacebookWorker:
             _note(ctx, f"stable post failed: {exc}")
             self._stable_snap(page, "stable-post-failed", ctx)
             return False, str(exc)
+
+    def _stable_story_share_selectors(self):
+        return (
+            'div[role="button"][aria-label="Share to story"]',
+            'div[role="button"][aria-label="Share to Story"]',
+            '[role="button"][aria-label*="Share to story" i]',
+            'div[role="button"]:has-text("Share to story")',
+            'button:has-text("Share to story")',
+            '[role="button"]:has-text("Share to Story")',
+            'div[role="button"][aria-label="Share"]',
+            'div[role="button"]:text-is("Share")',
+            'button:text-is("Share")',
+        )
+
+    def _stable_story_completed(self, page, share_selectors) -> bool:
+        try:
+            body = (page.inner_text("body") or "").lower()
+            url = (page.url or "").lower()
+        except Exception:
+            body, url = "", ""
+        if any(text in body for text in (
+                "your story has been shared", "story shared",
+                "story published", "your story is now",
+                "your story was shared")):
+            return True
+        if "your story" in body and ("shared" in body or "published" in body):
+            return True
+        if url and "/stories/create" not in url:
+            return True
+        if self._stable_first_visible(page, share_selectors) is None and (
+                "create a photo story" in body or "create story" in body):
+            return True
+        return False
+
+    def _stable_click_story_share(self, page, ctx) -> tuple[bool, str]:
+        """Click Share to Story on the preview page and verify.
+
+        Live fault: preview stayed open and story never completed.
+        The button may use capital-S aria text, sit below the fold,
+        or swallow the first click. Scroll, try selector variants,
+        dismiss popups, and retry only while the same preview/share
+        button is still visibly present. If sharing/uploading text
+        appears, wait and treat an unresolved end as unconfirmed,
+        never blindly click again."""
+        selectors = self._stable_story_share_selectors()
+        if not self._wait_for_visible(page, selectors, timeout_ms=8000):
+            # Preview controls can be below the fold.
+            for scroll in ("window.scrollTo(0, document.body.scrollHeight)",
+                           "window.scrollTo(0, 0)"):
+                try:
+                    page.evaluate(scroll)
+                except Exception:
+                    pass
+                try:
+                    page.wait_for_timeout(700)
+                except Exception:
+                    time.sleep(0.7)
+                if self._wait_for_visible(page, selectors, timeout_ms=2500):
+                    break
+            else:
+                return False, "Share to story button not found (nothing posted)"
+        for attempt in range(3):
+            try:
+                self.dismiss_known_popups(page, ctx)
+            except Exception:
+                pass
+            for scroll in ("window.scrollTo(0, document.body.scrollHeight)",
+                           "window.scrollTo(0, 0)"):
+                try:
+                    page.evaluate(scroll)
+                except Exception:
+                    pass
+            clicked = self._click_first_visible(page, selectors)
+            if not clicked:
+                # Focus + Enter fallback for a visible but overlayed
+                # React button.
+                loc = self._stable_first_visible(page, selectors)
+                if loc is not None:
+                    try:
+                        loc.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                    try:
+                        loc.focus(timeout=3000)
+                        page.keyboard.press("Enter")
+                        clicked = True
+                    except Exception:
+                        pass
+            if not clicked:
+                return False, "Share to story button not found (nothing posted)"
+            sharing_seen = False
+            for _ in range(24):
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    time.sleep(0.5)
+                if self._stable_story_completed(page, selectors):
+                    return True, "story published"
+                try:
+                    body = (page.inner_text("body") or "").lower()
+                except Exception:
+                    body = ""
+                if any(text in body for text in (
+                        "sharing your story", "uploading your story",
+                        "posting your story", "sharing...")):
+                    sharing_seen = True
+                if self._stable_first_visible(page, selectors) is None:
+                    # Button vanished without a completion marker:
+                    # give Facebook a little longer, then unconfirmed.
+                    continue
+                # Same preview + Share button still present after a
+                # short settle means the click was swallowed; retry.
+                if attempt < 2:
+                    break
+            if sharing_seen:
+                return False, ("sent but not confirmed - open Facebook and "
+                               "check before retrying")
+            _note(ctx, f"stable story: Share click {attempt + 1} did not "
+                       "complete, retrying on preview page")
+        if self._stable_story_completed(page, selectors):
+            return True, "story published"
+        if self._stable_first_visible(page, selectors) is not None:
+            return False, "Share to story did not complete (nothing posted)"
+        return False, ("sent but not confirmed - open Facebook and "
+                       "check before retrying")
 
     def create_story(self, page, text: str, image_path: str = "",
                      ctx: dict | None = None) -> tuple[bool, str]:
@@ -3742,41 +3964,10 @@ class FacebookWorker:
             if self._stable_dry_run():
                 self._stable_snap(page, "stable-story-dry-run", ctx)
                 return False, "dry run: stopped before the final Share click (nothing posted)"
-            share_selectors = (
-                'div[role="button"][aria-label="Share to story"]',
-                'div[role="button"]:text-is("Share to story")',
-                'button:text-is("Share to story")',
-                'div[role="button"][aria-label="Share"]',
-                'div[role="button"]:text-is("Share")',
-            )
-            if not self._wait_for_visible(page, share_selectors, timeout_ms=8000):
-                self._stable_snap(page, "stable-story-no-share", ctx)
-                return False, "Share to story button not found (nothing posted)"
-            if not self._click_first_visible(page, share_selectors):
-                self._stable_snap(page, "stable-story-no-share", ctx)
-                return False, "Share to story button not found (nothing posted)"
-            for _ in range(30):
-                try:
-                    page.wait_for_timeout(500)
-                except Exception:
-                    time.sleep(0.5)
-                try:
-                    body = (page.inner_text("body") or "").lower()
-                    url = (page.url or "").lower()
-                except Exception:
-                    body, url = "", ""
-                if "your story" in body and ("shared" in body or "published" in body):
-                    return True, "story published"
-                if "/stories/create" not in url and url:
-                    return True, "story published (left the story composer)"
-                if self._stable_first_visible(page, (
-                        'div[role="button"][aria-label="Share to story"]',
-                        'div[role="button"]:text-is("Share to story")',
-                )) is None and "create a photo story" in body:
-                    return True, "story published"
-            self._stable_snap(page, "stable-story-unconfirmed", ctx)
-            return False, ("sent but not confirmed - open Facebook and "
-                           "check before retrying")
+            ok, detail = self._stable_click_story_share(page, ctx)
+            if not ok:
+                self._stable_snap(page, "stable-story-share-incomplete", ctx)
+            return ok, detail
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"stable story failed: {exc}")
             self._stable_snap(page, "stable-story-failed", ctx)

@@ -94,6 +94,19 @@ describe("agent status badge watcher accuracy", () => {
     render(<AgentStatusBadge allAccounts />);
     expect(await screen.findByText(/BT2 · Sourcing/)).toBeTruthy();
   });
+
+  it("parallel sourcing header hides raw stale third account", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      json({ state: "busy", detail: "acc-1: finding groups/pages · acc-2: finding groups/pages · acc-5d89862b: finding groups/pages",
+             watching: true,
+             busyAccounts: ["acc-1", "acc-2", "acc-5d89862b"],
+             watchingAccounts: ["acc-1", "acc-2", "acc-5d89862b"],
+             agentsOnline: 3, agentsTotal: 3 }),
+    ));
+    render(<AgentStatusBadge allAccounts />);
+    expect(await screen.findByText(/Agents busy · BT1 \+ BT2/)).toBeTruthy();
+    expect(screen.queryByText(/acc-5d89862b/)).toBeNull();
+  });
 });
 
 describe("sourcing stop banner", () => {

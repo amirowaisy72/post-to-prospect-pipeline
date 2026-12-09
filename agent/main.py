@@ -1495,6 +1495,7 @@ _sync_all: dict = {
     "finishedAt": None,
     "total": 0,
     "index": 0,
+    "limit": 20,
     "sources": [],
 }
 
@@ -1571,6 +1572,8 @@ def _sync_all_worker(limit: int):
                         )
                         status = "stopped"
                 if status in ("queued", "running", "stop-requested"):
+                    item_live["postsScraped"] = int(
+                        row.get("posts_processed") or 0)
                     item_live["message"] = {
                         "queued": "waiting in the queue",
                         "running": f"{row.get('posts_processed') or 0} posts so far",
@@ -1585,6 +1588,8 @@ def _sync_all_worker(limit: int):
                         else "failed"
                     )
                     item_live["newPosts"] = int(row.get("new_posts") or 0)
+                    item_live["postsScraped"] = int(
+                        row.get("posts_processed") or 0)
                     item_live["message"] = row.get("message") or row.get("error") or ""
                 break
     except Exception as exc:  # noqa: BLE001 - never leave "running" stuck
@@ -1733,6 +1738,7 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
             "status": "pending",
             "message": "",
             "newPosts": 0,
+            "postsScraped": 0,
             "jobId": None,
         }
         for r in rows
@@ -1765,6 +1771,7 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
             finishedAt=None,
             total=len(sources),
             index=0,
+            limit=limit,
             sources=sources,
         )
     threading.Thread(target=_sync_all_worker, args=(limit,), daemon=True).start()
@@ -3943,7 +3950,9 @@ def _central_account_ids(body: dict) -> list[str]:
     if isinstance(raw, list) and raw:
         ids = [str(a).strip() for a in raw if str(a).strip()]
         if _agents.multi_agent_active():
-            mapped = set(_agents.mapped_accounts())
+            mapped = (set(_agents.mapped_accounts())
+                      | {_agents.hub_account_id(),
+                         *_agents.sidecar_accounts()}) - {""}
             # Drop stale browser accounts (old Master) so they cannot
             # sit in front of BT1/BT2 in the central queue.
             ids = [a for a in ids if a in mapped]
@@ -4013,8 +4022,100 @@ def _central_preflight(account_id: str) -> dict:
     return {"ok": True, "detail": "", "retryable": False}
 
 
+def _scraping_progress_from_sync(view: dict, account_id: str = "",
+                                 fallback_limit: int | None = None) -> dict | None:
+    """Explicit All-accounts scraping progress from one account's
+    Sync All view. Returns None when the view plainly belongs to a
+    different account (the hub-local view in Chromium mode), so a
+    stale/other account's counts are never shown for this entry."""
+    if not isinstance(view, dict):
+        return None
+    sources = [x for x in (view.get("sources") or [])
+               if isinstance(x, dict)]
+    if account_id and sources:
+        owners = {str(x.get("accountId") or "") for x in sources}
+        owners.discard("")
+        if owners and account_id not in owners:
+            return None
+    total = int(view.get("total") or len(sources) or 0)
+    checked = view.get("completed")
+    if checked is None:
+        checked = sum(1 for x in sources if x.get("status") in
+                      ("done", "failed", "skipped", "stopped"))
+    posts = 0
+    for item in sources:
+        if item.get("postsScraped") is not None:
+            posts += int(item.get("postsScraped") or 0)
+        elif item.get("status") == "running" and item.get("jobId"):
+            row = db.get_job(item["jobId"]) or {}
+            posts += int(row.get("posts_processed") or 0)
+        else:
+            posts += int(item.get("newPosts") or 0)
+    try:
+        limit = int(view.get("limit") or fallback_limit or 0) or None
+    except (TypeError, ValueError):
+        limit = fallback_limit
+    if view.get("paused"):
+        phase = "paused"
+    elif view.get("stopRequested"):
+        phase = "stopping"
+    elif view.get("running"):
+        current = next((x for x in sources
+                        if x.get("status") == "running"), None)
+        phase = "scraping sources" if current else "waiting in queue"
+    elif total and int(checked or 0) >= total:
+        phase = "done"
+    else:
+        phase = "queued"
+    return {
+        "sourcesChecked": max(0, int(checked or 0)),
+        "sourcesTotal": total or None,
+        "postsScraped": max(0, posts),
+        "postsTarget": (total * limit if total and limit else None),
+        "phase": phase,
+    }
+
+
+def _hunting_progress_from_view(view: dict) -> dict:
+    """Explicit hunting progress from an analysis run view."""
+    prog = (view or {}).get("progress") or {}
+    def _int(*keys):
+        for key in keys:
+            try:
+                value = int(prog.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value:
+                return value
+        return 0
+    checked = _int("checked", "judged")
+    total = _int("toCheck", "candidates", "people") or None
+    matches = int((view or {}).get("matchCount")
+                  or prog.get("matches") or 0)
+    quantity = int((view or {}).get("quantity") or prog.get("stopAt") or 0) or None
+    stage = str(prog.get("stage") or "").strip().lower()
+    message = str(prog.get("message") or "").strip()
+    status = str((view or {}).get("status") or "").strip().lower()
+    if status in ("done", "stopped", "failed"):
+        phase = status
+    elif "ai check" in message.lower() or checked:
+        phase = "checking people"
+    elif stage and stage not in ("queued", "running"):
+        phase = stage.replace("_", " ")
+    elif message:
+        phase = message.rstrip(".…").lower()
+    else:
+        phase = "checking people"
+    return {
+        "checked": checked, "found": matches, "target": total,
+        "peopleChecked": checked, "peopleTotal": total,
+        "matchesFound": matches, "matchesTarget": quantity,
+        "phase": phase,
+    }
+
+
 def _central_view() -> dict:
-    """Central runs enriched with live sourcing progress.
+    """Central runs enriched with live sourcing/scraping progress.
 
     Data Sourcing shows a collect job as ``posts_processed checked,
     new_posts found``. Working as all must show the same numbers per
@@ -4061,6 +4162,118 @@ def _central_view() -> dict:
             "target": (target * len(run.get("accounts", []))
                        if target else None),
             "targetPerAccount": target,
+        }
+    scraping = view.get("scraping") or {}
+    if scraping:
+        try:
+            fallback_limit = int(
+                (scraping.get("meta") or {}).get("limit") or 0) or None
+        except (TypeError, ValueError):
+            fallback_limit = None
+        for entry in scraping.get("accounts", []):
+            # Reconcile every poll from the owning process's Sync All
+            # view: the waiter notes the same numbers, but this keeps
+            # the panel live even if a note is briefly stale (the
+            # screenshot state showed only Running/queued/Attempt).
+            if entry.get("status") in (
+                    "queued", "starting", "running", "waiting",
+                    "retrying", "stopping", "paused"):
+                account_id = entry.get("accountId") or ""
+                sync_view = None
+                port = _central_port(account_id)
+                try:
+                    if port is not None:
+                        _status, sync_view = _agents.http_json(
+                            "GET", f"http://127.0.0.1:{port}/sync-all",
+                            timeout=2.0)
+                    else:
+                        sync_view = _sync_all_view()
+                except Exception:
+                    sync_view = None
+                progress = _scraping_progress_from_sync(
+                    sync_view or {}, account_id, fallback_limit)
+                if progress and (progress["sourcesTotal"]
+                                 or progress["sourcesChecked"]
+                                 or progress["postsScraped"]):
+                    entry.update(progress)
+                    entry["checked"] = progress["sourcesChecked"]
+                    entry["found"] = progress["postsScraped"]
+                    entry["target"] = progress["sourcesTotal"]
+            entry.setdefault("sourcesChecked", int(entry.get("checked") or 0))
+            entry.setdefault("sourcesTotal", entry.get("target"))
+            entry.setdefault("postsScraped", int(entry.get("found") or 0))
+            entry.setdefault("postsTarget", None)
+            if entry.get("status") == "running" and entry.get("phase") in (
+                    None, "", "queued", "running"):
+                entry["phase"] = "scraping sources"
+        accounts = scraping.get("accounts", [])
+        scraping["progress"] = {
+            "checked": sum(int(a.get("sourcesChecked") or 0)
+                           for a in accounts),
+            "found": sum(int(a.get("postsScraped") or 0)
+                         for a in accounts),
+            "target": sum(int(a.get("sourcesTotal") or 0)
+                          for a in accounts) or None,
+            "targetPerAccount": None,
+            "sourcesChecked": sum(int(a.get("sourcesChecked") or 0)
+                                  for a in accounts),
+            "sourcesTotal": sum(int(a.get("sourcesTotal") or 0)
+                                for a in accounts) or None,
+            "postsScraped": sum(int(a.get("postsScraped") or 0)
+                                for a in accounts),
+            "postsTarget": sum(int(a.get("postsTarget") or 0)
+                               for a in accounts) or None,
+        }
+    hunting = view.get("hunting") or {}
+    if hunting:
+        import analysis_engine as _analysis
+        for entry in hunting.get("accounts", []):
+            run_id = entry.get("runId")
+            analysis_view = None
+            if run_id:
+                try:
+                    analysis_view = _analysis.run_view(db, run_id)
+                except Exception:
+                    analysis_view = None
+            if not analysis_view and entry.get("status") in (
+                    "queued", "starting", "running", "waiting",
+                    "retrying", "stopping", "paused"):
+                # Reuse/live analysis may not have been recorded on
+                # the central entry yet; find this account's live run.
+                for live_id in list(getattr(_analysis, "_ACTIVE", {}) or {}):
+                    try:
+                        candidate = _analysis.run_view(db, live_id) or {}
+                    except Exception:
+                        candidate = {}
+                    if candidate.get("accountId") == entry.get("accountId"):
+                        analysis_view = candidate
+                        entry["runId"] = live_id
+                        break
+            if analysis_view:
+                entry.update(_hunting_progress_from_view(analysis_view))
+            entry.setdefault("peopleChecked", int(entry.get("checked") or 0))
+            entry.setdefault("peopleTotal", entry.get("target"))
+            entry.setdefault("matchesFound", int(entry.get("found") or 0))
+            entry.setdefault("matchesTarget", None)
+            if entry.get("status") == "running":
+                if entry.get("phase") in (None, "", "queued", "running"):
+                    entry["phase"] = "checking people"
+                if str(entry.get("detail") or "").strip().lower() in (
+                        "queued", "waiting its turn.", "running."):
+                    entry["detail"] = "Checking people."
+            elif entry.get("status") == "waiting":
+                if entry.get("phase") in (None, "", "queued", "waiting"):
+                    entry["phase"] = "waiting for current analysis"
+        accounts = hunting.get("accounts", [])
+        hunting["progress"] = {
+            "checked": sum(int(a.get("peopleChecked") or 0) for a in accounts),
+            "found": sum(int(a.get("matchesFound") or 0) for a in accounts),
+            "target": sum(int(a.get("peopleTotal") or 0) for a in accounts) or None,
+            "targetPerAccount": None,
+            "peopleChecked": sum(int(a.get("peopleChecked") or 0) for a in accounts),
+            "peopleTotal": sum(int(a.get("peopleTotal") or 0) for a in accounts) or None,
+            "matchesFound": sum(int(a.get("matchesFound") or 0) for a in accounts),
+            "matchesTarget": sum(int(a.get("matchesTarget") or 0) for a in accounts) or None,
         }
     return view
 
@@ -4194,6 +4407,7 @@ def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str
     port = _central_port(account_id)
     stop_deadline = None
     unreachable_since = None
+    last_progress = None
     while True:
         if control is not None and control.stopped():
             if stop_deadline is None:
@@ -4214,6 +4428,25 @@ def _wait_sync(account_id: str, _content: dict, control=None) -> tuple[bool, str
             unreachable_since = None
         else:
             view = _sync_all_view()
+        if control is not None and hasattr(control, "note_scraping_progress"):
+            try:
+                fallback_limit = int((_content or {}).get("limit") or 0) or None
+            except (TypeError, ValueError):
+                fallback_limit = None
+            progress = _scraping_progress_from_sync(
+                view, account_id, fallback_limit)
+            if progress:
+                key = (progress["sourcesChecked"], progress["sourcesTotal"],
+                       progress["postsScraped"], progress["postsTarget"],
+                       progress["phase"])
+                if key != last_progress:
+                    control.note_scraping_progress(
+                        sources_checked=progress["sourcesChecked"],
+                        sources_total=progress["sourcesTotal"],
+                        posts_scraped=progress["postsScraped"],
+                        posts_target=progress["postsTarget"],
+                        phase=progress["phase"])
+                    last_progress = key
         if not view.get("running"):
             failed = [s for s in view.get("sources", [])
                       if s.get("status") == "failed"]
@@ -4443,7 +4676,8 @@ def _central_start(kind: str, body: dict):
                         return 409, {"detail": "Stopped."}
                     central.note(
                         "hunting", account_id, status="waiting",
-                        detail="Waiting for the current analysis to finish.")
+                        detail="Waiting for the current analysis to finish.",
+                        phase="waiting for current analysis")
                     time.sleep(2.0)
                 training = _analysis.get_training(db, account_id, criteria)
                 params = {
@@ -4470,9 +4704,39 @@ def _central_start(kind: str, body: dict):
 
             def waiter(_account_id: str, content: dict, control=None):
                 run_id = content.get("id")
+                last_progress = None
                 while run_id in _analysis._ACTIVE:
+                    if control is not None and hasattr(
+                            control, "note_hunting_progress"):
+                        try:
+                            live = _analysis.run_view(db, run_id) or {}
+                            progress = _hunting_progress_from_view(live)
+                            key = (progress["peopleChecked"],
+                                   progress["peopleTotal"],
+                                   progress["matchesFound"],
+                                   progress["matchesTarget"],
+                                   progress["phase"])
+                            if key != last_progress:
+                                control.note_hunting_progress(
+                                    people_checked=progress["peopleChecked"],
+                                    people_total=progress["peopleTotal"],
+                                    matches_found=progress["matchesFound"],
+                                    matches_target=progress["matchesTarget"],
+                                    phase=progress["phase"])
+                                last_progress = key
+                        except Exception:
+                            pass
                     time.sleep(1.0)
                 view = _analysis.run_view(db, run_id) or {}
+                if control is not None and hasattr(
+                        control, "note_hunting_progress"):
+                    progress = _hunting_progress_from_view(view)
+                    control.note_hunting_progress(
+                        people_checked=progress["peopleChecked"],
+                        people_total=progress["peopleTotal"],
+                        matches_found=progress["matchesFound"],
+                        matches_target=progress["matchesTarget"],
+                        phase=progress["phase"])
                 status = str(view.get("status") or "")
                 if status in ("done", "stopped"):
                     return True, f"Done — {view.get('matchCount', 0)} match(es)."
@@ -5396,6 +5660,11 @@ def _local_activity(include_central_accounts: bool = False) -> dict:
             if not run.get("live"):
                 continue
             for entry in run.get("accounts", []):
+                _mapped = set(_agents.mapped_accounts()) | {
+                    _agents.hub_account_id(), *_agents.sidecar_accounts()}
+                if (_agents.multi_agent_active() and _mapped - {""}
+                        and entry.get("accountId") not in _mapped):
+                    continue
                 if (not include_central_accounts and account_id
                         and entry.get("accountId") not in (None, "", account_id)):
                     continue
@@ -5481,10 +5750,23 @@ def agent_activity_endpoint(accountId: str = ""):
     if accounts:
         with ThreadPoolExecutor(max_workers=min(8, len(accounts))) as pool:
             entries.extend(pool.map(_probe, accounts))
+    mapped = (set(_agents.mapped_accounts())
+              | {_agents.hub_account_id(),
+                 *_agents.sidecar_accounts()}) - {""}
+    deduped: dict[str, dict] = {}
+    for entry in entries:
+        aid = entry.get("accountId") or ""
+        if aid and mapped and aid not in mapped:
+            continue
+        previous = deduped.get(aid)
+        if previous is None or entry.get("state") == "busy":
+            deduped[aid] = entry
+    entries = list(deduped.values())
     unreachable = [e["accountId"] for e in entries if not e.get("online", True)]
     watching = [(e.get("watchingAccountId") or e["accountId"])
                 for e in entries if e.get("watching")
-                and (e.get("watchingAccountId") or e.get("accountId"))]
+                and (e.get("watchingAccountId") or e.get("accountId"))
+                and (not mapped or (e.get("watchingAccountId") or e["accountId"]) in mapped)]
     busy_entries = [e for e in entries if e.get("state") == "busy"]
     busy = busy_entries[0] if busy_entries else None
     return {

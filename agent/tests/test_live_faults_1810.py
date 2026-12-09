@@ -515,14 +515,14 @@ def test_stable_page_did_not_load_plain_retry_backoff_and_clear():
         __import__("random").Random(1), lambda m: None)
     cfg = stable_mode.get_config("acc-b")
     assert out == "waiting" and cfg["fails"] == 1
-    assert cfg["nextPostAt"] == (now + timedelta(minutes=5)).isoformat()
-    assert "retry automatically at 13:45" in cfg["lastError"]
+    assert cfg["nextPostAt"] == (now + timedelta(minutes=2)).isoformat()
+    assert "retry automatically at 13:42" in cfg["lastError"]
     out = stable_mode._failure_outcome(
         "acc-b", "post", "page did not load", now + timedelta(minutes=5),
         __import__("random").Random(1), lambda m: None)
     cfg = stable_mode.get_config("acc-b")
     assert cfg["fails"] == 2
-    assert cfg["nextPostAt"] == (now + timedelta(minutes=20)).isoformat()
+    assert cfg["nextPostAt"] == (now + timedelta(minutes=10)).isoformat()
     cleared = stable_mode.clear_transient_bitbrowser_errors(
         ["acc-a", "acc-b"], now=now + timedelta(minutes=6))
     assert cleared == ["acc-a", "acc-b"]

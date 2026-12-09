@@ -354,6 +354,12 @@ class TestProbe:
         assert agents.probe(entry)["status"] == "stopped"
 
     def test_agents_view_hub_only_when_inactive(self, monkeypatch):
+        with db._connect() as conn:
+            conn.execute(
+                "INSERT INTO accounts(id,name,facebook_name,status,created_at) "
+                "VALUES(?,?,?,?,?)",
+                ("BT1", "BT1", "Jerrell Corkery", "active",
+                 "2026-12-07T00:00:00.000Z"))
         bitbrowser.set_backend(BACKEND_BITBROWSER)
         bitbrowser.set_profiles({"BT1": PROFILE_A})
         routes = {
@@ -370,6 +376,8 @@ class TestProbe:
         assert [a["accountId"] for a in view["agents"]] == ["BT1"]
         assert view["agents"][0]["role"] == "hub"
         assert view["agents"][0]["status"] == "running"
+        assert view["agents"][0]["accountName"] == "BT1"
+        assert view["agents"][0]["facebookName"] == "Jerrell Corkery"
 
 
 class TestStopRestart:

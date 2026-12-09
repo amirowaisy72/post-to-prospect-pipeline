@@ -78,6 +78,7 @@ function Agents() {
 
   const [view, setView] = useState<AgentsView | null>(null);
   const [viewError, setViewError] = useState<string | null>(null);
+  const busyViewFailures = useRef(0);
   const [runNote, setRunNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // Stable mode per account: server status + local drafts. A dirty
@@ -125,6 +126,7 @@ function Agents() {
   const refreshAgents = async () => {
     const r = await agentsGet(agentUrlRef.current);
     if (r.ok) {
+      busyViewFailures.current = 0;
       setView(r.value);
       setViewError(null);
       for (const entry of r.value.agents) {
@@ -144,7 +146,12 @@ function Agents() {
           }
         }
       }
+    } else if (/agent is busy|did not answer|took too long|not answering/i.test(r.error)
+      && !isAgentDownError(r.error)) {
+      busyViewFailures.current += 1;
+      if (busyViewFailures.current >= 3) setViewError(r.error);
     } else {
+      busyViewFailures.current = 0;
       setView(null);
       setViewError(r.error);
     }
@@ -434,7 +441,10 @@ function Agents() {
                                 {stable.enabled && stable.nextDueAt && (
                                   <span>
                                     {tr("Next due")}{" "}
-                                    <span className="text-foreground">{fmtDate(stable.nextDueAt)}</span>
+                                    <span className="text-foreground">
+                                      {fmtDate(stable.nextDueAt)}
+                                      {stable.nextDueKind ? ` (${stable.nextDueKind})` : ""}
+                                    </span>
                                   </span>
                                 )}
                                 <span>
