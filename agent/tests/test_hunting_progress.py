@@ -168,3 +168,113 @@ def test_round_two_reused_people_are_counted_with_plain_reason(monkeypatch):
     assert second["progress"]["peopleChecked"] == \
         second["progress"]["peopleTotal"] > 0
     assert "already checked" in second["progress"]["message"].lower()
+
+
+def test_bt3_new_query_rechecks_15_people_not_reuses_other_account(monkeypatch):
+    """Live BT3 state: query People interested stock market, 15 total,
+    15 already checked, 0 checked by AI, 0 matches. Verdicts from a
+    prior account must not make BT3 skip everyone."""
+    db.upsert_source(SRC, "Stock Group", "group",
+                     "https://www.facebook.com/groups/1")
+    for i in range(15):
+        _save(100 + i, f"Person {i}",
+              f"I am interested in stock market and want to learn shares {i}")
+    judged = []
+
+    def fake_llm(cfg, prompt, *a):
+        if '"terms"' in prompt:
+            return json.dumps({"terms": ["stock", "market"]}), ""
+        if "THIS PERSON'S OWN TEXTS" in prompt:
+            judged.append(prompt)
+            return json.dumps({
+                "who": "other", "fit": "no", "evidence": "none",
+                "score": 5, "need": "", "quote": ""}), ""
+        return '{"ok": true}', ""
+
+    monkeypatch.setattr(eng, "_llm", fake_llm)
+    monkeypatch.setattr(
+        X, "_embed",
+        lambda cfg, texts: [[1.0, 0.1] + [0.0] * 766 for _ in texts])
+    base = {
+        "criteria": "People interested stock market",
+        "sourceIds": [SRC], "quantity": 15,
+        "provider": "ollama", "model": "m",
+    }
+    run1, err = eng.start_run(db, {**base, "accountId": "BT1"})
+    assert err == ""
+    first = _wait_done(run1)
+    assert first["progress"]["peopleTotal"] == 15
+    assert len(judged) == 15
+
+    judged.clear()
+    run3, err = eng.start_run(db, {**base, "accountId": "BT3"})
+    assert err == ""
+    bt3 = _wait_done(run3)
+    assert bt3["status"] == "done"
+    assert bt3["progress"]["peopleTotal"] == 15
+    assert bt3["progress"]["reused"] == 0
+    assert bt3["progress"]["checked"] == 15
+    assert bt3["progress"]["judged"] == 15
+    assert len(judged) == 15
+
+    # Same account + same query may reuse, but explicit recheck must
+    # re-evaluate instead of returning 15 already checked / 0 AI.
+    judged.clear()
+    run3b, err = eng.start_run(
+        db, {**base, "accountId": "BT3", "rescan": True})
+    assert err == ""
+    rechecked = _wait_done(run3b)
+    assert rechecked["progress"]["reused"] == 0
+    assert rechecked["progress"]["checked"] == 15
+    assert len(judged) == 15
+
+
+def test_member_scan_matches_are_shortlisted_not_skipped_already_checked(monkeypatch):
+    """Live state: Bullish Eyes and Ananya Sharma were Match in
+    People after member scan, but AI Analysis selected none."""
+    db.upsert_source(SRC, "Stock Group", "group",
+                     "https://www.facebook.com/groups/1")
+    query = "People interested stock market"
+    db.save_member(
+        SRC, "BT3", "https://www.facebook.com/bullisheyes",
+        "Bullish Eyes", "I follow stock market and shares daily",
+        "match", "Interested in stock market", query)
+    db.save_member(
+        SRC, "BT3", "https://www.facebook.com/ananyasharma",
+        "Ananya Sharma", "Learning stock market investing as a beginner",
+        "match", "Interested in stock market", query)
+
+    def fake_llm(cfg, prompt, *a):
+        if '"terms"' in prompt:
+            return json.dumps({"terms": ["stock", "market"]}), ""
+        if "THIS PERSON'S OWN TEXTS" in prompt:
+            return json.dumps({
+                "who": "other", "fit": "no", "evidence": "none",
+                "score": 5, "need": "", "quote": ""}), ""
+        return '{"ok": true}', ""
+
+    monkeypatch.setattr(eng, "_llm", fake_llm)
+    monkeypatch.setattr(
+        X, "_embed",
+        lambda cfg, texts: [[1.0, 0.1] + [0.0] * 766 for _ in texts])
+    params = {
+        "criteria": query, "sourceIds": [SRC], "quantity": 15,
+        "provider": "ollama", "model": "m", "accountId": "BT3",
+    }
+    run1, err = eng.start_run(db, params)
+    assert err == ""
+    first = _wait_done(run1)
+    assert {m["name"] for m in first["matches"]} == {
+        "Bullish Eyes", "Ananya Sharma"}
+    assert first["progress"]["memberMatches"] == 2
+
+    # Second run would previously reuse the already-checked verdicts;
+    # member-scan matches must still be selected, not skipped.
+    run2, err = eng.start_run(db, params)
+    assert err == ""
+    second = _wait_done(run2)
+    assert {m["name"] for m in second["matches"]} == {
+        "Bullish Eyes", "Ananya Sharma"}
+    assert second["progress"]["reused"] == 0
+    assert second["progress"]["checked"] == 2
+    assert second["matchCount"] == 2

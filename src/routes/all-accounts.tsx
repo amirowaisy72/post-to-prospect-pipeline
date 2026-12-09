@@ -6,7 +6,6 @@ import {
   Loader2,
   Pause,
   Play,
-  RefreshCw,
   RotateCcw,
   Server,
   Square,
@@ -14,6 +13,11 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { EmptyState, PageHeader } from "@/components/page-header";
+import { AddSourceDialog, type AddSourceAgentPayload } from "@/components/sourcing-panel";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter,
+  DialogHeader, DialogTitle,
+} from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -52,7 +56,9 @@ import {
   orchestrationGet,
   telegramConfig,
 } from "@/lib/chat-client";
+import { uncheckedCounts } from "@/lib/analysis-client";
 import { isAgentDownError } from "@/lib/agent-error";
+import { getMembersSettings, setMembersCap } from "@/lib/sourcing-client";
 import { fmtDate } from "@/lib/format";
 import { translate as tr } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
@@ -140,6 +146,12 @@ function controlLabel(kind: CentralKind, action: CentralAction): string {
     if (action === "stop") return tr("Stop scraping");
     return tr("Restart scraping");
   }
+  if (kind === "members") {
+    if (action === "pause") return tr("Pause scan members");
+    if (action === "resume") return tr("Resume scan members");
+    if (action === "stop") return tr("Stop scan members");
+    return tr("Restart scan members");
+  }
   if (action === "pause") return tr("Pause hunting");
   if (action === "resume") return tr("Resume hunting");
   if (action === "stop") return tr("Stop hunting");
@@ -149,6 +161,7 @@ function controlLabel(kind: CentralKind, action: CentralAction): string {
 function inProgressLabel(kind: CentralKind): string {
   if (kind === "sourcing") return tr("Sourcing in progress");
   if (kind === "scraping") return tr("Scraping in progress");
+  if (kind === "members") return tr("Scan members in progress");
   return tr("Hunting in progress");
 }
 
@@ -164,7 +177,7 @@ function CentralTopProgressStrip({
   central: CentralView;
   nameFor: (accountId: string) => string;
 }) {
-  const kinds = (["sourcing", "scraping", "hunting"] as CentralKind[]).filter(
+  const kinds = (["sourcing", "scraping", "members", "hunting"] as CentralKind[]).filter(
     (kind) => centralIsActive(central[kind]),
   );
   if (kinds.length === 0) return null;
@@ -173,7 +186,9 @@ function CentralTopProgressStrip({
       ? tr("Finding new groups/pages")
       : kind === "scraping"
         ? tr("Scraping posts")
-        : tr("Finding people");
+        : kind === "members"
+          ? tr("Scanning members")
+          : tr("Finding people");
   const totalFor = (kind: CentralKind, run: CentralRun) => {
     const accounts = run.accounts ?? [];
     const progress = run.progress;
@@ -194,6 +209,21 @@ function CentralTopProgressStrip({
         accounts.reduce((n, a) => n + (a.postsScraped ?? a.found ?? 0), 0);
       return `${checked}/${total ?? "?"} sources checked · ${posts} posts scraped`;
     }
+    if (kind === "members") {
+      const sourcesChecked =
+        progress?.sourcesChecked ??
+        accounts.reduce((n, a) => n + (a.sourcesChecked ?? 0), 0);
+      const sourcesTotal =
+        progress?.sourcesTotal ??
+        (accounts.reduce((n, a) => n + (a.sourcesTotal ?? 0), 0) || null);
+      const people =
+        progress?.peopleChecked ??
+        accounts.reduce((n, a) => n + (a.peopleChecked ?? a.checked ?? 0), 0);
+      const matches =
+        progress?.matchesFound ??
+        accounts.reduce((n, a) => n + (a.matchesFound ?? a.found ?? 0), 0);
+      return `${sourcesChecked}/${sourcesTotal ?? "?"} groups scanned · ${people} people read · ${matches} matches`;
+    }
     const checked =
       progress?.peopleChecked ??
       accounts.reduce((n, a) => n + (a.peopleChecked ?? a.checked ?? 0), 0);
@@ -210,7 +240,9 @@ function CentralTopProgressStrip({
       ? `${a.checked ?? 0} checked, ${a.found ?? 0} found`
       : kind === "scraping"
         ? `${a.sourcesChecked ?? a.checked ?? 0}/${a.sourcesTotal ?? a.target ?? "?"} sources checked · ${a.postsScraped ?? a.found ?? 0} posts scraped`
-        : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches found`;
+        : kind === "members"
+          ? `${a.sourcesChecked ?? 0}/${a.sourcesTotal ?? "?"} groups scanned · ${a.peopleChecked ?? a.checked ?? 0} people read · ${a.matchesFound ?? a.found ?? 0} matches`
+          : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches found`;
 
   return (
     <div className="space-y-2" data-testid="central-top-progress">
@@ -230,7 +262,9 @@ function CentralTopProgressStrip({
             ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-950 shadow-sm dark:text-emerald-50"
             : kind === "scraping"
               ? "border-sky-500/70 bg-sky-500/15 text-sky-950 shadow-sm dark:text-sky-50"
-              : "border-violet-500/70 bg-violet-500/15 text-violet-950 shadow-sm dark:text-violet-50";
+              : kind === "members"
+                ? "border-amber-500/70 bg-amber-500/15 text-amber-950 shadow-sm dark:text-amber-50"
+                : "border-violet-500/70 bg-violet-500/15 text-violet-950 shadow-sm dark:text-violet-50";
         return (
           <div
             key={kind}
@@ -333,13 +367,17 @@ function CentralRunPanel({
       ? `${a.checked ?? 0} checked · ${a.found ?? 0} found${a.target ? ` / target ${a.target}` : ""}`
       : kind === "scraping"
         ? `${a.sourcesChecked ?? a.checked ?? 0}/${a.sourcesTotal ?? a.target ?? "?"} sources · ${a.postsScraped ?? a.found ?? 0} posts`
-        : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches`;
+        : kind === "members"
+          ? `${a.sourcesChecked ?? 0}/${a.sourcesTotal ?? "?"} groups · ${a.peopleChecked ?? a.checked ?? 0} people read · ${a.matchesFound ?? a.found ?? 0} matches`
+          : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches`;
   const totalProgress =
     kind === "sourcing"
       ? `${progress.checked} checked, ${progress.found} found${progress.target ? ` · target ${progress.target} total (${progress.targetPerAccount ?? progress.target} per account)` : ""}`
       : kind === "scraping"
         ? `${scrapingProgress.sourcesChecked}/${scrapingProgress.sourcesTotal ?? "?"} sources checked · ${scrapingProgress.postsScraped} posts scraped${scrapingProgress.postsTarget ? ` · up to ${scrapingProgress.postsTarget} posts` : ""}`
-        : `${huntingProgress.peopleChecked}/${huntingProgress.peopleTotal ?? "?"} people checked · ${huntingProgress.matchesFound} matches found${huntingProgress.matchesTarget ? ` · target ${huntingProgress.matchesTarget} matches` : ""}`;
+        : kind === "members"
+          ? `${scrapingProgress.sourcesChecked}/${scrapingProgress.sourcesTotal ?? "?"} groups scanned · ${huntingProgress.peopleChecked} people read · ${huntingProgress.matchesFound} matches`
+          : `${huntingProgress.peopleChecked}/${huntingProgress.peopleTotal ?? "?"} people checked · ${huntingProgress.matchesFound} matches found${huntingProgress.matchesTarget ? ` · target ${huntingProgress.matchesTarget} matches` : ""}`;
 
   return (
     <div className="space-y-3 rounded-lg border p-3">
@@ -495,6 +533,13 @@ function CentralRunPanel({
                       total: a.peopleTotal ?? a.target ?? "?",
                       matches: a.matchesFound ?? a.found ?? 0,
                     })}
+                  </span>
+                )}
+                {kind === "members" && (
+                  <span className="text-muted-foreground">
+                    {a.sourcesChecked ?? 0}/{a.sourcesTotal ?? "?"} {tr("groups scanned")} ·{" "}
+                    {a.peopleChecked ?? a.checked ?? 0} {tr("people read")} ·{" "}
+                    {a.matchesFound ?? a.found ?? 0} {tr("matches")}
                   </span>
                 )}
                 {a.detail &&
@@ -684,15 +729,14 @@ function AllAccounts() {
   const agentUrlRef = useRef(agentUrl);
   agentUrlRef.current = agentUrl;
 
-  // Central sourcing fields — same as Add source / Find with the agent.
-  const [topic, setTopic] = useState("");
-  const [country, setCountry] = useState("");
-  const [qty, setQty] = useState("5");
-  const [kind, setKind] = useState<"group" | "page" | "profile" | "both" | "all">("group");
-  const [join, setJoin] = useState(true);
-  const [recheck, setRecheck] = useState(false);
-  const [acceptQuiet, setAcceptQuiet] = useState(false);
-  const [membersQuery, setMembersQuery] = useState("");
+  const [sourcingOpen, setSourcingOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanQuery, setScanQuery] = useState("");
+  const [scanLimit, setScanLimit] = useState("15");
+  const [scanCap, setScanCap] = useState("30");
+  const [peopleCounts, setPeopleCounts] = useState<
+    Record<string, { sourced: number; aiChecked: number; fresh: number }>
+  >({});
 
   const [scrapeLimit, setScrapeLimit] = useState("20");
   const [criteria, setCriteria] = useState("");
@@ -750,28 +794,73 @@ function AllAccounts() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const start = async (kindName: CentralKind, body: Record<string, unknown>) => {
-    if (busy) return;
+  const accountIdsKey = accountIds.join(",");
+  useEffect(() => {
+    let off = false;
+    const loadCounts = async () => {
+      const ids = accountIdsKey ? accountIdsKey.split(",") : [];
+      const entries = await Promise.all(
+        ids.map(async (accountId) => {
+          const r = await uncheckedCounts(agentUrlRef.current, accountId);
+          if (!r.ok) return null;
+          const values = Object.values(r.value.sources ?? {});
+          const sourced = values.reduce((n, v) => n + (v.people ?? 0), 0);
+          const fresh = values.reduce((n, v) => n + (v.unchecked ?? 0), 0);
+          return [accountId, {
+            sourced,
+            aiChecked: Math.max(0, sourced - fresh),
+            fresh,
+          }] as const;
+        }),
+      );
+      if (!off) {
+        setPeopleCounts((prev) => ({
+          ...prev,
+          ...Object.fromEntries(entries.filter((e): e is NonNullable<typeof e> => e !== null)),
+        }));
+      }
+    };
+    void loadCounts();
+    const timer = window.setInterval(() => void loadCounts(), 15000);
+    return () => {
+      off = true;
+      window.clearInterval(timer);
+    };
+  }, [accountIdsKey]);
+
+  useEffect(() => {
+    if (!scanOpen || accountIds.length === 0) return;
+    void getMembersSettings(agentUrl, accountIds[0]!).then((r) => {
+      if (r.ok) setScanCap(String(r.value.dailyCap));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanOpen]);
+
+  const start = async (
+    kindName: CentralKind,
+    body: Record<string, unknown>,
+  ): Promise<boolean> => {
+    if (busy) return false;
     if (accountIds.length === 0) {
       setNote(tr("No active accounts."));
-      return;
+      return false;
     }
     setBusy(kindName);
-    // Natural rotation for every Working-as-all start (sourcing,
-    // scraping, hunting): keep rotating account after account with
-    // pacing and a daily cap until paused/stopped. The agent also
-    // defaults to natural and clamps every value (no tight loop).
+    // Data Sourcing buttons are one complete pass: every account
+    // starts at the same time; inside an account its sources are
+    // handled sequentially. Hunting keeps its natural rotation.
+    const once = kindName !== "hunting";
     const r = await centralStart(agentUrl, kindName, {
       ...body,
       accountIds,
-      mode: "natural",
-      natural: true,
-      continuous: true,
-      rounds: 0,
+      mode: once ? "once" : "natural",
+      natural: !once,
+      continuous: !once,
+      rounds: once ? 1 : 0,
       intervalSeconds: 3600,
       paceSeconds: 2,
       staggerSeconds: 2,
-      dailyCap: 6,
+      dailyCap: once ? 0 : 6,
     });
     setBusy(null);
     if (r.ok) {
@@ -780,9 +869,10 @@ function AllAccounts() {
       }
       setNote(tr("Started for all active accounts."));
       void refresh();
-    } else {
-      setNote(r.error);
+      return true;
     }
+    setNote(r.error);
+    return false;
   };
 
   const control = async (kindName: CentralKind, action: CentralAction) => {
@@ -856,32 +946,20 @@ function AllAccounts() {
     }
   };
 
-  const startSourcing = () => {
-    if (!topic.trim()) {
-      setNote(tr("Enter a topic / category (e.g. stock market Pakistan)."));
+  const startSourcingAll = (payload: AddSourceAgentPayload) =>
+    start("sourcing", { ...payload });
+
+  const startScanMembers = async () => {
+    if (!scanQuery.trim()) {
+      setNote(tr("Write who you are looking for first."));
       return;
     }
-    const n = Math.floor(Number(qty));
-    if (!Number.isFinite(n) || n < 1 || n > 50) {
-      setNote(tr("Quantity must be between 1 and 50."));
-      return;
+    const cap = Math.max(1, Math.min(200, Math.floor(Number(scanCap)) || 30));
+    const limit = Math.max(1, Math.min(cap, Math.floor(Number(scanLimit)) || 15));
+    await setMembersCap(agentUrl, cap);
+    if (await start("members", { query: scanQuery.trim(), limit })) {
+      setScanOpen(false);
     }
-    if (acceptQuiet && !membersQuery.trim()) {
-      setNote(tr("Write who you are looking for — the AI needs it to judge the members of quiet groups."));
-      return;
-    }
-    void start("sourcing", {
-      keyword: topic.trim(),
-      country: country.trim(),
-      recheck,
-      type: kind,
-      maxNew: n,
-      join,
-      minComments: state.settings.sourcing.minComments,
-      minMembers: state.settings.sourcing.minMembers,
-      acceptQuiet,
-      membersQuery: membersQuery.trim(),
-    });
   };
 
   const startHunting = () => {
@@ -928,7 +1006,7 @@ function AllAccounts() {
       />
       {note && <p className="text-sm text-muted-foreground">{note}</p>}
       <CentralTopProgressStrip central={central} nameFor={nameFor} />
-      {(["sourcing", "scraping", "hunting"] as CentralKind[]).some((k) =>
+      {(["sourcing", "scraping", "members", "hunting"] as CentralKind[]).some((k) =>
         centralIsActive(central[k]),
       ) && (
         <div className="flex flex-wrap items-center gap-2">
@@ -996,6 +1074,11 @@ function AllAccounts() {
                       {entry
                         ? entry.activity.detail || entry.activity.state || tr("idle")
                         : tr("No agent linked yet — link this account's BitBrowser profile in Agent Control → BitBrowser, then its agent starts automatically.")}
+                    </p>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      {peopleCounts[account.id]?.sourced ?? 0} {tr("sourced people")} ·{" "}
+                      {peopleCounts[account.id]?.aiChecked ?? 0} {tr("AI checked")} ·{" "}
+                      {peopleCounts[account.id]?.fresh ?? 0} {tr("new")}
                     </p>
                     {entry?.stableMode?.enabled && (
                       <p className="mt-1 text-sm text-muted-foreground">
@@ -1094,69 +1177,64 @@ function AllAccounts() {
       <Card className="shadow-card">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Database /> {tr("Sourcing for all accounts")}
+            <Database /> {tr("Data Sourcing")}
           </CardTitle>
           <CardDescription>
-            {tr("Find new groups/pages/profiles in every active account with the same settings. Accounts run one at a time in a natural queue; pause or stop the whole run at any time.")}
+            {tr("Handle data sourcing for every active account from this page. Each button starts every account at the same time; inside one account, sources are handled one by one.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className="flex flex-wrap items-end gap-3">
+            <Button
+              onClick={() => setSourcingOpen(true)}
+              disabled={busy !== null || centralIsActive(central.sourcing)}
+            >
+              {busy === "sourcing"
+                ? tr("Starting…")
+                : centralIsActive(central.sourcing)
+                  ? inProgressLabel("sourcing")
+                  : tr("Data sourcing")}
+            </Button>
             <div className="space-y-1.5">
-              <Label htmlFor="central-topic">{tr("Category / topic")}</Label>
-              <Input id="central-topic" value={topic} onChange={(e) => setTopic(e.target.value)} placeholder={tr("e.g. stock market Pakistan")} />
+              <Label htmlFor="central-scrape-limit">{tr("Posts per source")}</Label>
+              <Input
+                id="central-scrape-limit"
+                className="w-32"
+                type="number"
+                min={1}
+                max={100}
+                value={scrapeLimit}
+                onChange={(e) => setScrapeLimit(e.target.value)}
+              />
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="central-country">{tr("Country (optional)")}</Label>
-              <Input id="central-country" value={country} onChange={(e) => setCountry(e.target.value)} placeholder={tr("e.g. Pakistan — leave empty for a general search")} />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="central-qty">{tr("How many per account (1–50)")}</Label>
-              <Input id="central-qty" type="number" min={1} max={50} value={qty} onChange={(e) => setQty(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label>{tr("What to look for")}</Label>
-              <div className="flex flex-wrap gap-4 text-sm">
-                {(["group", "page", "profile", "both", "all"] as const).map((k) => (
-                  <label key={k} className="flex items-center gap-1.5">
-                    <input type="radio" name="central-kind" checked={kind === k} onChange={() => setKind(k)} />
-                    {k === "group" ? tr("Groups") : k === "page" ? tr("Pages") : k === "profile" ? tr("Profiles") : k === "both" ? tr("Groups + Pages") : tr("All")}
-                  </label>
-                ))}
-              </div>
-            </div>
+            <Button
+              variant="secondary"
+              onClick={() =>
+                void start("scraping", {
+                  limit: Math.max(1, Math.min(100, Math.floor(Number(scrapeLimit)) || 20)),
+                  allSources: true,
+                })
+              }
+              disabled={busy !== null || centralIsActive(central.scraping)}
+            >
+              {busy === "scraping"
+                ? tr("Starting…")
+                : centralIsActive(central.scraping)
+                  ? inProgressLabel("scraping")
+                  : tr("Scraping")}
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setScanOpen(true)}
+              disabled={busy !== null || centralIsActive(central.members)}
+            >
+              {busy === "members"
+                ? tr("Starting…")
+                : centralIsActive(central.members)
+                  ? inProgressLabel("members")
+                  : tr("Scan members")}
+            </Button>
           </div>
-          <div className="space-y-1.5">
-            <Label>{tr("When found")}</Label>
-            <div className="space-y-1 text-sm">
-              <label className="flex items-center gap-1.5">
-                <input type="radio" name="central-join" checked={join} onChange={() => setJoin(true)} />
-                {tr("Join groups / follow pages and profiles (and save in records)")}
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input type="radio" name="central-join" checked={!join} onChange={() => setJoin(false)} />
-                {tr("Only save in records (no join/follow)")}
-              </label>
-            </div>
-          </div>
-          <label className="flex items-center gap-1.5 text-sm">
-            <input type="checkbox" checked={recheck} onChange={(e) => setRecheck(e.target.checked)} />
-            {tr("Re-check groups rejected in the last 14 days")}
-          </label>
-          <div className="space-y-2 rounded-md border p-3">
-            <label className="flex items-start gap-1.5 text-sm">
-              <input type="checkbox" className="mt-1" checked={acceptQuiet} onChange={(e) => setAcceptQuiet(e.target.checked)} />
-              <span>{tr("Also keep quiet groups (few posts or comments)")}</span>
-            </label>
-            <div className="space-y-1.5">
-              <Label htmlFor="central-members-query">{tr("Who are you looking for? (used to judge members)")}</Label>
-              <Textarea id="central-members-query" rows={2} value={membersQuery} onChange={(e) => setMembersQuery(e.target.value)} placeholder={tr("e.g. People who want to grow or monetize a YouTube channel")} />
-            </div>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {tr("Min comments")} {state.settings.sourcing.minComments}, {tr("min members")} {state.settings.sourcing.minMembers} {tr("(from Configurations).")}
-          </p>
-          {startButton("sourcing", tr("Start sourcing for all accounts"), startSourcing)}
           <CentralRunPanel
             kind="sourcing"
             run={central.sourcing}
@@ -1164,26 +1242,6 @@ function AllAccounts() {
             controlBusy={controlBusy}
             onControl={(k, a) => void control(k, a)}
           />
-        </CardContent>
-      </Card>
-
-      <Card className="shadow-card">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <RefreshCw /> {tr("Scraping for all accounts")}
-          </CardTitle>
-          <CardDescription>
-            {tr("Scrape joined groups/pages in every active account.")}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="max-w-xs space-y-1.5">
-            <Label htmlFor="central-scrape-limit">{tr("Posts per source")}</Label>
-            <Input id="central-scrape-limit" type="number" min={1} max={100} value={scrapeLimit} onChange={(e) => setScrapeLimit(e.target.value)} />
-          </div>
-          {startButton("scraping", tr("Start scraping for all accounts"), () =>
-            void start("scraping", { limit: Math.max(1, Math.min(100, Math.floor(Number(scrapeLimit)) || 20)) }),
-          )}
           <CentralRunPanel
             kind="scraping"
             run={central.scraping}
@@ -1191,8 +1249,77 @@ function AllAccounts() {
             controlBusy={controlBusy}
             onControl={(k, a) => void control(k, a)}
           />
+          <CentralRunPanel
+            kind="members"
+            run={central.members}
+            nameFor={nameFor}
+            controlBusy={controlBusy}
+            onControl={(k, a) => void control(k, a)}
+          />
         </CardContent>
       </Card>
+
+      <AddSourceDialog
+        open={sourcingOpen}
+        onOpenChange={setSourcingOpen}
+        onStarted={() => void refresh()}
+        allAccountIds={accountIds}
+        onStartAll={startSourcingAll}
+      />
+      <Dialog open={scanOpen} onOpenChange={setScanOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{tr("Scan members")}</DialogTitle>
+            <DialogDescription>
+              {tr("Every account scans the members of all its groups one by one, at the same time as the other accounts.")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="central-scan-query">{tr("Who are you looking for?")}</Label>
+              <Textarea
+                id="central-scan-query"
+                rows={3}
+                value={scanQuery}
+                onChange={(e) => setScanQuery(e.target.value)}
+                placeholder={tr("e.g. People who want to grow or monetize a YouTube channel")}
+              />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="central-scan-limit">{tr("People to read per group")}</Label>
+                <Input
+                  id="central-scan-limit"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={scanLimit}
+                  onChange={(e) => setScanLimit(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="central-scan-cap">{tr("Daily limit per account")}</Label>
+                <Input
+                  id="central-scan-cap"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={scanCap}
+                  onChange={(e) => setScanCap(e.target.value)}
+                />
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setScanOpen(false)}>
+              {tr("Cancel")}
+            </Button>
+            <Button onClick={() => void startScanMembers()} disabled={busy !== null}>
+              {busy === "members" ? tr("Starting…") : tr("Start reading members")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Card className="shadow-card">
         <CardHeader>

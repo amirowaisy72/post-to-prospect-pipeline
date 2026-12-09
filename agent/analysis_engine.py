@@ -101,12 +101,13 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
 );
 CREATE TABLE IF NOT EXISTS analysis_people (
     crit_hash TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
     person_key TEXT NOT NULL,
     fingerprint TEXT NOT NULL DEFAULT '',
     stage1 INTEGER,
     stage2 TEXT,
     updated_at TEXT,
-    PRIMARY KEY (crit_hash, person_key)
+    PRIMARY KEY (crit_hash, account_id, person_key)
 );
 CREATE TABLE IF NOT EXISTS analysis_training (
     account_id TEXT NOT NULL DEFAULT '',
@@ -165,6 +166,30 @@ def crit_hash(criteria: str) -> str:
 def init(db) -> None:
     with db._connect() as conn:
         conn.executescript(_SCHEMA)
+        people_cols = {r[1] for r in conn.execute("PRAGMA table_info(analysis_people)")}
+        if "account_id" not in people_cols:
+            # Verdicts used to be global by query. That let BT1/BT2 checks
+            # make a new BT3 query finish with 15 already checked and
+            # 0 checked by AI. Rebuild with account in the key; legacy
+            # rows keep account_id='' and are not reused for a real account.
+            conn.executescript("""
+                ALTER TABLE analysis_people RENAME TO analysis_people_legacy;
+                CREATE TABLE analysis_people (
+                    crit_hash TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT '',
+                    person_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    stage1 INTEGER,
+                    stage2 TEXT,
+                    updated_at TEXT,
+                    PRIMARY KEY (crit_hash, account_id, person_key)
+                );
+                INSERT INTO analysis_people
+                    (crit_hash, account_id, person_key, fingerprint, stage1, stage2, updated_at)
+                SELECT crit_hash, '', person_key, fingerprint, stage1, stage2, updated_at
+                FROM analysis_people_legacy;
+                DROP TABLE analysis_people_legacy;
+            """)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(analysis_runs)")}
         if "crit_hash" not in cols:
             conn.execute("ALTER TABLE analysis_runs ADD COLUMN crit_hash TEXT")
@@ -1198,6 +1223,61 @@ def _match_row(p, v):
     }
 
 
+def _member_scan_matches(db, account_id, source_ids, criteria):
+    """Member-scan Match verdicts relevant to this AI Analysis query.
+
+    People shows these as Match, so AI Analysis must shortlist them
+    for the relevant query instead of letting an older analysis
+    verdict skip them as already checked. Keyed by person_key."""
+    if not source_ids:
+        return {}
+    q = ",".join("?" * len(source_ids))
+    try:
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT m.* FROM source_members m "
+                "LEFT JOIN sources s ON s.id=m.source_id "
+                f"WHERE m.source_id IN ({q}) AND m.verdict='match' "
+                "AND (m.account_id=? OR m.account_id='' "
+                "OR s.joined_by_account_id=?) "
+                "ORDER BY m.scanned_at DESC",
+                (*source_ids, account_id or "", account_id or ""),
+            ).fetchall()
+    except Exception:
+        return {}
+    out = {}
+    for r in rows:
+        row = dict(r)
+        query = row.get("query") or ""
+        if not (_same_query(query, criteria)
+                or similarity(query, criteria) >= 0.34):
+            continue
+        key, _url = person_ident(row.get("profile_url") or "",
+                                 row.get("name") or "")
+        if key and key not in out:
+            out[key] = row
+    return out
+
+
+def _member_match_verdict(p, row):
+    where = max(p["items"], key=lambda i: len(i["text"]))
+    quote = own_substring(where["text"]) if where["text"].strip() else (
+        row.get("reason") or "Member scan match")
+    v = _build_verdict(
+        p, where, quote, "seeker", "yes", "", "other", True,
+        note="Member scan match"
+        + (f": {row['reason']}" if row.get("reason") else ""))
+    v.update({
+        "score": 85,
+        "match": True,
+        "candidate": False,
+        "evidence": "member-scan",
+        "role": "member",
+        "byMemberScan": True,
+    })
+    return v
+
+
 def _save_run(db, run_id, **fields):
     cols, vals = [], []
     for k, v in fields.items():
@@ -1363,18 +1443,24 @@ def delete_run(db, run_id) -> bool:
             return False
     with db._connect() as conn:
         row = conn.execute(
-            "SELECT crit_hash FROM analysis_runs WHERE id=?", (run_id,)
+            "SELECT crit_hash, account_id FROM analysis_runs WHERE id=?", (run_id,)
         ).fetchone()
         conn.execute("DELETE FROM analysis_runs WHERE id=?", (run_id,))
         ch = row[0] if row else None
-        # last run of this query gone -> forget its verdicts too, so a new run starts truly fresh
+        account = row[1] if row else ""
+        # last run of this query for this account gone -> forget only
+        # that account's verdicts, so its new run starts truly fresh
         if (
             ch
             and not conn.execute(
-                "SELECT 1 FROM analysis_runs WHERE crit_hash=? LIMIT 1", (ch,)
+                "SELECT 1 FROM analysis_runs WHERE crit_hash=? AND account_id=? LIMIT 1",
+                (ch, account),
             ).fetchone()
         ):
-            conn.execute("DELETE FROM analysis_people WHERE crit_hash=?", (ch,))
+            conn.execute(
+                "DELETE FROM analysis_people WHERE crit_hash=? AND account_id=?",
+                (ch, account),
+            )
     return True
 
 
@@ -1513,16 +1599,43 @@ def _worker(db, run_id, params):
             cand = keys  # small data: every person gets a meaning check
         else:
             cand = [k for k in kw if k not in excl]
+        member_matches = _member_scan_matches(db, account, sources, criteria)
+        for key in member_matches:
+            if key not in cand and key not in excl:
+                cand.append(key)
         people = X.load_people(db, cand, sources, own)
+        for key, row in member_matches.items():
+            if key in excl or key in people:
+                continue
+            text = row.get("text") or row.get("reason") or row.get("query") or ""
+            people[key] = {
+                "key": key,
+                "name": row.get("name") or "",
+                "url": row.get("profile_url") or "",
+                "items": [{
+                    "kind": "post", "text": text,
+                    "time": row.get("scanned_at"),
+                    "post_id": "m:" + str(row.get("id") or ""),
+                    "parent": "", "permalink": row.get("profile_url") or "",
+                }],
+                "last": row.get("scanned_at"),
+                "fp": hashlib.sha1(
+                    f"member:{row.get('id')}:{text}".encode("utf-8")
+                ).hexdigest()[:16],
+                "has_post": True,
+                "posts_by_id": {},
+            }
         prog["candidates"] = len(people)
+        prog["memberMatches"] = len([
+            k for k in member_matches if k not in excl])
 
         known = {}
         if not rescan:
             with db._connect() as conn:
                 for r in conn.execute(
                     "SELECT person_key, fingerprint, stage1, stage2 FROM analysis_people "
-                    "WHERE crit_hash=?",
-                    (ch,),
+                    "WHERE crit_hash=? AND account_id=?",
+                    (ch, account),
                 ).fetchall():
                     known[r["person_key"]] = dict(r)
         fb = feedback_for(db, account, criteria)
@@ -1551,6 +1664,16 @@ def _worker(db, run_id, params):
             if fb["labels"].get(key) == "no" or manual.get(key) == "not":  # the user rejected this person
                 matches.pop(key, None)
                 prog["reused"] += 1
+                continue
+            if key in member_matches:
+                # A relevant member-scan Match is shortlisted even if
+                # an earlier analysis verdict would reuse/skip them.
+                v = _member_match_verdict(p, member_matches[key])
+                v["at"] = _iso()
+                prog["checked"] += 1
+                prog["judged"] += 1
+                ruled.append((p, v))
+                add_match(p, v)
                 continue
             k = known.get(key)
             if k and k["fingerprint"] == p["fp"] and k["stage2"]:
@@ -1605,11 +1728,11 @@ def _worker(db, run_id, params):
         def upsert(p, s2=None):
             with db._connect() as conn:
                 conn.execute(
-                    "INSERT INTO analysis_people (crit_hash, person_key, fingerprint, stage1, stage2, "
-                    "updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(crit_hash, person_key) DO UPDATE SET "
+                    "INSERT INTO analysis_people (crit_hash, account_id, person_key, fingerprint, stage1, stage2, "
+                    "updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(crit_hash, account_id, person_key) DO UPDATE SET "
                     "fingerprint=excluded.fingerprint, stage1=excluded.stage1, "
                     "stage2=excluded.stage2, updated_at=excluded.updated_at",
-                    (ch, p["key"], p["fp"], None, json.dumps(s2) if s2 else None, _iso()),
+                    (ch, account, p["key"], p["fp"], None, json.dumps(s2) if s2 else None, _iso()),
                 )
 
         for p, rv in ruled:
@@ -1959,7 +2082,8 @@ def split_results(db, row, matches):
     ch = row.get("crit_hash") or crit_hash(row.get("criteria") or "")
     with db._connect() as conn:
         rows = conn.execute(
-            "SELECT person_key, stage2 FROM analysis_people WHERE crit_hash=? AND stage2 IS NOT NULL", (ch,)
+            "SELECT person_key, stage2 FROM analysis_people WHERE crit_hash=? AND account_id=? "
+            "AND stage2 IS NOT NULL", (ch, row.get("account_id") or "")
         ).fetchall()
     verdicts = {}
     for r in rows:
@@ -2098,7 +2222,8 @@ def overlap(db, params: dict):
         analysed = {
             r[0]
             for r in conn.execute(
-                "SELECT DISTINCT person_key FROM analysis_people"
+                "SELECT DISTINCT person_key FROM analysis_people WHERE account_id=?",
+                (account,),
             ).fetchall()
         }
         known = {}
@@ -2106,8 +2231,9 @@ def overlap(db, params: dict):
             known = {
                 r["person_key"]: r["fingerprint"]
                 for r in conn.execute(
-                    "SELECT person_key, fingerprint FROM analysis_people WHERE crit_hash=?",
-                    (crit_hash(criteria),),
+                    "SELECT person_key, fingerprint FROM analysis_people "
+                    "WHERE crit_hash=? AND account_id=?",
+                    (crit_hash(criteria), account),
                 ).fetchall()
             }
         run_rows = [
@@ -2172,7 +2298,8 @@ def source_summary(db, source_id: str):
         analysed = {
             r[0]
             for r in conn.execute(
-                "SELECT DISTINCT person_key FROM analysis_people"
+                "SELECT DISTINCT person_key FROM analysis_people WHERE account_id=?",
+                (src["joined_by_account_id"] or "",),
             ).fetchall()
         }
         runs = [
@@ -2197,8 +2324,10 @@ def source_summary(db, source_id: str):
             known = {
                 x["person_key"]: x["fingerprint"]
                 for x in conn.execute(
-                    "SELECT person_key, fingerprint FROM analysis_people WHERE crit_hash=?",
-                    (r["crit_hash"] or crit_hash(r["criteria"]),),
+                    "SELECT person_key, fingerprint FROM analysis_people "
+                    "WHERE crit_hash=? AND account_id=?",
+                    (r["crit_hash"] or crit_hash(r["criteria"]),
+                     src["joined_by_account_id"] or ""),
                 ).fetchall()
             }
         pending = sum(1 for k, p in nontrivial.items() if known.get(k) != p["fp"])
@@ -2238,7 +2367,8 @@ def unchecked_counts(db, account_id: str):
         analysed = {
             r[0]
             for r in conn.execute(
-                "SELECT DISTINCT person_key FROM analysis_people"
+                "SELECT DISTINCT person_key FROM analysis_people WHERE account_id=?",
+                (account_id,),
             ).fetchall()
         }
     own = _own_name(db, account_id)

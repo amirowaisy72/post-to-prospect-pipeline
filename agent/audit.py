@@ -102,7 +102,7 @@ def note_match(db, key: str, criteria: str) -> None:
         )
 
 
-def stored_verdict(db, key: str, criteria: str) -> dict | None:
+def stored_verdict(db, key: str, criteria: str, account_id: str = "") -> dict | None:
     """The verdict an analysis already gave this person for this query - when it is still
     valid: same prompt version and the person wrote nothing new. Never judged twice."""
     import analysis_engine as E
@@ -113,10 +113,26 @@ def stored_verdict(db, key: str, criteria: str) -> dict | None:
     E.init(db)
     ch = E.crit_hash(criteria)
     with db._connect() as conn:
-        r = conn.execute(
-            "SELECT fingerprint, stage2 FROM analysis_people WHERE crit_hash=? AND person_key=?", (ch, key)
-        ).fetchone()
-        scopes = [json.loads(x["scope"] or "[]") for x in conn.execute("SELECT scope FROM analysis_runs WHERE crit_hash=?", (ch,))]
+        if account_id:
+            r = conn.execute(
+                "SELECT fingerprint, stage2 FROM analysis_people "
+                "WHERE crit_hash=? AND account_id=? AND person_key=?",
+                (ch, account_id, key),
+            ).fetchone()
+            scopes = [json.loads(x["scope"] or "[]") for x in conn.execute(
+                "SELECT scope FROM analysis_runs WHERE crit_hash=? AND account_id=?",
+                (ch, account_id))]
+        else:
+            # Audit-only lookup when the queued row has no account:
+            # newest stored verdict for this person/query. AI Analysis
+            # itself only reuses same-account verdicts.
+            r = conn.execute(
+                "SELECT fingerprint, stage2 FROM analysis_people "
+                "WHERE crit_hash=? AND person_key=? "
+                "ORDER BY updated_at DESC LIMIT 1", (ch, key),
+            ).fetchone()
+            scopes = [json.loads(x["scope"] or "[]") for x in conn.execute(
+                "SELECT scope FROM analysis_runs WHERE crit_hash=?", (ch,))]
     if not r or not r["stage2"]:
         return None
     v = json.loads(r["stage2"])
@@ -130,16 +146,17 @@ def stored_verdict(db, key: str, criteria: str) -> dict | None:
     return None
 
 
-def save_verdict(db, key: str, criteria: str, p: dict, v: dict) -> None:
+def save_verdict(db, key: str, criteria: str, p: dict, v: dict, account_id: str = "") -> None:
     """Keep an audit's verdict where the analysis keeps its own: one verdict per person."""
     import analysis_engine as E
 
     E.init(db)
     with db._connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO analysis_people (crit_hash, person_key, fingerprint, stage1, stage2, updated_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (E.crit_hash(criteria), key, p["fp"], None, json.dumps(v), _now()),
+            "INSERT OR REPLACE INTO analysis_people "
+            "(crit_hash, account_id, person_key, fingerprint, stage1, stage2, updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (E.crit_hash(criteria), account_id or "", key, p["fp"], None, json.dumps(v), _now()),
         )
 
 
@@ -166,7 +183,7 @@ def reconcile(db) -> int:
         if r["state"] != "flagged":
             continue
         for criteria in dict.fromkeys([(latest.get(key) or ("",))[0], r.get("criteria") or ""]):
-            v = stored_verdict(db, key, criteria)
+            v = stored_verdict(db, key, criteria, r.get("account_id") or "")
             if v is not None and v.get("match"):
                 note_match(db, key, criteria)
                 n += 1
@@ -394,14 +411,14 @@ def check(db, row: dict, cfg: dict, vcfg: dict | None) -> dict:
     training = E.get_training(db, row.get("account_id") or "", criteria) if criteria else None
     # One verdict per person: the analysis verdict is used as it is. Only when their text or the
     # prompt version changed are they judged again - with the same full two-stage pipeline.
-    v, err = stored_verdict(db, key, criteria), ""
+    v, err = stored_verdict(db, key, criteria, row.get("account_id") or ""), ""
     if v is not None and vcfg and v.get("candidate") and v.get("verified") is None:
         v = None  # the second check never ran
     if v is None:
         v, err = E.judge_person(cfg, vcfg, criteria or ANY_NEED, p, training)
         if v is not None and criteria and synced:
             v.setdefault("pv", E.PROMPT_VERSION)
-            save_verdict(db, key, criteria, p, v)
+            save_verdict(db, key, criteria, p, v, row.get("account_id") or "")
     if v is None:
         return {"state": "error", "reason": err, "who": "", "claim_ok": claim_ok, "own_quote": "", "model": cfg["model"]}
     who = "(by rule)" if v.get("byRule") else (v.get("verifiedBy") or cfg["model"])

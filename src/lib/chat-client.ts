@@ -924,7 +924,7 @@ export async function deleteAccountAgent(
 // ---------------------------------------------------------------------
 // Central all-account controls (Working as all dashboard)
 // ---------------------------------------------------------------------
-export type CentralKind = "sourcing" | "scraping" | "hunting";
+export type CentralKind = "sourcing" | "scraping" | "members" | "hunting";
 
 /** Statuses the agent may report for a central run or one account in
  * it. "waiting" / "retrying" are for a dependency that is not ready
@@ -1102,6 +1102,7 @@ export interface OrchestrationView {
 export interface CentralView {
   sourcing?: CentralRun;
   scraping?: CentralRun;
+  members?: CentralRun;
   hunting?: CentralRun;
   /** The agent may embed orchestration status here instead of (or
    * as well as) serving GET /agent/orchestration. */
@@ -1326,7 +1327,7 @@ export async function orchestrationGet(
   return call(agentUrl, "/agent/orchestration", undefined, 10000);
 }
 
-/** Pause every central run at once (sourcing, scraping, hunting).
+/** Pause every central run at once (sourcing, scraping, members, hunting).
  * Returns the whole central view. */
 export async function centralPauseAll(agentUrl: string): Promise<ChatResult<CentralView>> {
   return call(agentUrl, "/agent/central/pause-all", jsonPost({}), 30000);

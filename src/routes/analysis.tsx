@@ -73,6 +73,7 @@ function AnalysisHome() {
   const [quantity, setQuantity] = useState(state.settings.leadRules.defaultLeadsCount || 20);
   // Optional: stop (and complete) once this many matches exist - set before the run starts.
   const [stopAtText, setStopAtText] = useState("");
+  const [recheck, setRecheck] = useState(false);
   const [offline, setOffline] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [runs, setRuns] = useState<AnalysisSummary[]>([]);
@@ -143,7 +144,7 @@ function AnalysisHome() {
       criteria: criteria.trim(),
       quantity: Math.max(1, Math.floor(quantity) || 20),
       ...(Math.floor(Number(stopAtText)) >= 1 ? { stopAt: Math.floor(Number(stopAtText)) } : {}),
-      rescan,
+      rescan: rescan || recheck,
       ...(training ? { training } : {}),
     });
     setStarting(false);
@@ -189,7 +190,7 @@ function AnalysisHome() {
     if (!modelOk) return { tone: "bad", text: "No AI model is set. Pick a model in Configurations, Test it, and Save." };
     if (selected.length === 0) return { tone: "info", text: "Step 1: on the left, pick the groups/pages whose data you want to check." };
     if (criteria.trim().length < 5) return { tone: "info", text: "Step 2: on the right, write who you are looking for (in your own words)." };
-    return { tone: "ok", text: "Everything is ready. Click Start below. People already in Leads or already checked won't be sent again." };
+    return { tone: "ok", text: "Everything is ready. Click Start below. A new query checks people again for this account; tick Recheck below to re-evaluate people already checked for this same query." };
   })();
   const guideClass =
     guide.tone === "bad"
@@ -294,6 +295,15 @@ function AnalysisHome() {
               <Input id="stop-at" type="number" min={1} value={stopAtText} onChange={(e) => setStopAtText(e.target.value)} placeholder={tr("empty = all data")} className="tabular" />
               <p className="text-xs text-muted-foreground">{tr("Once this many matches are found, the analysis stops and completes on its own.")}</p>
             </div>
+            <label className="flex cursor-pointer items-start gap-3 rounded-lg border bg-muted/40 p-3 text-sm">
+              <Checkbox checked={recheck} onCheckedChange={(v) => setRecheck(v === true)} disabled={trainingMode} />
+              <span>
+                <span className="block font-semibold text-foreground">{tr("Recheck people already checked for this query")}</span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">
+                  {tr("Use this when a run says everyone was already checked and 0 were checked by AI.")}
+                </span>
+              </span>
+            </label>
             <div className="rounded-lg border bg-muted/40 p-3 text-sm">
               <p className="text-xs text-muted-foreground">{tr("AI model (from Configurations)")}</p>
               <p className="mt-0.5 font-semibold text-foreground">

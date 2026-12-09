@@ -732,14 +732,33 @@ function PeopleDialog({ source, onClose }: { source: AgentSource | null; onClose
 
 type Mode = "agent" | "manual";
 
-function AddSourceDialog({
+export interface AddSourceAgentPayload {
+  keyword: string;
+  country: string;
+  recheck: boolean;
+  type: "group" | "page" | "profile" | "both" | "all";
+  maxNew: number;
+  join: boolean;
+  minComments: number;
+  minMembers: number;
+  acceptQuiet: boolean;
+  membersQuery: string;
+}
+
+export function AddSourceDialog({
   open,
   onOpenChange,
   onStarted,
+  allAccountIds,
+  onStartAll,
 }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onStarted: () => void;
+  /** Working as all: the SAME modal, but agent sourcing starts on
+   * every listed account at the same time. */
+  allAccountIds?: string[];
+  onStartAll?: (payload: AddSourceAgentPayload) => Promise<boolean>;
 }) {
   const { state } = useStore();
   const accountId = state.activeAccountId;
@@ -773,9 +792,7 @@ function AddSourceDialog({
       toast.error(tr("Write who you are looking for — the AI needs it to judge the members of quiet groups."));
       return;
     }
-    setBusy(true);
-    const r = await startCollect(agentUrl, {
-      accountId,
+    const payload: AddSourceAgentPayload = {
       keyword: topic.trim(),
       country: country.trim(),
       recheck,
@@ -786,7 +803,17 @@ function AddSourceDialog({
       minMembers: state.settings.sourcing.minMembers,
       acceptQuiet,
       membersQuery: membersQuery.trim(),
-    });
+    };
+    setBusy(true);
+    if (allAccountIds && onStartAll) {
+      const started = await onStartAll(payload);
+      setBusy(false);
+      if (!started) return;
+      onOpenChange(false);
+      onStarted();
+      return;
+    }
+    const r = await startCollect(agentUrl, { accountId, ...payload });
     setBusy(false);
     if (!r.ok) {
       toast.error(r.error);
@@ -805,10 +832,19 @@ function AddSourceDialog({
       return;
     }
     setBusy(true);
-    const r = await addManualSource(agentUrl, { accountId, name: name.trim(), url: url.trim(), memberCount: count });
+    const targets = allAccountIds?.length ? allAccountIds : [accountId];
+    let added = 0;
+    let lastError = "";
+    for (const target of targets) {
+      const r = await addManualSource(agentUrl, {
+        accountId: target, name: name.trim(), url: url.trim(), memberCount: count,
+      });
+      if (r.ok) added += 1;
+      else lastError = r.error;
+    }
     setBusy(false);
-    if (!r.ok) {
-      toast.error(r.error);
+    if (added === 0) {
+      toast.error(lastError);
       return;
     }
     toast.success(`“${name.trim()}” added`);
@@ -899,7 +935,7 @@ function AddSourceDialog({
             </p>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{tr("Cancel")}</Button>
-              <Button type="submit" disabled={!accountId || busy}>{tr("Start search")}</Button>
+              <Button type="submit" disabled={(!accountId && !allAccountIds?.length) || busy}>{tr("Start search")}</Button>
             </DialogFooter>
           </form>
         ) : (
@@ -918,7 +954,7 @@ function AddSourceDialog({
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>{tr("Cancel")}</Button>
-              <Button type="submit" disabled={!accountId || busy}>{tr("Add source")}</Button>
+              <Button type="submit" disabled={(!accountId && !allAccountIds?.length) || busy}>{tr("Add source")}</Button>
             </DialogFooter>
           </form>
         )}

@@ -1784,19 +1784,21 @@ async def sync_all_start(request: Request):
         limit = max(1, min(int(body.get("limit") or 20), 100))
     except (TypeError, ValueError):
         limit = 20
+    all_sources = bool(body.get("allSources"))
     if _agents.multi_agent_active():
         port = _agents.port_for_account(account_id)
         if port is not None:
             status, view = await asyncio.to_thread(
                 _agents.http_json, "POST",
                 f"http://127.0.0.1:{port}/sync-all",
-                {"accountId": account_id, "limit": limit}, 15.0)
+                {"accountId": account_id, "limit": limit,
+                 "allSources": all_sources}, 15.0)
             return JSONResponse(status_code=status, content=view)
-    status, content = _start_sync_all(account_id, limit)
+    status, content = _start_sync_all(account_id, limit, all_sources=all_sources)
     return JSONResponse(status_code=status, content=content)
 
 
-def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
+def _start_sync_all(account_id: str, limit: int, all_sources: bool = False) -> tuple[int, dict]:
     """Shared core of POST /sync-all: build the joined-source list
     for one account and start the worker thread. Returns
     (status code, content)."""
@@ -1816,9 +1818,16 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
             "jobId": None,
         }
         for r in rows
-        if (r.get("status") or "joined") == "joined"
+        if (all_sources or (r.get("status") or "joined") == "joined")
         and _valid_facebook_url(r.get("url"))
-        and (not account_id or not r.get("joined_by_account_id") or r.get("joined_by_account_id") == account_id)
+        and (
+            # Working as all Scraping: ALL available sources owned by
+            # this account, whatever their joined status. Legacy
+            # unowned rows are not repeated on every account.
+            (r.get("joined_by_account_id") == account_id if all_sources and account_id
+             else (not account_id or not r.get("joined_by_account_id")
+                   or r.get("joined_by_account_id") == account_id))
+        )
     ]
     seen_urls: set[str] = set()
     deduped = []
@@ -1833,7 +1842,7 @@ def _start_sync_all(account_id: str, limit: int) -> tuple[int, dict]:
         deduped.append(source)
     sources = deduped
     if not sources:
-        return 400, {"detail": "no joined sources to sync"}
+        return 400, {"detail": "no sources to scrape" if all_sources else "no joined sources to sync"}
     with _sync_all_lock:
         if _sync_all["running"]:
             return 409, {"detail": "Sync All is already running"}
@@ -3023,30 +3032,38 @@ async def telegram_send(request: Request):
 
 
 # ---- Data Sourcing "People": read the members of a group (opt-in, capped, paced) ----
-@app.post("/members/scan")
-async def members_scan(request: Request):
+def _start_members_scan(body: dict) -> tuple[int, dict]:
+    """Shared core of POST /members/scan (one group, one account)."""
     import members_engine
 
-    body = await request.json() if request.headers.get("content-length") else {}
     body = body if isinstance(body, dict) else {}
     source_id = str(body.get("sourceId") or "").strip()
     src = db.get_source_by_id(source_id) if source_id else None
     if not src or not _valid_facebook_url(src.get("url")):
-        return JSONResponse(status_code=404, content={"detail": "source not found"})
+        return 404, {"detail": "source not found"}
     query = (body.get("query") or "").strip()
     if query:
         db.set_source_members_query(source_id, query)
     if not (query or db.get_source_members_query(source_id)):
-        return JSONResponse(status_code=400, content={"detail": "Write who you are looking for first."})
+        return 400, {"detail": "Write who you are looking for first."}
     account_id = str(body.get("accountId") or src.get("joined_by_account_id") or "")
     try:
         limit = int(body.get("limit") or members_engine.daily_cap(db))
     except (TypeError, ValueError):
         limit = members_engine.daily_cap(db)
-    job_id, busy = _start_job("members", {"limit": limit, "query": query}, {"source_id": source_id, "account_id": account_id})
+    job_id, busy = _start_job(
+        "members", {"limit": limit, "query": query},
+        {"source_id": source_id, "account_id": account_id})
     if busy:
-        return JSONResponse(status_code=409, content={"detail": "another job is already running"})
-    return JSONResponse(status_code=202, content={"jobId": job_id})
+        return 409, {"detail": "another job is already running"}
+    return 202, {"jobId": job_id}
+
+
+@app.post("/members/scan")
+async def members_scan(request: Request):
+    body = await request.json() if request.headers.get("content-length") else {}
+    status, content = _start_members_scan(body if isinstance(body, dict) else {})
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.get("/members/settings")
@@ -4067,7 +4084,7 @@ def agents_logs_endpoint(account_id: str):
 # or sidecar timeouts) wait and retry — the first account never
 # fails immediately while another starts.
 
-_CENTRAL_KINDS = ("sourcing", "scraping", "hunting")
+_CENTRAL_KINDS = ("sourcing", "scraping", "members", "hunting")
 
 
 def _central_account_ids(body: dict) -> list[str]:
@@ -4454,6 +4471,30 @@ def _central_view() -> dict:
             "matchesFound": sum(int(a.get("matchesFound") or 0) for a in accounts),
             "matchesTarget": sum(int(a.get("matchesTarget") or 0) for a in accounts) or None,
         }
+    members = view.get("members") or {}
+    if members:
+        for entry in members.get("accounts", []):
+            entry.setdefault("sourcesChecked", 0)
+            entry.setdefault("sourcesTotal", None)
+            entry.setdefault("peopleChecked", int(entry.get("checked") or 0))
+            entry.setdefault("peopleTotal", entry.get("target"))
+            entry.setdefault("matchesFound", int(entry.get("found") or 0))
+            if entry.get("status") == "running" and entry.get("phase") in (
+                    None, "", "queued", "running"):
+                entry["phase"] = "scanning members"
+        accounts = members.get("accounts", [])
+        members["progress"] = {
+            "checked": sum(int(a.get("peopleChecked") or 0) for a in accounts),
+            "found": sum(int(a.get("matchesFound") or 0) for a in accounts),
+            "target": sum(int(a.get("peopleTotal") or 0) for a in accounts) or None,
+            "targetPerAccount": None,
+            "sourcesChecked": sum(int(a.get("sourcesChecked") or 0) for a in accounts),
+            "sourcesTotal": sum(int(a.get("sourcesTotal") or 0) for a in accounts) or None,
+            "peopleChecked": sum(int(a.get("peopleChecked") or 0) for a in accounts),
+            "peopleTotal": sum(int(a.get("peopleTotal") or 0) for a in accounts) or None,
+            "matchesFound": sum(int(a.get("matchesFound") or 0) for a in accounts),
+            "matchesTarget": None,
+        }
     return view
 
 
@@ -4652,12 +4693,147 @@ _wait_local_job = _wait_job
 _wait_local_sync = _wait_sync
 
 
+
+def _members_sources_for(account_id: str) -> list[dict]:
+    """Every group source owned by one account, in saved order.
+    Pages/profiles have no member list, so Scan members walks the
+    account's groups sequentially while accounts run in parallel."""
+    with db._connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM sources WHERE joined_by_account_id=? "
+            "AND type='group' ORDER BY rowid", (account_id,)).fetchall()]
+    return [
+        {"id": r["id"], "name": r.get("name") or ""}
+        for r in rows if _valid_facebook_url(r.get("url"))
+    ]
+
+
+def _wait_members(account_id: str, content: dict, control=None) -> tuple[bool, str]:
+    """Scan members across ALL group sources of one account,
+    sequentially source by source. The owning hub/sidecar runs each
+    individual members job exactly as the per-source button does."""
+    sources = list((content or {}).get("sources") or [])
+    query = str((content or {}).get("query") or "").strip()
+    try:
+        limit = max(1, min(int((content or {}).get("limit") or 15), 200))
+    except (TypeError, ValueError):
+        limit = 15
+    total_people_target = limit * len(sources) if sources else None
+    people_done = matches_done = sources_done = 0
+    failures: list[str] = []
+
+    def note(phase: str, job_id: str | None = None,
+             current_people: int = 0, current_matches: int = 0) -> None:
+        if control is not None and hasattr(control, "note_members_progress"):
+            control.note_members_progress(
+                sources_checked=sources_done,
+                sources_total=len(sources) or None,
+                people_checked=people_done + current_people,
+                people_total=total_people_target,
+                matches_found=matches_done + current_matches,
+                phase=phase,
+                job_id=job_id,
+            )
+
+    if not sources:
+        return False, "No group sources to scan members from for this account."
+    note("scanning members")
+    for source in sources:
+        if control is not None and control.stopped():
+            return False, "Stopped."
+        while control is not None and control.paused():
+            if control.stopped():
+                return False, "Stopped."
+            time.sleep(0.5)
+        payload = {
+            "accountId": account_id,
+            "sourceId": source["id"],
+            "query": query,
+            "limit": limit,
+        }
+        port = _central_port(account_id)
+        try:
+            if port is not None:
+                status, started = _agents.http_json(
+                    "POST", f"http://127.0.0.1:{port}/members/scan",
+                    payload, 30.0)
+            else:
+                status, started = _start_members_scan(payload)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{source.get('name') or 'group'}: {exc}")
+            sources_done += 1
+            note("scanning members")
+            continue
+        job_id = str((started or {}).get("jobId") or "")
+        if status >= 400 or not job_id:
+            failures.append(
+                f"{source.get('name') or 'group'}: "
+                f"{(started or {}).get('detail') or 'could not start'}")
+            sources_done += 1
+            note("scanning members")
+            continue
+        phase = f"{source.get('name') or 'group'}: scanning members"
+        note(phase, job_id=job_id)
+        while True:
+            row = db.get_job(job_id) or {}
+            job_status = str(row.get("status") or "")
+            current_people = int(row.get("posts_processed") or 0)
+            current_matches = int(row.get("new_posts") or 0)
+            note(
+                phase if job_status in ("running", "queued")
+                else f"{source.get('name') or 'group'}: {job_status or 'scanning members'}",
+                job_id=job_id,
+                current_people=current_people,
+                current_matches=current_matches,
+            )
+            if job_status in ("done", "incomplete"):
+                people_done += current_people
+                matches_done += current_matches
+                break
+            if job_status == "stopped":
+                return False, "Stopped."
+            if job_status in ("failed", "skipped"):
+                people_done += current_people
+                matches_done += current_matches
+                failures.append(
+                    f"{source.get('name') or 'group'}: "
+                    f"{row.get('error') or row.get('message') or job_status}")
+                break
+            if not job_status:
+                failures.append(
+                    f"{source.get('name') or 'group'}: job record is gone")
+                break
+            if control is not None and control.stopped():
+                # Stopper also stops the current job; bounded wait
+                # for its terminal row, then settle truthfully.
+                deadline = time.time() + STOP_FORCE_SECONDS
+                while time.time() < deadline:
+                    row = db.get_job(job_id) or {}
+                    if str(row.get("status") or "") in (
+                            "stopped", "done", "failed", "skipped"):
+                        break
+                    time.sleep(0.5)
+                return False, "Stopped."
+            time.sleep(1.0)
+        sources_done += 1
+        note("scanning members")
+    note("done")
+    if failures and sources_done == len(sources) and people_done == 0:
+        return False, "; ".join(failures[:3])
+    detail = (
+        f"Done — {sources_done}/{len(sources)} groups scanned, "
+        f"{people_done} people read, {matches_done} match(es).")
+    if failures:
+        detail += f" {len(failures)} group(s) could not be scanned."
+    return True, detail
+
+
 def _central_pauser(kind: str):
     def _pause(entry: dict, paused: bool) -> None:
         account_id = entry.get("accountId") or ""
         port = _central_port(account_id)
         try:
-            if kind == "sourcing" and entry.get("jobId"):
+            if kind in ("sourcing", "members") and entry.get("jobId"):
                 if port is not None:
                     _agents.http_json(
                         "POST", f"http://127.0.0.1:{port}/agent/jobs/pause",
@@ -4684,7 +4860,7 @@ def _central_stopper(kind: str):
         account_id = entry.get("accountId") or ""
         port = _central_port(account_id)
         try:
-            if kind == "sourcing" and entry.get("jobId"):
+            if kind in ("sourcing", "members") and entry.get("jobId"):
                 if port is not None:
                     _agents.http_json(
                         "POST", f"http://127.0.0.1:{port}/stop",
@@ -4799,14 +4975,52 @@ def _central_start(kind: str, body: dict):
                         pass
                     return _agents.http_json(
                         "POST", f"http://127.0.0.1:{port}/sync-all",
-                        {"accountId": account_id, "limit": limit}, 30.0)
+                        {"accountId": account_id, "limit": limit,
+                         "allSources": True}, 30.0)
                 if _sync_all_view().get("running"):
                     return 202, {"reused": True, "detail": "Already scraping — reusing "
                                            "the running run."}
-                return _start_sync_all(account_id, limit)
+                return _start_sync_all(account_id, limit, all_sources=True)
 
             run = central.start(
                 kind, ids, starter, waiter=_wait_sync,
+                parallel_ids=_central_parallel(ids),
+                preflight=_central_preflight,
+                stopper=_central_stopper(kind),
+                pauser=_central_pauser(kind),
+                options=options, meta=meta,
+            )
+        elif kind == "members":
+            query = str(body.get("query") or "").strip()
+            if not query:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Write who you are looking for first."},
+                )
+            try:
+                limit = max(1, min(int(body.get("limit") or 15), 200))
+            except (TypeError, ValueError):
+                limit = 15
+
+            def starter(account_id: str):
+                unavailable = _central_unavailable(account_id)
+                if unavailable:
+                    return 400, {"detail": unavailable}
+                sources = _members_sources_for(account_id)
+                if not sources:
+                    return 400, {
+                        "detail": "No group sources to scan members "
+                                  "from for this account."
+                    }
+                return 202, {
+                    "sources": sources,
+                    "query": query,
+                    "limit": limit,
+                    "detail": "Scanning members across all groups.",
+                }
+
+            run = central.start(
+                kind, ids, starter, waiter=_wait_members,
                 parallel_ids=_central_parallel(ids),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
