@@ -1006,4 +1006,10 @@ export const ZH: Record<string, string> = {
   "Pause all": "全部暂停",
   "Resume all": "全部继续",
   "Stop all": "全部停止",
+  "After creating, link this account's BitBrowser profile in Agent Control → BitBrowser; its agent then starts automatically.": "创建后，在 Agent Control → BitBrowser 中关联此账户的 BitBrowser 配置文件；其代理随后会自动启动。",
+  "No agent linked yet — link this account's BitBrowser profile in Agent Control → BitBrowser, then its agent starts automatically.": "尚未关联代理——在 Agent Control → BitBrowser 中关联此账户的 BitBrowser 配置文件，然后其代理会自动启动。",
+  "Settings are still loading — you can link a new account below and save; LeadHunter keeps retrying in the background.": "设置仍在加载——你可以在下方关联新账户并保存；LeadHunter 会在后台继续重试。",
+  "Total progress": "总进度",
+  "{checked}/{total} people checked · {matches} matches": "已检查 {checked}/{total} 人 · {matches} 个匹配",
+  "— No agent linked yet. Link this account's BitBrowser profile in Agent Control → BitBrowser, then its agent starts automatically.": "——尚未关联代理。在 Agent Control → BitBrowser 中关联此账户的 BitBrowser 配置文件，然后其代理会自动启动。",
 };

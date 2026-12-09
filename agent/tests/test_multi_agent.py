@@ -37,6 +37,9 @@ def temp_db(tmp_path):
     """Settings live in a temp database; backend + mapping + env
     reset after every test so nothing leaks into the next one."""
     db.init_db(tmp_path / "test_multi_agent.db")
+    import main as _main
+    with _main._BB_VIEW_LOCK:
+        _main._BB_VIEW_CACHE.clear()
     yield
     bitbrowser.set_backend(BACKEND_CHROMIUM)
     bitbrowser.set_api_key("")

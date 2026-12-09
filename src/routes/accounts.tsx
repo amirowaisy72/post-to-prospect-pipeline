@@ -105,6 +105,9 @@ function AccountsPage() {
                   {tr("When the Facebook account itself was created — sets the daily chat limit (under 3 days: none, week 1: 12/day, week 2: 25/day, then 45/day). Leave blank to use the date this account was added here.")}
                 </p>
               </div>
+              <p className="text-xs text-muted-foreground">
+                {tr("After creating, link this account's BitBrowser profile in Agent Control → BitBrowser; its agent then starts automatically.")}
+              </p>
               <Button type="submit" className="w-full" disabled={!name.trim() || !facebookName.trim()}>
                 <Plus /> {tr("Create account")}
               </Button>

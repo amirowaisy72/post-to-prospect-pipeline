@@ -424,3 +424,46 @@ describe("Agent Control page", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("BT3 settings onboarding", () => {
+  it("always shows mapping form when settings load fails", async () => {
+    const seed = seedState();
+    seed.accounts = ["BT1", "BT2", "BT3"].map((name, i) => ({
+      ...seed.accounts[0]!, id: `acc-${i + 1}`, name,
+      facebookName: i === 2 ? "Ananya Sharma" : name,
+      createdAt: `2026-12-0${7 + i}T00:00:00.000Z`,
+    }));
+    seed.activeAccountId = "acc-3";
+    seed.defaultAccountId = "acc-1";
+    seed.workingAsAll = true;
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+    const base = agentUpFetch();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path.endsWith("/agent/bitbrowser") && init?.method !== "POST") {
+        return jsonResponse({
+          detail: "The agent took too long to answer — it may still be working. Check Agents before retrying.",
+        }, 503);
+      }
+      if (path.endsWith("/agent/agents")) return jsonResponse({
+        multiAgent: true, backend: "bitbrowser",
+        agents: ["acc-1", "acc-2"].map((accountId, i) => ({
+          accountId, facebookName: "", profileId: `p${i}`, port: 8001 + i,
+          role: i ? "sidecar" : "hub", status: "running",
+          activity: { state: "idle", detail: "", watching: true },
+          browser: "alive", sendsToday: 0, lastError: null,
+          startedAt: null, logFile: "", stableMode: null,
+        })),
+      });
+      if (path.includes("/agent/activity")) return jsonResponse({
+        state: "idle", detail: "", watching: true,
+        watchingAccounts: ["acc-1", "acc-2"], agentsOnline: 2, agentsTotal: 2,
+      });
+      return (base as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+    }));
+    await renderAt("/agent-control");
+    expect(await screen.findByLabelText(/BitBrowser profile id for BT3/)).toBeInTheDocument();
+    expect(screen.queryByText("BitBrowser settings unavailable")).toBeNull();
+    expect(await screen.findByText(/Settings are still loading/)).toBeInTheDocument();
+  });
+});

@@ -110,3 +110,45 @@ describe("stale Master store reconciliation", () => {
       expect.stringContaining("Chat watcher failed"));
   });
 });
+
+describe("BT3 onboarding", () => {
+  it("does not arm watcher or toast busy for unlinked BT3", async () => {
+    vi.mocked(toast.error).mockClear();
+    const seed: AppState = {
+      ...createSeedState(),
+      accounts: ["BT1", "BT2", "BT3"].map((name, i) => ({
+        id: `acc-${i + 1}`, name, facebookName: name, status: "active" as const,
+        createdAt: "2026-12-09T00:00:00.000Z", facebookCreatedAt: null,
+      })),
+      sources: [], posts: [], leads: [], activity: [], threads: [],
+      chatMessages: [], settings: createDefaultSettings(),
+      activeAccountId: "acc-3", defaultAccountId: "acc-1", workingAsAll: true,
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+    const watchAccounts: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path.endsWith("/agent/agents")) return json({
+        multiAgent: true, backend: "bitbrowser",
+        agents: ["acc-1", "acc-2"].map((accountId, i) => ({
+          accountId, accountName: i ? "BT2" : "BT1", facebookName: "",
+          profileId: `p${i}`, port: 8001 + i, role: i ? "sidecar" : "hub",
+          status: "running", activity: { state: "idle", detail: "", watching: true },
+          browser: "alive", sendsToday: 0, lastError: null,
+          startedAt: null, logFile: "", stableMode: null,
+        })),
+      });
+      if (path.endsWith("/chat/watch")) {
+        watchAccounts.push(JSON.parse(String(init?.body)).accountId);
+        return json({ watching: true, threads: 0 });
+      }
+      return json({});
+    }));
+    render(<StoreProvider><Probe /></StoreProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: "watch" }));
+    await vi.waitFor(() => expect(watchAccounts).toContain("acc-2"));
+    expect(watchAccounts).not.toContain("acc-3");
+    expect(toast.error).not.toHaveBeenCalledWith(
+      expect.stringContaining("Chat watcher failed"));
+  });
+});

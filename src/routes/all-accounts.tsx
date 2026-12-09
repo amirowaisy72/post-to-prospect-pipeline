@@ -880,7 +880,7 @@ function AllAccounts() {
                     <p className="mt-1 text-sm text-muted-foreground">
                       {entry
                         ? entry.activity.detail || entry.activity.state || tr("idle")
-                        : tr("No agent linked for this account.")}
+                        : tr("No agent linked yet — link this account's BitBrowser profile in Agent Control → BitBrowser, then its agent starts automatically.")}
                     </p>
                     {entry?.stableMode?.enabled && (
                       <p className="mt-1 text-sm text-muted-foreground">
