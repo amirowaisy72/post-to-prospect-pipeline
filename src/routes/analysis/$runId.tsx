@@ -9,6 +9,7 @@ import { EmptyState, PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -32,9 +33,11 @@ import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
-const RAW_PROFILE_TEXT = /Edit cover photo|People You May Know|Share a thought\.\.\.|Followed by [\d.]+K/i;
-const cleanEvidence = (text: string | undefined, reason: string) =>
-  text && RAW_PROFILE_TEXT.test(text) ? reason : text;
+const RAW_PROFILE_TEXT = /Edit cover photo|People You May Know|Share a thought\.\.\.|Followed by [\d.]+K|\d+ followers|\d+ following|Personal details/i;
+// Member-scan matches: the evidence is the scan reason itself. Any saved
+// quote/reference is scraped profile-page text, never what they wrote.
+const cleanEvidence = (text: string | undefined, reason: string, role?: string) =>
+  role === "member" || (text && RAW_PROFILE_TEXT.test(text)) ? reason : text;
 
 export const Route = createFileRoute("/analysis/$runId")({
   // Working as all links here with ?account=<id> so each account's own
@@ -81,6 +84,8 @@ function AnalysisQueryPage() {
   const [pendingLimit, setPendingLimit] = useState<{ runId: string; n: number } | null>(null);
   const [labels, setLabels] = useState<Record<string, "yes" | "no">>({});
   const [attention, setAttention] = useState(false);
+  // Matches are selected by default; only unchecked people are stored.
+  const [deselected, setDeselected] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     void listAgentSources(agentUrl, accountId).then((r) => r.ok && setSources(r.value.sources));
@@ -166,7 +171,10 @@ function AnalysisQueryPage() {
       toast.success(tr("Marked as not a lead. This person will not come back for this query."));
     } else if (label === "yes") toast.success(tr("Saved. The next runs will look for people like this."));
   };
-  const inLeads = (m: AnalysisMatch) => state.leads.some((l) => sameUrl(l.profileUrl, m.profileUrl));
+  // Leads are per account: the same person under another account does
+  // not make this account's match "In Leads", and must not block adding.
+  const inLeads = (m: AnalysisMatch) =>
+    state.leads.some((l) => l.accountId === accountId && sameUrl(l.profileUrl, m.profileUrl));
   const notInLeads = ranked.filter((m) => !inLeads(m));
   // "New today": matches first found in the last 24 hours
   const isNew = (m: AnalysisMatch) => !!m.foundAt && Date.now() - Date.parse(m.foundAt) < 86_400_000;
@@ -220,10 +228,11 @@ function AnalysisQueryPage() {
     saveLeads([toLead(m, accountId, criteriaText)], focus?.progress.posts ?? 0);
     toast.success(`${m.name} added to Leads`);
   };
-  const addAll = () => {
-    if (notInLeads.length === 0) return;
-    saveLeads(notInLeads.map((m) => toLead(m, accountId, criteriaText)), focus?.progress.posts ?? 0);
-    toast.success(`${notInLeads.length} people added to Leads`);
+  const selectedNotInLeads = notInLeads.filter((m) => !deselected[m.personKey]);
+  const addSelected = () => {
+    if (selectedNotInLeads.length === 0) return;
+    saveLeads(selectedNotInLeads.map((m) => toLead(m, accountId, criteriaText)), focus?.progress.posts ?? 0);
+    toast.success(`${selectedNotInLeads.length} people added to Leads`);
   };
 
   const back = (
@@ -374,7 +383,7 @@ function AnalysisQueryPage() {
                   <SelectItem value="new">{tr("Newest found")}</SelectItem>
                 </SelectContent>
               </Select>
-              {notInLeads.length > 0 && <Button variant="outline" size="sm" onClick={addAll}>{tr("Add the remaining")} {notInLeads.length} {tr("to Leads too")}</Button>}
+              {notInLeads.length > 0 && <Button variant="outline" size="sm" onClick={addSelected} disabled={selectedNotInLeads.length === 0}>{tr("Add selected to Leads")} ({selectedNotInLeads.length})</Button>}
               <Button asChild variant="link" size="sm"><Link to="/leads">{tr("View Leads →")}</Link></Button>
             </div>
           </div>
@@ -386,6 +395,13 @@ function AnalysisQueryPage() {
                 <Card key={m.personKey} className="shadow-card">
                   <CardContent className="space-y-3 p-4">
                     <div className="flex items-start justify-between gap-2">
+                      {!attention && !m.rejectedBy && (
+                        <Checkbox
+                          aria-label={`Select ${m.name} for Leads`}
+                          checked={!deselected[m.personKey]}
+                          onCheckedChange={(v) => setDeselected((cur) => ({ ...cur, [m.personKey]: v !== true }))}
+                        />
+                      )}
                       <a href={m.profileUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-semibold text-foreground hover:text-primary">
                         {m.name} <ExternalLink className="size-3" />
                       </a>
@@ -409,7 +425,7 @@ function AnalysisQueryPage() {
                     <p className="text-sm text-foreground">{m.reason}</p>
                     <div>
                       <p className="text-xs text-muted-foreground">{tr("{name} wrote:", { name: m.name })}</p>
-                      <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{cleanEvidence(m.quote, m.reason)}”</blockquote>
+                      <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{cleanEvidence(m.quote, m.reason, m.role)}”</blockquote>
                     </div>
                     <FbLink url={m.commentUrl || m.reference?.commentUrl} fallbackUrl={m.reference?.postUrl || m.postUrl} label={m.where === "post" ? tr("Open the post") : tr("Open the comment")} />
                     {m.reference && (
@@ -423,7 +439,7 @@ function AnalysisQueryPage() {
                                 {tr("Matched: written by {name}", { name: m.reference.authorName || m.name })}
                                 {m.reference.itemKind ? ` (${m.reference.itemKind})` : ""}
                               </p>
-                              <p className="whitespace-pre-wrap text-foreground">{cleanEvidence(m.reference.itemText, m.reason)}</p>
+                              <p className="whitespace-pre-wrap text-foreground">{cleanEvidence(m.reference.itemText, m.reason, m.role)}</p>
                             </div>
                           )}
                           {m.reference.parentText && (
@@ -431,7 +447,7 @@ function AnalysisQueryPage() {
                               <p className="text-xs font-semibold uppercase tracking-wider">
                                 {tr("In reply to a comment by {name} (context only)", { name: m.reference.parentAuthor || tr("another person") })}
                               </p>
-                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.parentText, m.reason)}</p>
+                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.parentText, m.reason, m.role)}</p>
                             </div>
                           )}
                           {m.reference.postText && m.reference.itemKind !== "post" && (
@@ -439,7 +455,7 @@ function AnalysisQueryPage() {
                               <p className="text-xs font-semibold uppercase tracking-wider">
                                 {tr("Post written by {name} (context only)", { name: m.reference.postAuthor || tr("another person") })}
                               </p>
-                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.postText, m.reason)}</p>
+                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.postText, m.reason, m.role)}</p>
                             </div>
                           )}
                           <FbLink url={m.commentUrl || m.reference.commentUrl} fallbackUrl={m.reference.postUrl || m.postUrl} label={tr("Open the matched comment")} />

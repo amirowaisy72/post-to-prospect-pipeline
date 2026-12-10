@@ -30,10 +30,10 @@ describe("leads are only added by your own click", () => {
     expect(callers).toEqual(["routes/analysis/$runId.tsx"]);
     const page = fs.readFileSync(path.join(SRC, "routes/analysis/$runId.tsx"), "utf8");
     const calls = [...page.matchAll(/saveLeads\(/g)].length;
-    // addOne + addAll, each a plain function wired to a button
+    // addOne + addSelected, each a plain function wired to a button
     expect(calls).toBe(2);
     expect(page).toMatch(/const addOne = /);
-    expect(page).toMatch(/const addAll = /);
+    expect(page).toMatch(/const addSelected = /);
     expect(page).not.toMatch(/useEffect\([^)]*saveLeads/s);
   });
 

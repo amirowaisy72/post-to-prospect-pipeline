@@ -62,17 +62,14 @@ function AnalysisHome() {
   const agentUrl = state.settings.agentUrl;
   const account = state.accounts.find((a) => a.id === accountId);
   const workingAsAll = !!state.workingAsAll;
-  // Working as all: this page covers EVERY active account, grouped and
-  // labelled per account - never just the last selected account.
+  // Working as all: this page covers EVERY active account in one combined
+  // list - never just the last selected account, and with no per-account
+  // section headings. Ownership is still kept internally per item.
   const scopeAccounts = workingAsAll
     ? state.accounts.filter((a) => a.status === "active")
     : state.accounts.filter((a) => a.id === accountId);
   const scopeIds = scopeAccounts.map((a) => a.id);
   const scopeKey = scopeIds.join(",");
-  const accountLabel = (id: string) => {
-    const a = state.accounts.find((x) => x.id === id);
-    return a ? `${a.name} · ${a.facebookName}` : accountName(state, id);
-  };
   const accountBlocked = workingAsAll ? scopeAccounts.length === 0 : account?.status !== "active";
   const provider = state.settings.provider;
   const model = state.settings.model;
@@ -253,8 +250,9 @@ function AnalysisHome() {
           ? "border-primary/30 bg-accent/60 text-accent-foreground"
           : "bg-muted/50 text-foreground";
 
-  const sections = scopeAccounts.map((a) => ({ account: a, groups: groupRuns(runsByAccount[a.id] ?? []) }));
-  const groups = sections.flatMap((x) => x.groups);
+  const groups = scopeAccounts.flatMap((a) =>
+    groupRuns(runsByAccount[a.id] ?? []).map((g) => ({ ...g, accountId: a.id })),
+  );
   const gPages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
   const gPage = Math.min(page, gPages - 1);
   const toggle = (ownerId: string, id: string) =>
@@ -295,10 +293,8 @@ function AnalysisHome() {
                 <Link to="/data-sourcing" className="font-semibold text-primary">{tr("Data Sourcing")}</Link> {tr("page — scrape posts there.")}
               </EmptyState>
             ) : (
-              scopeAccounts.map((owner) => (
-                <div key={owner.id} className="space-y-2">
-                  {workingAsAll && <p className="pt-2 text-sm font-bold text-foreground">{accountLabel(owner.id)}</p>}
-                  {(sourcesByAccount[owner.id] ?? []).map((s) => {
+              scopeAccounts.flatMap((owner) =>
+                (sourcesByAccount[owner.id] ?? []).map((s) => {
                     const on = (selectedByAccount[owner.id] ?? []).includes(s.id);
                     const counts = countsByAccount[owner.id] ?? {};
                     return (
@@ -320,9 +316,8 @@ function AnalysisHome() {
                         </Button>
                       </label>
                     );
-                  })}
-                </div>
-              ))
+                }),
+              )
             )}
           </CardContent>
         </Card>
@@ -414,23 +409,17 @@ function AnalysisHome() {
         {loaded && groups.length === 0 ? (
           <EmptyState title={tr("No analyses yet")}>{tr("Start your first query above.")}</EmptyState>
         ) : (
-          <div className="space-y-6">
-            {sections.map((section) => {
-              const visible = workingAsAll ? section.groups : section.groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE);
-              if (workingAsAll && visible.length === 0) return null;
-              return (
-                <div key={section.account.id} className="space-y-3">
-                  {workingAsAll && <h3 className="text-base font-bold text-foreground">{accountLabel(section.account.id)}</h3>}
-                  {visible.map((g) => {
+          <div className="space-y-3">
+            {(workingAsAll ? groups : groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE)).map((g) => {
                     const newest = g.runs[0];
                     return (
-                      <Link key={`${section.account.id}:${g.key}`} to="/analysis/$runId" params={{ runId: g.id }} search={{ account: section.account.id }} className="block">
+                      <Link key={`${g.accountId}:${g.key}`} to="/analysis/$runId" params={{ runId: g.id }} search={{ account: g.accountId }} className="block">
                         <Card className="shadow-card transition-colors hover:bg-muted/40">
                           <CardContent className="flex flex-wrap items-center gap-3 p-4">
                             <div className="min-w-0 flex-1">
                               <p className="line-clamp-2 text-sm font-semibold text-foreground">{g.criteria}</p>
                               <p className="mt-0.5 text-xs text-muted-foreground">
-                                {g.sourceIds.map(sourceNameFor(section.account.id)).join(", ")} · {newest ? fmtDate(newest.createdAt) : ""}
+                                {g.sourceIds.map(sourceNameFor(g.accountId)).join(", ")} · {newest ? fmtDate(newest.createdAt) : ""}
                               </p>
                               {g.live && newest && <p className="mt-1 text-xs text-muted-foreground">{newest.progress.message}</p>}
                             </div>
@@ -444,9 +433,6 @@ function AnalysisHome() {
                         </Card>
                       </Link>
                     );
-                  })}
-                </div>
-              );
             })}
           </div>
         )}

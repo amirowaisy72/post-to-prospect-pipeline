@@ -889,7 +889,9 @@ export function analysePosts(
   return result;
 }
 
-/** Save leads, skipping anyone whose profile URL is already in Leads. */
+/** Save leads, skipping anyone whose profile URL is already in Leads
+ * under the same account. The same person may be a lead of another
+ * account too - that must not silently block this account's add. */
 export function addLeads(
   state: AppState,
   leads: Lead[],
@@ -900,8 +902,8 @@ export function addLeads(
   const accepted: Lead[] = [];
   for (const lead of leads) {
     const dup =
-      state.leads.some((l) => sameUrl(l.profileUrl, lead.profileUrl)) ||
-      accepted.some((l) => sameUrl(l.profileUrl, lead.profileUrl));
+      state.leads.some((l) => l.accountId === lead.accountId && sameUrl(l.profileUrl, lead.profileUrl)) ||
+      accepted.some((l) => l.accountId === lead.accountId && sameUrl(l.profileUrl, lead.profileUrl));
     if (!dup) accepted.push(lead);
   }
   const next = withActivity(

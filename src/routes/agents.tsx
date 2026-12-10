@@ -195,8 +195,8 @@ function Agents() {
     });
 
   const onRestart = (entry: AgentEntry) =>
-    run(`restart-${entry.accountId}`, async () => {
-      const r = await agentRestart(agentUrl, entry.accountId);
+    run(`restart-${entry.accountId || state.defaultAccountId || state.activeAccountId}`, async () => {
+      const r = await agentRestart(agentUrl, entry.accountId || state.defaultAccountId || state.activeAccountId);
       if (r.ok) {
         await refreshAgents();
         setRunNote(`${tr("Restarting")} ${displayName(entry.accountId || state.defaultAccountId || state.activeAccountId, entry.facebookName)}…`);
@@ -206,8 +206,8 @@ function Agents() {
     });
 
   const onStop = (entry: AgentEntry) =>
-    run(`stop-${entry.accountId}`, async () => {
-      const r = await agentStop(agentUrl, entry.accountId);
+    run(`stop-${entry.accountId || state.defaultAccountId || state.activeAccountId}`, async () => {
+      const r = await agentStop(agentUrl, entry.accountId || state.defaultAccountId || state.activeAccountId);
       if (r.ok) {
         await refreshAgents();
         setRunNote(`${tr("Stopped")} ${displayName(entry.accountId, entry.facebookName)}.`);
@@ -276,7 +276,7 @@ function Agents() {
             <Server /> {tr("Agents")}
           </CardTitle>
           <CardDescription>
-            {tr("Refreshes every 10 seconds. The hub is the main agent process — it cannot be restarted or stopped from here.")}
+            {tr("Refreshes every 10 seconds. Restart and Stop work for every account and clear a stable-mode pause.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -480,7 +480,7 @@ function Agents() {
                       </div>
                     );
                   })()}
-                  {entry.role === "sidecar" && (
+                  {(
                     <div className="mt-2 flex flex-wrap gap-2">
                       <Button
                         variant="outline"
