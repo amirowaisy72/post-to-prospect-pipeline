@@ -652,22 +652,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
       moveLeadsToInbox: (leadIds) => {
         const s = stateRef.current;
-        const accountId = s.activeAccountId;
+        // Working as all: move every account's open leads, each into its
+        // own account's Inbox. Otherwise only the active account's.
+        const accountId = s.workingAsAll ? null : s.activeAccountId;
         const empty = { moved: 0, threadIds: [] as string[], alreadyInInbox: 0, badLink: 0 };
-        if (!s.accounts.some((a) => a.id === accountId)) return { ...empty, error: "Create an account first." };
+        if (s.accounts.length === 0) return { ...empty, error: "Create an account first." };
         const plan = svc.planMoveToInbox(s, accountId, leadIds);
         if (plan.eligible.length === 0) return { ...empty, alreadyInInbox: plan.alreadyInInbox, badLink: plan.badLink };
-        const made = svc.moveLeadsToInbox(s, accountId, plan.eligible, newId, nowIso());
+        const made = svc.moveLeadsToInbox(s, accountId ?? s.activeAccountId, plan.eligible, newId, nowIso());
         stateRef.current = made.state;
         setState(made.state);
         return { moved: made.threadIds.length, threadIds: made.threadIds, alreadyInInbox: plan.alreadyInInbox, badLink: plan.badLink };
       },
       startChats: async (threadIds, way) => {
         const s0 = stateRef.current;
-        const accountId = s0.activeAccountId;
-        const account = s0.accounts.find((a) => a.id === accountId);
         const none = { queued: 0, rejected: 0, notJoined: 0, noLink: 0 };
-        if (!account) return { ...none, error: "Create an account first." };
+        if (s0.accounts.length === 0) return { ...none, error: "Create an account first." };
+        // Each chat is sent from its own account (Working as all mixes
+        // accounts), with that account's daily limit.
+        const capOf = (accountId: string) => {
+          const a = s0.accounts.find((x) => x.id === accountId);
+          return a ? svc.dailyChatLimit(a, nowIso()) : 0;
+        };
         const ids = threadIds.filter((id) => s0.threads.find((t) => t.id === id)?.status === "not-started");
         if (ids.length === 0) return none;
         const out = svc.outreachSettings(s0.settings);
@@ -677,13 +683,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             .map((t) => (t ? svc.leadForThread(st, t)?.id : undefined))
             .filter((x): x is string => !!x);
         if (way === "messenger") {
-          const cap = svc.dailyChatLimit(account, nowIso());
-          if (cap <= 0)
+          const sendable = ids.filter((id) => capOf(s0.threads.find((t) => t.id === id)!.accountId) > 0);
+          const cappedOut = ids.length - sendable.length;
+          if (sendable.length === 0)
             return { ...none, error: "This account is too new to send messages yet (daily limit is 0)." };
           // An opening message written by an older prompt (and not edited by you) is
           // rewritten NOW with the current prompt, just before sending.
-          const stale = svc.markStaleFirstMessages(s0, accountId, leadIdsOf(s0));
-          const made = svc.startNotStartedChats(stale.state, ids, "messenger", newId, nowIso());
+          const stale = svc.markStaleFirstMessages(s0, null, leadIdsOf(s0));
+          const made = svc.startNotStartedChats(stale.state, sendable, "messenger", newId, nowIso());
           if (made.preparing > 0) {
             toast(tr("{n} first message(s) are being prepared. Press Send again when they are ready.", { n: made.preparing }));
           }
@@ -699,7 +706,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           const r = await chatStartBatch(
             s0.settings.agentUrl,
             made.started.map(({ thread, messageId }) => ({
-              accountId,
+              accountId: thread.accountId,
               threadId: thread.id,
               messageId,
               profileUrl: thread.profileUrl,
@@ -717,7 +724,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               })(),
               topic: thread.topic ?? "",
               endGoal: thread.endGoal ?? "",
-              dailyCap: cap,
+              dailyCap: capOf(thread.accountId),
               newChatCap: out.newChatCap,
             })),
           );
@@ -741,7 +748,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             }));
           }
           void value.sendChatWatch();
-          return { ...none, queued: r.value.queued, rejected: rejected.size };
+          return {
+            ...none,
+            queued: r.value.queued,
+            rejected: rejected.size,
+            ...(cappedOut > 0
+              ? { error: "This account is too new to send messages yet (daily limit is 0)." }
+              : {}),
+          };
         }
         // --- comment flow: needs the exact comment link and a joined group ---
         const items: CommentStartItem[] = [];
@@ -758,7 +772,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
           items.push({
             threadId: t.id,
-            accountId,
+            accountId: t.accountId,
             profileUrl: t.profileUrl,
             profileName: t.profileName,
             commentUrl,
@@ -804,7 +818,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           [
             {
               threadId: t.id,
-              accountId: s0.activeAccountId,
+              accountId: t.accountId,
               profileUrl: t.profileUrl,
               profileName: t.profileName,
               commentUrl,

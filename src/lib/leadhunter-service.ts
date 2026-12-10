@@ -1064,7 +1064,7 @@ export function cancelUnsent(state: AppState, onlyThreadId?: string): AppState {
  * "pending" so the local AI rewrites it with the current prompt. */
 export function markStaleFirstMessages(
   state: AppState,
-  accountId: string,
+  accountId: string | null,
   /** Leads that are already in the Inbox as "Not started" are checked too. */
   alsoLeadIds: string[] = [],
 ): { state: AppState; count: number; ids: string[] } {
@@ -1072,7 +1072,7 @@ export function markStaleFirstMessages(
     state.leads
       .filter(
         (l) =>
-          l.accountId === accountId &&
+          (accountId === null || l.accountId === accountId) &&
           (isOpenLead(state, l) || alsoLeadIds.includes(l.id)) &&
           firstMessageIsStale(l),
       )
@@ -1138,11 +1138,12 @@ export interface MoveToInboxPlan {
   badLink: number;
 }
 
-/** Which leads can be moved to the Inbox (as "Not started")? */
-export function planMoveToInbox(state: AppState, accountId: string, onlyIds?: string[]): MoveToInboxPlan {
+/** Which leads can be moved to the Inbox (as "Not started")?
+ * accountId null = Working as all: every account's leads. */
+export function planMoveToInbox(state: AppState, accountId: string | null, onlyIds?: string[]): MoveToInboxPlan {
   const plan: MoveToInboxPlan = { eligible: [], alreadyInInbox: 0, badLink: 0 };
   for (const lead of state.leads) {
-    if (lead.accountId !== accountId) continue;
+    if (accountId !== null && lead.accountId !== accountId) continue;
     if (onlyIds && !onlyIds.includes(lead.id)) continue;
     if (needsAttention(lead) || lead.status === "rejected" || lead.status === "completed") continue;
     if (leadHasChat(state, lead)) {
@@ -1170,11 +1171,13 @@ export function moveLeadsToInbox(
   let next = state;
   const threadIds: string[] = [];
   for (const lead of leads) {
-    if (!state.accounts.some((a) => a.id === accountId) || leadHasChat(next, lead)) continue;
+    // The thread always belongs to the lead's own account, so Working as
+    // all moves BT3 leads into BT3's Inbox, not the active account's.
+    if (!state.accounts.some((a) => a.id === lead.accountId) || leadHasChat(next, lead)) continue;
     const instr = effectiveInstructions(state, lead);
     const thread: ChatThread = {
       id: newId("thread"),
-      accountId,
+      accountId: lead.accountId,
       profileUrl: lead.profileUrl,
       profileName: lead.name,
       sourceType: lead.quoteWhere ?? "comment",

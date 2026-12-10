@@ -42,7 +42,7 @@ export function ReachDialog({
     try {
       const r = await startChats(threadIds, way);
       if (r.error) toast.error(r.error);
-      else if (r.queued > 0)
+      if (r.queued > 0)
         toast.success(
           way === "messenger"
             ? t("{n} first message(s) queued — they go out one by one.", { n: r.queued })
