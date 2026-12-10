@@ -149,6 +149,11 @@ function InboxPage() {
   const { lang } = useLang();
   const { accountId } = useActiveAccountData();
   const account = state.accounts.find((a) => a.id === accountId);
+  const workingAsAll = !!state.workingAsAll;
+  const accountLabelOf = (id: string) => {
+    const a = state.accounts.find((x) => x.id === id);
+    return a ? `${a.name} · ${a.facebookName}` : id;
+  };
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draftEdit, setDraftEdit] = useState<Record<string, string>>({});
@@ -198,7 +203,7 @@ function InboxPage() {
     setNewOpen(false);
     setArmedOpen(false);
     setArmedRowId(null);
-  }, [accountId]);
+  }, [accountId, workingAsAll]);
 
   // Light polling of the agent: small answers, faster while a chat is open.
   const liveRef = useRef({ refreshChatLive, sendChatWatch });
@@ -237,7 +242,15 @@ function InboxPage() {
     return map;
   }, [state.chatMessages]);
 
-  const allThreads = useMemo(() => threadsForAccount(state, accountId), [state, accountId]);
+  // Working as all: every account's chats in one combined list (like
+  // Leads). An individual account shows only its own chats.
+  const allThreads = useMemo(
+    () =>
+      workingAsAll
+        ? [...state.threads].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        : threadsForAccount(state, accountId),
+    [state, accountId, workingAsAll],
+  );
   const lastOf = useCallback((id: string) => byThread.get(id)?.at(-1), [byThread]);
 
   // Unread = replies newer than what you last looked at. A chat seen for
@@ -267,11 +280,6 @@ function InboxPage() {
     const commented = info?.comment?.commentedAt ?? "";
     return commented > at ? commented : at;
   };
-  const sortedAll = useMemo(
-    () => [...allThreads].sort((a, b) => activityOf(b).localeCompare(activityOf(a))),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allThreads, byThread, liveInfo],
-  );
   // flagged chats and replies waiting for you live under "Needs attention"; flagged ones leave the other lists
   const flagOf = (th: ChatThread) => th.audit?.reason ?? "";
   const reviewOf = (th: ChatThread) => (th.status === "active" ? (liveInfo[th.id]?.review ?? null) : null);
@@ -279,6 +287,23 @@ function InboxPage() {
   const wantsYou = (th: ChatThread) => !!flagOf(th) || !!reviewOf(th) || !!holdOf(th);
   // A comment or a reply the AI wrote that waits for your OK.
   const needsApproval = (th: ChatThread) => liveInfo[th.id]?.comment?.state === "review" || !!reviewOf(th);
+  // Chats that need you rise to the top by themselves: first anything
+  // waiting for your review/approval or with a problem, then chats whose
+  // last word is the person's (waiting for a reply); the rest follow by
+  // latest activity.
+  const priorityOf = (th: ChatThread) => {
+    if (wantsYou(th) || needsApproval(th) || (liveInfo[th.id]?.problem && th.status === "active")) return 0;
+    if (th.status === "active" && (lastOf(th.id)?.role === "candidate" || unreadOf(th.id) > 0)) return 1;
+    return 2;
+  };
+  const sortedAll = useMemo(
+    () =>
+      [...allThreads].sort(
+        (a, b) => priorityOf(a) - priorityOf(b) || activityOf(b).localeCompare(activityOf(a)),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allThreads, byThread, liveInfo, readAt],
+  );
   const inView = (th: ChatThread, v: View) =>
     v === "all" ? true : v === "attention" ? wantsYou(th) : v === "approval" ? needsApproval(th) : th.status === v && !flagOf(th);
   const countOf = (v: View) => sortedAll.filter((x) => inView(x, v)).length;
@@ -329,7 +354,10 @@ function InboxPage() {
   const [shotOpen, setShotOpen] = useState<string | null>(null);
   const [problemBusy, setProblemBusy] = useState("");
   const caps = () => ({
-    dailyCap: account ? dailyChatLimit(account, new Date().toISOString()) : 45,
+    dailyCap: (() => {
+      const a = state.accounts.find((x) => x.id === selected?.accountId) ?? account;
+      return a ? dailyChatLimit(a, new Date().toISOString()) : 45;
+    })(),
     newChatCap: outreachSettings(state.settings).newChatCap,
   });
   const retryProblem = async () => {
@@ -771,6 +799,9 @@ function InboxPage() {
                             </span>
                             {activityOf(th) && <span className="shrink-0 text-[11px] text-muted-foreground tabular">{rowTime(activityOf(th))}</span>}
                           </span>
+                          {workingAsAll && (
+                            <span className="block truncate text-[11px] text-muted-foreground">{accountLabelOf(th.accountId)}</span>
+                          )}
                           <span className="mt-0.5 flex items-center gap-1.5">
                             <span className={`line-clamp-1 flex-1 text-xs ${unread ? "text-foreground" : "text-muted-foreground"}`}>
                               {q && th.status === "active"
@@ -869,6 +900,7 @@ function InboxPage() {
                     {channelBadge(selected)}
                     <span className="truncate">
                       {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
+                      {workingAsAll ? ` · ${accountLabelOf(selected.accountId)}` : ""}
                     </span>
                   </div>
                 </div>

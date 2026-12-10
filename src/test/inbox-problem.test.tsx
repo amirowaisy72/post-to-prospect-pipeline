@@ -100,10 +100,11 @@ describe("Inbox: Problem chats (Round 3)", () => {
     await renderInbox();
     await screen.findByText("Newest Nina");
     const pos = (n: string) => Array.from(document.querySelectorAll("li")).findIndex((li) => li.textContent?.includes(n));
-    // Anna's chat had the latest activity (20th), then Nina (13th), Fay (12th), Paul (11th)
-    await waitFor(() => expect(pos("Active Anna")).toBeLessThan(pos("Newest Nina")));
+    // Paul's chat needs attention (problem), so it rises above all; then
+    // Anna's latest activity (20th), Nina (13th), Fay (12th)
+    await waitFor(() => expect(pos("Problem Paul")).toBeLessThan(pos("Active Anna")));
+    expect(pos("Active Anna")).toBeLessThan(pos("Newest Nina"));
     expect(pos("Newest Nina")).toBeLessThan(pos("Fresh Fay"));
-    expect(pos("Fresh Fay")).toBeLessThan(pos("Problem Paul"));
   });
 
   it("a chat with a problem shows a '!' in the list and the three buttons with the full error", async () => {

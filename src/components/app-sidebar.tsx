@@ -33,13 +33,13 @@ import { useActiveAccountData, useStore } from "@/lib/store";
 const workflow = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
   { title: "Accounts", url: "/accounts", icon: Users },
+  { title: "All accounts", url: "/all-accounts", icon: UsersRound },
   { title: "Data Sourcing", url: "/data-sourcing", icon: Database },
   { title: "AI Analysis", url: "/analysis", icon: BrainCircuit },
+  { title: "Leads", url: "/leads", icon: UserSearch },
   { title: "Inbox", url: "/inbox", icon: Inbox },
   { title: "Agent Control", url: "/agent-control", icon: Bot },
   { title: "Agents", url: "/agents", icon: Server },
-  { title: "All accounts", url: "/all-accounts", icon: UsersRound },
-  { title: "Leads", url: "/leads", icon: UserSearch },
 ] as const;
 
 export function AppSidebar() {
@@ -51,7 +51,8 @@ export function AppSidebar() {
   // every account's leads, matching the Leads page list.
   const badgeLeads = state.workingAsAll ? state.leads : leads;
   const newLeads = badgeLeads.filter((l) => isOpenLead(state, l)).length;
-  const activeChats = threads.filter((t) => t.status === "active").length;
+  const badgeThreads = state.workingAsAll ? state.threads : threads;
+  const activeChats = badgeThreads.filter((t) => t.status === "active").length;
 
   return (
     <Sidebar collapsible="icon">

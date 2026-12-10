@@ -1064,11 +1064,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const health = await chatHealth(s.settings.agentUrl, s.activeAccountId);
         if (!health.ok)
           return { online: !isAgentDownError(health.error), watching: false };
-        const threads = await chatThreads(s.settings.agentUrl, {
-          light: true,
-          accountId: s.activeAccountId,
-          ...(openThreadId ? { openThreadId } : {}),
-        });
+        // Working as all: live state (replies, problems, reviews) must
+        // refresh for every account, or other accounts' chats never rise.
+        const liveAccountIds = s.workingAsAll
+          ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
+          : [s.activeAccountId];
+        const threadResults = await Promise.all(
+          liveAccountIds.map((accountId) =>
+            chatThreads(s.settings.agentUrl, {
+              light: true,
+              accountId,
+              ...(openThreadId ? { openThreadId } : {}),
+            }),
+          ),
+        );
+        const okResults = threadResults.filter((r) => r.ok);
+        const threads = okResults.length
+          ? {
+              ok: true as const,
+              value: {
+                watching: okResults.some((r) => r.ok && r.value.watching),
+                stopped: okResults.some((r) => r.ok && r.value.stopped),
+                threads: okResults.flatMap((r) => (r.ok ? r.value.threads : [])),
+              },
+            }
+          : threadResults[0]!;
         if (threads.ok) {
           // They wrote to us first after our comment: the chat becomes a normal Messenger
           // chat, so the reply watcher has to learn about it.
