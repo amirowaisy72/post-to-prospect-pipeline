@@ -36,7 +36,7 @@ function seed(workingAsAll: boolean): AppState {
     leads: [],
     threads: [
       // BT1 has the newest activity of all, but nothing needs the owner.
-      thread("t-bt1", "acc-1", "Recent Rita", "2026-12-01T00:00:00.000Z", { channel: "comment" }),
+      thread("t-bt1", "acc-1", "Recent Rita", "2026-12-01T00:00:00.000Z", { status: "not-started" }),
       // BT2 needs the owner's review (oldest activity).
       thread("t-bt2", "acc-2", "Held Hina", "2026-11-20T00:00:00.000Z", { hold: "Needs your review", channel: "comment" }),
       // BT3 replied and is waiting for an answer (older than Rita's activity).
@@ -109,6 +109,11 @@ describe("Inbox Working as all", () => {
     // Needs-review first, then the chat waiting for a reply, then plain recent activity
     await waitFor(() => expect(pos("Held Hina")).toBeLessThan(pos("Replying Raj")));
     expect(pos("Replying Raj")).toBeLessThan(pos("Recent Rita"));
+    // Sidebar badge and the inside "All" count are the same actual
+    // total (3), even though only 2 chats are active.
+    expect(screen.getByRole("tab", { name: /All · 3/ })).toBeInTheDocument();
+    const inboxLink = document.querySelector('a[href="/inbox"]');
+    expect(inboxLink?.closest("li")?.textContent).toContain("3");
   });
 
   it("registers every account's Inbox clients for auto friend request and shows short status, no manual button", async () => {
@@ -118,8 +123,11 @@ describe("Inbox Working as all", () => {
     await waitFor(() => expect(registrations.some((r) => r.accountId === "acc-3" && r.items.some((i) => i.threadId === "t-bt3"))).toBe(true));
     expect(registrations.some((r) => r.accountId === "acc-1")).toBe(true);
     expect(registrations.some((r) => r.accountId === "acc-2")).toBe(true);
+    // Friend status is visible at the top of the chat list row, before opening.
+    expect((await screen.findAllByText(/Friend request: queued/i)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Friend request sent/i)).toBeInTheDocument();
     fireEvent.click(screen.getByText("Replying Raj"));
-    expect(await screen.findByText(/Friend request: queued/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/Friend request: queued/i)).length).toBeGreaterThan(1);
     expect(screen.queryByRole("button", { name: /Send Friend Request/ })).not.toBeInTheDocument();
   });
 

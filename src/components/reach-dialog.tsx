@@ -105,7 +105,7 @@ export function ReachDialog({
             >
               <p className="text-sm font-semibold">{t("Auto mode")}</p>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                {t("The agent decides for each client how to approach them: a comment where the group is Joined, otherwise a first Messenger message.")}
+                {t("The agent decides for each client how to approach them and sends it by itself, with no approval wait: a comment where the group is Joined, otherwise a first Messenger message.")}
               </p>
             </button>
           </div>

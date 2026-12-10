@@ -6,7 +6,6 @@ import { toast } from "sonner";
 
 import { PriorityBadge } from "@/components/badges";
 import { FbLink } from "@/components/fb-link";
-import { ReachDialog } from "@/components/reach-dialog";
 import { SheetPanel } from "@/components/sheet-panel";
 import { LeadDetailSheet } from "@/components/lead-detail-sheet";
 import { Badge } from "@/components/ui/badge";
@@ -58,7 +57,6 @@ function LeadsPage() {
     const a = state.accounts.find((x) => x.id === id);
     return a ? `${a.name} · ${a.facebookName || a.name}` : id;
   };
-  const [reach, setReach] = useState<string[] | null>(null);
   const plan = useMemo(() => planMoveToInbox(state, workingAsAll ? null : accountId), [state, accountId, workingAsAll]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
   const [tab, setTab] = useState<"open" | "inbox" | "attention">("open");
@@ -92,8 +90,9 @@ function LeadsPage() {
     );
   }, [pool, priority, q]);
 
-  // Select All: move every open lead to the Inbox as "Not started" (nothing is sent),
-  // then ask which way to reach them.
+  // Select All: move every open lead to the Inbox. The auto sequence
+  // runs by itself — friend request, agent decides Messenger vs
+  // comment, first message/comment sent with no approval wait.
   const initiate = () => {
     const r = moveLeadsToInbox();
     if (r.error) {
@@ -109,9 +108,8 @@ function LeadsPage() {
       );
       return;
     }
-    toast.success(t("{n} lead(s) moved to the Inbox as Not started. Nothing was sent.", { n: r.moved }));
+    toast.success(t("{n} lead(s) moved to the Inbox — friend request, then the agent decides and sends by itself.", { n: r.moved }));
     if (r.badLink) toast(t("Skipped: {list}.", { list: t("{n} without a usable profile link", { n: r.badLink }) }));
-    setReach(r.threadIds);
   };
 
   const postLabel = (postId: string) => {
@@ -369,7 +367,6 @@ function LeadsPage() {
       <p className="mt-2 text-xs text-muted-foreground">{t("Click a row to see the full reason and quoted comment.")}</p>
 
       <LeadDetailSheet leadId={openId} onClose={() => setOpenId(null)} />
-      <ReachDialog open={reach !== null} threadIds={reach ?? []} onClose={() => setReach(null)} />
     </>
   );
 }

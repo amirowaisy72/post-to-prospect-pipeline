@@ -2,24 +2,22 @@ import { FileSpreadsheet, UserPlus } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
-import { ReachDialog } from "@/components/reach-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { friendRequest, sheetRows } from "@/lib/chat-client";
+import { sheetRows } from "@/lib/chat-client";
 import { tAgent, useT } from "@/lib/i18n";
-import { friendDone, isImported, sheetQueue, type SheetData } from "@/lib/sheet";
+import { isImported, sheetQueue, type SheetData } from "@/lib/sheet";
 import { useStore } from "@/lib/store";
 
 /** Optional: take leads from your Google Sheet and work through them in the sheet's order.
  * Nothing is sent without your click. */
 export function SheetPanel() {
   const t = useT();
-  const { state, importSheetLeads, sheetChat, skipSheetLead, markFriend, sheetError } = useStore();
+  const { state, importSheetLeads, sheetChat, skipSheetLead, sheetError } = useStore();
   const [data, setData] = useState<SheetData | null>(null);
   const [picked, setPicked] = useState<Set<number>>(new Set());
-  const [busy, setBusy] = useState<"" | "load" | "friend">("");
-  const [reach, setReach] = useState<{ id: string; name: string } | null>(null);
+  const [busy, setBusy] = useState<"" | "load">("");
   const queue = useMemo(() => sheetQueue(state, state.activeAccountId), [state]);
   const next = queue[0];
 
@@ -45,30 +43,14 @@ export function SheetPanel() {
       return s;
     });
 
-  // Step 1: friend request (once). Step 2: you choose how to reach the person.
-  const work = async () => {
+  // Auto sequence: friend request first, the agent decides Messenger
+  // vs comment, and the first message/comment is sent — no waiting
+  // for a choice and no approval step.
+  const work = () => {
     if (!next) return;
-    const already = friendDone(state, next);
     const threadId = sheetChat(next.id);
     if (!threadId) return void toast.error(t("This person has no usable profile link."));
-    if (!already) {
-      setBusy("friend");
-      const r = await friendRequest(state.settings.agentUrl, {
-        threadId,
-        profileUrl: next.profileUrl,
-        profileName: next.name,
-        accountId: next.accountId,
-      });
-      setBusy("");
-      // limit reached or agent down: stop here, try again later
-      if (!r.ok) return void toast.error(tAgent(r.error));
-      if (r.value.state === "failed") toast.error(tAgent(r.value.detail));
-      else {
-        markFriend(threadId, r.value.state === "friends" ? "friends" : "sent");
-        toast.success(tAgent(r.value.detail));
-      }
-    }
-    setReach({ id: threadId, name: next.name });
+    toast.success(t("{n} lead(s) moved to the Inbox — friend request, then the agent decides and sends by itself.", { n: 1 }));
   };
 
   return (
@@ -92,7 +74,7 @@ export function SheetPanel() {
               </span>
               <Button size="sm" onClick={() => void work()} disabled={busy !== ""}>
                 <UserPlus />
-                {busy === "friend" ? t("Sending…") : friendDone(state, next) ? t("Choose how to reach them") : t("Send friend request, then choose")}
+                {t("Start auto sequence")}
               </Button>
               <Button size="sm" variant="ghost" disabled={busy !== ""} onClick={() => skipSheetLead(next.id)}>
                 {t("Skip this person")}
@@ -158,12 +140,6 @@ export function SheetPanel() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <ReachDialog
-        open={reach !== null}
-        threadIds={reach ? [reach.id] : []}
-        {...(reach ? { title: t("How should we reach {name}?", { name: reach.name }) } : {})}
-        onClose={() => setReach(null)}
-      />
     </Card>
   );
 }

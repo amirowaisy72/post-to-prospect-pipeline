@@ -517,6 +517,26 @@ class BrowserManager:
         session["cookies_saved_at"] = now
         _save_cookies(account_name, session["context"])
 
+    @staticmethod
+    def _bound_page_timeouts(page: Any) -> Any:
+        """Bound every Playwright call on this page.
+
+        Without this, locator/inner_text/click calls default to 30 s
+        each and a Messenger send can sit at "Sending to Messenger"
+        for minutes across repeated calls, with no failure to retry.
+        Navigation keeps a longer bound; explicit goto timeouts in
+        the worker still win where they are set.
+        """
+        try:
+            page.set_default_timeout(5000)
+        except Exception:
+            pass
+        try:
+            page.set_default_navigation_timeout(20000)
+        except Exception:
+            pass
+        return page
+
     def _get_page(self, account_name: str, headed: bool) -> Any:
         """Return a live Page for the account, creating one if needed."""
         session = self._ensure_session(account_name, headed)
@@ -525,7 +545,7 @@ class BrowserManager:
             page = session["context"].new_page()
             session["page"] = page
             session["alive"] = True
-        return page
+        return self._bound_page_timeouts(page)
 
     def _fresh_tab(self, account_name: str) -> Any:
         """Swap the session to a brand-new tab; return the new page.
@@ -570,7 +590,7 @@ class BrowserManager:
             pass
         session["page"] = new_page
         session["alive"] = True
-        return new_page
+        return self._bound_page_timeouts(new_page)
 
     def _close_session_locked(self, account_name: str) -> None:
         """Close one account's context. Browser thread only."""
@@ -630,7 +650,8 @@ class BrowserManager:
     def run_with_page(self, account_name: str, headed: bool,
                       fn: Callable[[Any], Any], fresh: bool = False,
                       priority: int = PRIORITY_NORMAL,
-                      bypass_pause: bool = False) -> Any:
+                      bypass_pause: bool = False,
+                      timeout: float | None = None) -> Any:
         """Run ``fn(page)`` on the browser thread and return fn's result.
 
         ``fn`` receives the account's live, persistent Page. It must return
@@ -664,7 +685,14 @@ class BrowserManager:
             # (waiting on our own queue would deadlock).
             return _run()
         future = self._executor.submit(_run, priority)
-        return future.result()
+        if timeout is None:
+            return future.result()
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            raise TimeoutError(
+                "Messenger navigation timed out - page did not load"
+            ) from None
 
     def open_for_signin(self, account_name: str, login_url: str) -> None:
         """Open a VISIBLE window for the account and go to the login URL.
@@ -773,9 +801,11 @@ BROWSER = BrowserManager()
 
 def run_with_page(account_name: str, headed: bool,
                   fn: Callable[[Any], Any], fresh: bool = False,
-                  priority: int = PRIORITY_NORMAL) -> Any:
+                  priority: int = PRIORITY_NORMAL,
+                  timeout: float | None = None) -> Any:
     """Run ``fn(page)`` on the browser thread; see BrowserManager."""
-    return BROWSER.run_with_page(account_name, headed, fn, fresh=fresh, priority=priority)
+    return BROWSER.run_with_page(
+        account_name, headed, fn, fresh=fresh, priority=priority, timeout=timeout)
 
 
 def open_for_signin(account_name: str, login_url: str) -> None:

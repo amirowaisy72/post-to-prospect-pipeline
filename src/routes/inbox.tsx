@@ -834,6 +834,10 @@ function InboxPage() {
                             )}
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
+                            <Badge variant="outline" className="gap-1" title={t("Sent automatically — no click needed")}>
+                              <UserPlus className="size-3" />
+                              {t(friendStatusOf(th))}
+                            </Badge>
                             {needsApproval(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
                             {commentStatusOf(th) && (
                               <Badge variant={commentStatusOf(th)!.variant}>{commentStatusOf(th)!.label}</Badge>
@@ -924,7 +928,7 @@ function InboxPage() {
                 )}
                 <Badge variant="outline" className="shrink-0 gap-1" title={t("Sent automatically — no click needed")}>
                   <UserPlus className="size-3" />
-                  <span className="hidden sm:inline">{t(friendStatusOf(selected))}</span>
+                  <span>{t(friendStatusOf(selected))}</span>
                 </Badge>
                 <Button
                   variant="ghost"

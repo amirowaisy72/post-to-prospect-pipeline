@@ -2575,14 +2575,22 @@ class FacebookWorker:
             ctx["unverified"] = False
         try:
             _pace(ctx)
-            if not thread_url.startswith("compose:") and not self._goto(
-                page, thread_url, ctx, "send_message"
+            # Already on this verified chat (open_chat just proved it):
+            # do not navigate again — repeated Messenger loads were
+            # where first messages sat at "Sending to Messenger".
+            _already_here = bool((ctx or {}).get("chat_open_verified")) and (
+                thread_url.startswith("compose:")
+                or _same_url(page.url or "", thread_url)
+                or "/messages/" in (page.url or "")
+            )
+            if not _already_here and not thread_url.startswith("compose:") and not self._goto(
+                page, thread_url, ctx, "send_message", timeout_ms=15000
             ):
                 return False, "page did not load"
             try:
-                page.wait_for_timeout(2500)
+                page.wait_for_timeout(800 if _already_here else 2500)
             except Exception:
-                time.sleep(2.5)
+                time.sleep(0.8 if _already_here else 2.5)
             if self._check_block(page, ctx):
                 return False, "blocked"
             self.dismiss_known_popups(page, ctx)
@@ -2607,8 +2615,10 @@ class FacebookWorker:
                         "chat page not available and person not found in Messenger search",
                     )
                 thread_url = found
-            # Latest state first (discipline: never pile on).
-            if not thread_url.startswith("compose:"):
+            # Latest state first (discipline: never pile on). A chat
+            # open_chat just verified had its history imported by the
+            # caller, so re-reading it only adds another navigation.
+            if not thread_url.startswith("compose:") and not (ctx or {}).get("chat_open_verified"):
                 self.read_thread_messages(page, thread_url, ctx)
             for _ in range(40):
                 if self.messenger_gate(page, ctx) != "clear":
@@ -2663,7 +2673,7 @@ class FacebookWorker:
                         self.report_stuck(page, ctx, "message box not found")
                         or "message box not found"
                     )
-            box.click()
+            box.click(timeout=5000)
             # Letter by letter (keyboard.type with a per-key delay).
             if thread_url.startswith("compose:"):
                 import chat_open
@@ -2683,7 +2693,7 @@ class FacebookWorker:
                 box = page.locator(
                     'div[contenteditable="true"][data-lh-target="1"]'
                 ).first
-                box.click()
+                box.click(timeout=5000)
             try:
                 self._human_type(page, text)
             except Exception:
@@ -2754,11 +2764,11 @@ class FacebookWorker:
             _stage(ctx, "verifying sent")
             tail = _clean_text(text, 120)
             try:
-                page.reload(wait_until="domcontentloaded")
+                page.reload(wait_until="domcontentloaded", timeout=15000)
                 page.wait_for_timeout(2500)
             except Exception:
                 try:
-                    page.goto(thread_url, wait_until="domcontentloaded")
+                    page.goto(thread_url, wait_until="domcontentloaded", timeout=15000)
                     page.wait_for_timeout(2500)
                 except Exception:
                     pass

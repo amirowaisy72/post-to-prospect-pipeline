@@ -1324,14 +1324,27 @@ def _run_chat_start(payload):
             finally:
                 help_requests.set_current_payload(None)
 
+        # Bounded: a stuck navigation must surface as a timeout
+        # status and retry (self-healing), never sit at
+        # "Sending to Messenger" forever. The retry checks whether
+        # the text already went out before typing anything again.
         BROWSER.run_with_page(
-            account, False, _start, fresh=True, priority=PRIORITY_CHAT
+            account, False, _start, fresh=True, priority=PRIORITY_CHAT,
+            timeout=150,
         )
     except Exception as exc:  # noqa: BLE001 - start failure, not a crash
-        chat.set_send_stage(message_id, "failed", str(exc))
+        detail = str(exc)
+        if isinstance(exc, TimeoutError):
+            detail = "Messenger navigation timed out - page did not load"
+        chat.set_send_stage(message_id, "failed", detail)
         try:
+            if message_id:
+                db.save_chat_message(
+                    message_id, payload.get("threadId") or "", "agent",
+                    payload.get("firstMessage") or "", "failed",
+                )
             db.set_chat_thread(
-                payload.get("threadId"), status="failed", last_error=str(exc)
+                payload.get("threadId"), status="failed", last_error=detail
             )
         except Exception:
             pass
