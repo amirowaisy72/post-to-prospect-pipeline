@@ -631,39 +631,68 @@ def fetch_headlines(topic: str, get=None, now: float | None = None) -> list[str]
 
 
 _EVERGREEN = (
-    "Small steps every day beat big plans once in a while. What is one small thing you are working on in {topic} today?",
-    "A quick {topic} reminder: progress is progress, even when it is slow. Keep going.",
-    "Learning {topic} gets easier when you practice a little daily instead of waiting for the perfect day.",
-    "One honest {topic} tip: write down what worked today. Tomorrow you will thank yourself.",
-    "Curious minds ask better questions. What is the best question you have heard about {topic} lately?",
-    "Consistency quietly wins. Show up for {topic} today, even for ten minutes.",
-    "Every expert in {topic} was once a beginner who refused to give up.",
-    "A calm mind learns faster. Take a breath, then take the next small {topic} step.",
-    "Good habits compound. One tiny {topic} habit, repeated daily, changes everything over a year.",
-    "Share what you learn about {topic} — teaching is the fastest way to understand it deeply.",
-    "A small {topic} win counts. Notice it, write it down, and build on it tomorrow.",
-    "What part of {topic} felt easier this week than last week? That is real progress.",
-    "Try this today: spend ten focused minutes on {topic} with your phone in another room.",
-    "Mistakes in {topic} are information, not failure. What did your last one teach you?",
-    "You do not need a perfect plan for {topic}. You need a next step you will actually take.",
-    "Ask one good question about {topic} today. Good questions open doors that answers cannot.",
-    "Slow and steady works in {topic} too. One honest effort today beats a burst next month.",
-    "Celebrate the boring basics of {topic}. Basics done daily are what experts are made of.",
-    "If {topic} feels hard today, make the step smaller, not the goal. Small steps still move you.",
-    "Write one sentence about what you learned in {topic} today. Future you will be glad you did.",
-    "Patience is a skill in {topic}. Practice it on the days when progress feels invisible.",
-    "Compare yourself with yesterday, not with everyone else. That is the {topic} race that matters.",
-    "A clear desk and a clear mind help {topic} more than any shortcut ever will.",
-    "Teach a friend one tiny {topic} idea today. Explaining it will sharpen your own understanding.",
+    "New to {topic}? Start with learning, not with tips.\n\nBefore you act, understand these 3 basics first:\n1. What the key terms actually mean.\n2. How the process works from start to finish.\n3. Which risks and mistakes to avoid.\n\nStrong basics help you make calmer, better decisions.\n\nTell us in the comments: what is the ONE thing about {topic} you find most confusing? We will explain it simply in our next post.\n{tags}",
+    "Master {topic} one clear concept at a time.\n\nUse this expert checklist:\n1. Define the goal before choosing a method.\n2. Check the facts before trusting an opinion.\n3. Review the result before repeating the process.\n\nA repeatable process beats guesswork every time.\n\nComment with the {topic} topic you want explained next.\n{tags}",
+    "Good {topic} decisions start with the right questions.\n\nAsk these 3 questions first:\n1. What evidence supports this choice?\n2. What could go wrong?\n3. How will success be measured?\n\nClear questions protect you from costly beginner mistakes.\n\nShare your answer in the comments and compare your approach.\n{tags}",
+    "Build real {topic} skill with a simple weekly system.\n\nFollow these 3 steps:\n1. Learn one core concept properly.\n2. Practise it in a controlled way.\n3. Review mistakes and improve the process.\n\nConsistency turns knowledge into expertise.\n\nTell us in the comments which step you will focus on this week.\n{tags}",
+    "Avoid the most common {topic} trap: acting before understanding.\n\nRemember these 3 rules:\n1. Understand the basics before following advice.\n2. Separate facts from opinions.\n3. Make a plan before taking action.\n\nKnowledge first. Decisions second.\n\nWhat {topic} mistake do you see beginners make most often?\n{tags}",
+    "Expert {topic} practice is built on clarity.\n\nStart with these 3 foundations:\n1. Know exactly what each term means.\n2. Understand cause and effect.\n3. Track results honestly.\n\nWhen the foundation is clear, progress becomes measurable.\n\nComment with one foundation you want us to explain in detail.\n{tags}",
+    "Before your next {topic} decision, pause and review the basics.\n\nCheck these 3 points:\n1. Is the information reliable?\n2. Does the plan match your goal?\n3. Have you considered the downside?\n\nA careful review prevents avoidable mistakes.\n\nTell us in the comments and share this checklist with someone learning {topic}.\n{tags}",
+    "Progress in {topic} comes from understanding, not shortcuts.\n\nFocus on these 3 priorities:\n1. Learn the fundamentals.\n2. Practise with discipline.\n3. Review every result.\n\nThat is how confident, informed decisions are made.\n\nTell us in the comments: which priority needs the most attention in your routine?\n{tags}",
+    "Make {topic} simpler by breaking it into parts.\n\nUse this 3-part method:\n1. Identify the main idea.\n2. Study one example carefully.\n3. Apply the lesson step by step.\n\nSimple systems create consistent progress.\n\nTell us the {topic} concept you want broken down next.\n{tags}",
+    "Strong {topic} knowledge protects your time and confidence.\n\nBuild it with these 3 habits:\n1. Verify information before acting.\n2. Keep notes on what works.\n3. Review mistakes without emotion.\n\nExperts improve because they measure and adjust.\n\nTell us in the comments: which habit will you start today?\n{tags}",
+    "Do not chase every {topic} opinion. Build your own informed view.\n\nUse these 3 filters:\n1. Check the source.\n2. Compare the evidence.\n3. Test the idea carefully.\n\nIndependent thinking is a core expert skill.\n\nComment with a {topic} claim you want us to examine.\n{tags}",
+    "A clear {topic} plan beats random action.\n\nCreate yours in 3 steps:\n1. Set one specific goal.\n2. Choose one proven method.\n3. Review progress every week.\n\nDirection plus discipline produces results.\n\nShare your goal in the comments for this week in the comments.\n{tags}",
 )
 
 _ANGLES = (
-    "Write a short, warm, useful post.",
-    "Write it as one practical tip people can use today.",
-    "Write it as a friendly question that invites replies.",
-    "Write it as a short encouraging thought for beginners.",
-    "Write it from a fresh angle, different from a typical post.",
+    "Write an expert educational poster caption with a clear headline, 3 numbered basics, a comment call-to-action and hashtags.",
+    "Write an expert checklist poster caption with 3 practical steps, a comment call-to-action and hashtags.",
+    "Write an expert warning poster caption about a common beginner mistake, with 3 numbered rules, a comment call-to-action and hashtags.",
+    "Write an expert explainer poster caption that teaches one concept through 3 numbered points, a comment call-to-action and hashtags.",
+    "Write an expert system poster caption with 3 numbered habits, a comment call-to-action and hashtags.",
 )
+
+_LEARNER_VOICE_RE = re.compile(
+    r"\b(?:i'?m|i am|i'?ve|i have)\s+(?:just\s+)?(?:starting|learning|new to|curious|trying to learn)\b"
+    r"|\bwhat(?:'s| is) the best way (?:to get started|for me)\b"
+    r"|\bshould i\b|\bhelp me\b|\bguide me\b|\bteach me\b"
+    r"|\bi (?:need|want) (?:guidance|help|advice)\b"
+    r"|\bi wish i had known\b|\bcurious\s*[-—]",
+    re.IGNORECASE,
+)
+
+
+def topic_hashtags(topic: str) -> str:
+    words = re.findall(r"[A-Za-z0-9]+", topic or "")
+    core = "".join(word[:1].upper() + word[1:] for word in words[:4])
+    tags = []
+    if core:
+        tags += [f"#{core}Learning", f"#Learn{core}"]
+    tags.append("#BeginnersGuide")
+    return " ".join(dict.fromkeys(tags))
+
+
+def format_expert_caption(text: str, topic: str) -> str:
+    """Return a complete expert poster caption with CTA + hashtags.
+
+    Model text is preserved when it is already structured; a short
+    expert statement is expanded into the approved poster-caption
+    shape. Learner-voice text is rejected by acceptable_text, never
+    disguised by formatting."""
+    clean = (text or "").strip().strip('"').strip("“”")
+    clean = re.sub(r"[ \t]+", " ", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    if not clean:
+        return ""
+    tags = topic_hashtags(topic)
+    if "#" not in clean:
+        if not re.search(r"(comment|tell us|share)", clean, re.I):
+            clean += ("\n\nTell us in the comments: what is the ONE thing "
+                      f"about {topic} you find most confusing? We will "
+                      "explain it simply in our next post.")
+        clean += f"\n{tags}"
+    return clean
 
 
 _DANGLING_ENDINGS = (
@@ -680,7 +709,7 @@ def is_complete_text(text: str) -> bool:
     t = re.sub(r"\s+", " ", (text or "")).strip().strip('"').strip()
     if len(t) < 12:
         return False
-    if t[-1] not in ".!?":
+    if t[-1] not in ".!?" and not re.search(r"#[A-Za-z0-9_]+$", t):
         return False
     lowered = t.lower()
     return not any(lowered.endswith(word) for word in _DANGLING_ENDINGS)
@@ -693,7 +722,9 @@ def acceptable_text(text: str, previous: list[str] | None = None) -> tuple[bool,
     t = re.sub(r"\s+", " ", (text or "")).strip()
     if not t:
         return False, "empty"
-    if len(t) > 600:
+    if _LEARNER_VOICE_RE.search(t):
+        return False, "learner voice instead of expert voice"
+    if len(t) > 1200:
         return False, "too long"
     if not is_complete_text(t):
         return False, "incomplete or truncated"
@@ -750,7 +781,7 @@ def evergreen_text(topic: str, previous: list[str] | None = None,
     naturally pick different templates. Raises when every template
     is a near-duplicate — posting a repeat is never the fallback."""
     safe_topic = comment_flow.strip_contacts(topic or "").strip() or "learning"
-    options = [t.format(topic=safe_topic) for t in _EVERGREEN]
+    options = [t.format(topic=safe_topic, tags=topic_hashtags(safe_topic)) for t in _EVERGREEN]
     if seed:
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         rng = random.Random(int(digest[:16], 16))
@@ -769,13 +800,24 @@ def build_prompt(topic: str, kind: str, headlines: list[str],
                  previous: list[str], angle: str) -> str:
     safe_topic = comment_flow.strip_contacts(topic or "").strip()
     lines = [
-        "You write ONE short public Facebook "
-        + ("story text" if kind == "story" else "post")
-        + " as a friendly, honest person.",
+        "You are an expert educator writing ONE public Facebook "
+        + ("story poster caption" if kind == "story" else "poster caption")
+        + ". Speak with authority and teach the reader.",
         f"Topic: {safe_topic}",
         angle,
-        "1-3 short lines. Sound natural and human. No hashtags spam "
-        "(at most two), no emojis spam.",
+        "Format exactly like this example style: a strong headline, "
+        "a short expert introduction, 3 numbered basics or steps, "
+        "one clear takeaway, a comment call-to-action, then exactly "
+        "3 relevant hashtags on the final line.",
+        "Example structure: 'New to the stock market? Start with "
+        "learning, not with tips. Before thinking about buying "
+        "anything, understand these 3 basics first: 1... 2... 3... "
+        "Tell us in the comments... #StockMarketLearning "
+        "#LearnInvesting #BeginnersGuide'. Adapt the subject; do not "
+        "copy the example unless the topic is the stock market.",
+        "Never write as a beginner or learner. Never say you are "
+        "starting, learning, curious, seeking guidance, or asking "
+        "what you should do. Address beginners as the expert.",
         "Hard rules: no links, no phone numbers, no WhatsApp or other "
         "contact details, no prices or money talk, no promises.",
         safety.SAFETY_RULES,
@@ -819,13 +861,13 @@ def write_text(account_id: str, kind: str, topic: str,
         try:
             text, err = generate(
                 prompt, model, ollama_url,
-                num_ctx=2048, num_predict=140, temperature=0.7 + 0.08 * i)
+                num_ctx=2048, num_predict=320, temperature=0.7 + 0.08 * i)
         except Exception as exc:  # noqa: BLE001
             text, err = "", str(exc)
         if err or not (text or "").strip():
             break  # Ollama unavailable: evergreen fallback below
-        text = re.sub(r"\s+", " ", text.strip().strip('"').strip("“”")).strip()
-        text = comment_flow.strip_contacts(text).strip()
+        text = comment_flow.strip_contacts(text.strip()).strip()
+        text = format_expert_caption(text, topic)
         ok, _reason = acceptable_text(text, previous)
         if ok:
             return text
@@ -919,22 +961,28 @@ def render_card(text: str, topic: str, kind: str, out_path: Path,
         draw.text((margin, margin + 44), topic_text.upper(),
                   font=_load_font(40), fill=accent)
 
-    body = re.sub(r"\s+", " ", (text or "")).strip()
+    body = re.sub(r"[ \t]+", " ", (text or "")).strip()
     # Fit: shrink the font until the wrapped text fits the band.
     max_width = width - 2 * margin
     max_height = height - 2 * margin - 260
     for size in (72, 64, 56, 48, 42, 36, 32, 28, 24):
         font = _load_font(size)
-        words, lines, line = body.split(), [], ""
-        for word in words:
-            trial = f"{line} {word}".strip()
-            if draw.textlength(trial, font=font) <= max_width or not line:
-                line = trial
-            else:
+        lines = []
+        for paragraph in body.splitlines():
+            paragraph = paragraph.strip()
+            if not paragraph:
+                lines.append("")
+                continue
+            line = ""
+            for word in paragraph.split():
+                trial = f"{line} {word}".strip()
+                if draw.textlength(trial, font=font) <= max_width or not line:
+                    line = trial
+                else:
+                    lines.append(line)
+                    line = word
+            if line:
                 lines.append(line)
-                line = word
-        if line:
-            lines.append(line)
         line_height = int(size * 1.3)
         if len(lines) * line_height <= max_height:
             break
@@ -1033,6 +1081,13 @@ def publish_one(account_id: str, kind: str, run_browser, note=None,
     except Exception as exc:  # noqa: BLE001 - no fresh complete text
         return _record_failure(
             account_id, kind, "", "", str(exc), now, rng, note)
+    text = format_expert_caption(text, cfg["topic"])
+    ok, reason = acceptable_text(text)
+    if not ok or "#" not in text:
+        return _record_failure(
+            account_id, kind, text, "",
+            f"Stable content was not an expert poster caption ({reason or 'missing hashtags'}), so nothing was posted.",
+            now, rng, note)
     # Picture-first: no image card, no post. Ever. A rendering
     # failure records the error and retries later instead of
     # silently falling back to (possibly truncated) plain text.
