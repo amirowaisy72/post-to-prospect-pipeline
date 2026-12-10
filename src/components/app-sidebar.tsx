@@ -47,8 +47,10 @@ export function AppSidebar() {
   const t = useT();
   const { state, setWorkingAsAll } = useStore();
   const { leads, threads } = useActiveAccountData();
-  // Only leads whose chat has not started yet.
-  const newLeads = leads.filter((l) => isOpenLead(state, l)).length;
+  // Only leads whose chat has not started yet. Working as all counts
+  // every account's leads, matching the Leads page list.
+  const badgeLeads = state.workingAsAll ? state.leads : leads;
+  const newLeads = badgeLeads.filter((l) => isOpenLead(state, l)).length;
   const activeChats = threads.filter((t) => t.status === "active").length;
 
   return (

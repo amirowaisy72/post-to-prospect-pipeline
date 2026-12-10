@@ -20,7 +20,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useT } from "@/lib/i18n";
-import { attentionLeads, inboxLeads, isOpenLead, planMoveToInbox } from "@/lib/leadhunter-service";
+import { attentionLeads, inboxLeads, isOpenLead, leadHasChat, needsAttention, planMoveToInbox } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { LeadPriority } from "@/lib/types";
 
@@ -71,14 +71,14 @@ function LeadsPage() {
   const inInbox = useMemo(
     () =>
       workingAsAll
-        ? state.accounts.flatMap((a) => inboxLeads(state, a.id))
+        ? state.leads.filter((l) => !needsAttention(l) && leadHasChat(state, l))
         : inboxLeads(state, accountId),
     [state, accountId, workingAsAll],
   );
   const attention = useMemo(
     () =>
       workingAsAll
-        ? state.accounts.flatMap((a) => attentionLeads(state, a.id))
+        ? state.leads.filter((l) => needsAttention(l))
         : attentionLeads(state, accountId),
     [state, accountId, workingAsAll],
   );

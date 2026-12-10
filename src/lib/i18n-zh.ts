@@ -326,6 +326,8 @@ export const ZH: Record<string, string> = {
   "Once this many matches are found, the analysis will stop and complete on its own.": "找到这么多匹配后，分析会自动停止并完成。",
   "Once this many matches are found, the analysis will stop and complete on its own; the remaining people will not be checked.": "找到这么多匹配后，分析会自动停止并完成；其余的人将不再检查。",
   "One card per query. Click it to open its full record.": "每个查询一张卡片。点击可打开完整记录。",
+  "One combined record for all accounts. Click it to open every match together.": "所有账户合并为一条记录。点击可一起打开所有匹配。",
+  "analyses combined": "条分析已合并",
   "Online": "在线",
   "Only one analysis can run at a time. Stop the running one first.": "同一时间只能运行一个分析。请先停止正在运行的分析。",
   "Only save in records (no join/follow)": "仅保存到记录（不加入/关注）",
