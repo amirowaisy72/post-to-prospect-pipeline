@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory, createRouter, RouterProvider } from "@tanstack/react-router";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createDefaultSettings, createSeedState } from "@/lib/seed";
@@ -36,11 +36,11 @@ function seed(workingAsAll: boolean): AppState {
     leads: [],
     threads: [
       // BT1 has the newest activity of all, but nothing needs the owner.
-      thread("t-bt1", "acc-1", "Recent Rita", "2026-12-01T00:00:00.000Z"),
+      thread("t-bt1", "acc-1", "Recent Rita", "2026-12-01T00:00:00.000Z", { channel: "comment" }),
       // BT2 needs the owner's review (oldest activity).
-      thread("t-bt2", "acc-2", "Held Hina", "2026-11-20T00:00:00.000Z", { hold: "Needs your review" }),
+      thread("t-bt2", "acc-2", "Held Hina", "2026-11-20T00:00:00.000Z", { hold: "Needs your review", channel: "comment" }),
       // BT3 replied and is waiting for an answer (older than Rita's activity).
-      thread("t-bt3", "acc-3", "Replying Raj", "2026-11-25T00:00:00.000Z"),
+      thread("t-bt3", "acc-3", "Replying Raj", "2026-11-25T00:00:00.000Z", { channel: "comment" }),
     ],
     chatMessages: [
       { id: "m1", threadId: "t-bt1", role: "agent", text: "hello rita", createdAt: "2026-12-10T00:00:00.000Z", delivery: "sent" },
@@ -71,14 +71,24 @@ const pos = (n: string) =>
   Array.from(document.querySelectorAll("li")).findIndex((li) => li.textContent?.includes(n));
 
 describe("Inbox Working as all", () => {
+  const registrations: { accountId: string; items: { threadId: string }[] }[] = [];
   beforeEach(() => {
+    registrations.length = 0;
     window.localStorage.clear();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => {
+      vi.fn(async (url: string, init?: RequestInit) => {
         const u = String(url);
+        if (u.endsWith("/chat/inbox-clients")) {
+          registrations.push(JSON.parse(String(init?.body)));
+          return json({ registered: 1 });
+        }
         if (u.includes("/health")) return json({ chat: { watching: true, threads: 3 } });
-        if (u.includes("/chat/threads")) return json({ watching: true, threads: [] });
+        if (u.includes("/chat/threads")) return json({ watching: true, threads: [
+          { threadId: "t-bt1", accountId: "acc-1", profileUrl: "https://www.facebook.com/t-bt1", profileName: "Recent Rita", status: "active", channel: "comment", friend: "sent", friendStatus: "sent", friendDetail: "Friend request sent", comment: { state: "posted", draft: "", postedText: "nice post", review: false, commentUrl: "", postUrl: "", lastError: "", commentedAt: "2026-12-01T00:00:00.000Z" }, messages: [] },
+          { threadId: "t-bt2", accountId: "acc-2", profileUrl: "https://www.facebook.com/t-bt2", profileName: "Held Hina", status: "active", channel: "comment", friend: "", friendStatus: "queued", friendDetail: "Friend request: queued", comment: { state: "failed", draft: "", postedText: "", review: false, commentUrl: "", postUrl: "", lastError: "nope", commentedAt: null }, messages: [] },
+          { threadId: "t-bt3", accountId: "acc-3", profileUrl: "https://www.facebook.com/t-bt3", profileName: "Replying Raj", status: "active", channel: "comment", friend: "", friendStatus: "queued", friendDetail: "Friend request: queued", comment: { state: "queued", draft: "", postedText: "", review: false, commentUrl: "", postUrl: "", lastError: "", commentedAt: null }, messages: [] },
+        ] });
         if (u.includes("/chat/limits")) return json({ paused: false, until: null, reason: "", queued: 0, newChatsToday: 0, commentsToday: 0 });
         throw new TypeError("not faked");
       }),
@@ -99,6 +109,29 @@ describe("Inbox Working as all", () => {
     // Needs-review first, then the chat waiting for a reply, then plain recent activity
     await waitFor(() => expect(pos("Held Hina")).toBeLessThan(pos("Replying Raj")));
     expect(pos("Replying Raj")).toBeLessThan(pos("Recent Rita"));
+  });
+
+  it("registers every account's Inbox clients for auto friend request and shows short status, no manual button", async () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed(true)));
+    await renderInbox();
+    await screen.findByText("Replying Raj");
+    await waitFor(() => expect(registrations.some((r) => r.accountId === "acc-3" && r.items.some((i) => i.threadId === "t-bt3"))).toBe(true));
+    expect(registrations.some((r) => r.accountId === "acc-1")).toBe(true);
+    expect(registrations.some((r) => r.accountId === "acc-2")).toBe(true);
+    fireEvent.click(screen.getByText("Replying Raj"));
+    expect(await screen.findByText(/Friend request: queued/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Send Friend Request/ })).not.toBeInTheDocument();
+  });
+
+  it("comment approach shows clear sending/sent/failed status in list and chat", async () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed(true)));
+    await renderInbox();
+    await screen.findByText("Replying Raj");
+    expect(await screen.findByText("Comment: sending")).toBeInTheDocument();
+    expect(screen.getByText("Comment: sent")).toBeInTheDocument();
+    expect(screen.getByText("Comment: failed")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Replying Raj"));
+    expect(await screen.findByText(/Comment is being sent/i)).toBeInTheDocument();
   });
 
   it("sidebar tab order is Dashboard, Accounts, All accounts, Data Sourcing, AI Analysis, Leads, Inbox, Agent Control, Agents", async () => {

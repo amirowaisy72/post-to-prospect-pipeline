@@ -41,21 +41,30 @@ _FIND_JS = r"""() => {
     if (e.closest('[role="button"], button') || !seen(e) || norm(e.innerText) !== who) return false;
     const y = e.getBoundingClientRect().top; return y >= low && y < limit;
   });
-  const kinds = [['sent', 'cancel request'], ['friends', 'friends'], ['add', 'add friend']];
-  for (const [kind, word] of kinds) {
+  // After a request goes out Facebook swaps the button to "Cancel
+  // request" / "Request sent" and shows "Following" — all mean sent.
+  // Aria and visible text are checked independently (aria may just say
+  // "Cancel" while the text says "Cancel request").
+  const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent', 'cancel']],
+                 ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']]];
+  const found = [];
+  for (const [kind, words] of kinds) {
     let best = null, dist = 1e9;
     for (const b of document.querySelectorAll('[role="button"], button')) {
       if (!seen(b)) continue;
-      const aria = norm(b.getAttribute('aria-label')), text = norm(b.innerText);
-      const mine = (l) => l === word || (l.indexOf(word + ' ') === 0 && (first ? l.slice(word.length).indexOf(first) !== -1 : inHeader(l.slice(word.length + 1))));
-      if (aria ? !mine(aria) : text !== word) continue;
+      const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+      const mine = (l, word) => l === word || (l.indexOf(word + ' ') === 0 && (first ? l.slice(word.length).indexOf(first) !== -1 : inHeader(l.slice(word.length + 1))));
+      // A label naming somebody else ("Add Friend Stranger") disqualifies
+      // the button even when its visible text is just "Add friend".
+      const other = (l, word) => l.indexOf(word + ' ') === 0 && !mine(l, word);
+      if (!words.some(w => labels.some(l => mine(l, w)) && !labels.some(l => other(l, w)))) continue;
       const y = b.getBoundingClientRect().top;
       if (y < low || y >= limit) continue;
       if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
     }
-    if (best) { best.setAttribute('data-lh-fr', kind); return kind; }
+    if (best) { best.setAttribute('data-lh-fr', kind); found.push(kind); }
   }
-  return '';
+  return found.join('+');
 }"""
 
 
@@ -110,7 +119,8 @@ def detail_of(thread_id: str) -> dict:
 
 
 def _look(page) -> str:
-    """"" | "add" | "sent" | "friends" - and marks that button."""
+    """Kinds present, '+'-joined: add | sent | friends | following.
+    Marks each button. "sent" = Cancel request / Request sent shown."""
     try:
         return page.evaluate(_FIND_JS) or ""
     except Exception:
@@ -146,11 +156,16 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             if found:
                 break
             page.wait_for_timeout(500)
-        if found == "sent":
+        kinds = set(found.split("+")) if found else set()
+        if "sent" in kinds:
             return "already", "A friend request was already sent to this person."
-        if found == "friends":
+        if "friends" in kinds and "add" not in kinds:
             return "friends", "You are already friends."
-        if found == "add":
+        if kinds == {"following"}:
+            # Facebook shows Following (no Add friend) once the request
+            # is out — that is a sent request, not an error.
+            return "already", "Friend request sent (Facebook shows Following)."
+        if "add" in kinds:
             page.locator('[data-lh-fr="add"]').first.click(timeout=5000)
         elif not (
             worker._click_first_visible(page, chat_open._MORE_BUTTONS)
@@ -161,7 +176,10 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             return "failed", "The agent did not find the \"Add friend\" button on this profile. Open the profile and check."
         for _ in range(20):
             page.wait_for_timeout(500)
-            if _look(page) == "sent":
+            now = set(_look(page).split("+"))
+            # Cancel / Request sent / Friends confirm it. A NEW Following
+            # (not there before the click) confirms it too.
+            if "sent" in now or "friends" in now or ("following" in now and "following" not in kinds):
                 return "sent", "Friend request sent."
         if worker._check_block(page, ctx) or page_state(page) == "blocked":
             return "blocked", "Facebook blocked the request."

@@ -73,6 +73,11 @@ describe("Leads page", () => {
           comments.push(body);
           return json({ queued: body.items.length, rejected: [] });
         }
+        if (u.endsWith("/comment/eligibility")) {
+          const body = JSON.parse(String(init?.body)) as { items: { threadId: string }[] };
+          return json({ items: body.items.map((i) => ({ threadId: i.threadId, joined: true })) });
+        }
+        if (u.endsWith("/chat/inbox-clients")) return json({ registered: 0 });
         if (u.includes("/health")) return json({ chat: { watching: false, threads: 0 } });
         if (u.includes("/chat/threads")) return json({ threads: [], watching: false });
         if (u.includes("/chat/limits")) return json({ paused: false, until: null, reason: "", queued: 0, newChatsToday: 0, commentsToday: 0 });
@@ -210,6 +215,27 @@ describe("Leads page", () => {
     await waitFor(() => expect(saved().leads[0]!.firstMessage).toBe("Fresh opener for Person 1"));
     expect(saved().threads.filter((t) => t.status === "not-started")).toHaveLength(1);
     expect(batches).toHaveLength(1); // it is never sent by itself
+  });
+
+  it("Auto mode lets the agent decide per client: joined comment way for one, Messenger for the other", async () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(
+        seedState("2020-01-01", [
+          lead(1, { commentUrl: "https://www.facebook.com/groups/1/posts/1/?comment_id=9", sourcePostUrl: "https://www.facebook.com/groups/1/posts/1/" }),
+          lead(2),
+        ]),
+      ),
+    );
+    await renderLeads();
+    await selectAll();
+    expect(await screen.findByRole("button", { name: /Send first message/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Let them message first/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Auto mode/ }));
+    await waitFor(() => expect(comments).toHaveLength(1));
+    await waitFor(() => expect(batches).toHaveLength(1));
+    expect((comments[0]!.items as { profileName: string }[]).map((i) => i.profileName)).toEqual(["Person 1"]);
+    expect((batches[0] as { profileName: string }[]).map((i) => i.profileName)).toEqual(["Person 2"]);
   });
 
   it("Decide later leaves everything Not started and sends nothing", async () => {

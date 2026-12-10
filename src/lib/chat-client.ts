@@ -671,6 +671,13 @@ const jsonPost = (body: unknown): RequestInit => ({
 export const chatRetry = (agentUrl: string, b: { threadId: string; dailyCap: number; newChatCap: number; confirmedResend?: boolean }) =>
   call<{ queued: number }>(agentUrl, "/chat/retry", jsonPost(b), 15000);
 
+/** Queue automatic friend requests for clients added to the Inbox. */
+export const registerInboxClients = (
+  agentUrl: string,
+  accountId: string,
+  items: { threadId: string; accountId: string; profileUrl: string; profileName: string; sourceType: string; sourceText: string }[],
+) => call<{ registered: number }>(agentUrl, "/chat/inbox-clients", jsonPost({ accountId, items }), 15000);
+
 /** Send a friend request to the person of one chat (only on your click). */
 export const friendRequest = (agentUrl: string, b: { threadId: string; profileUrl: string; profileName: string; accountId: string }) =>
   call<{ state: string; detail: string }>(agentUrl, "/chat/friend-request", jsonPost(b), 120000);

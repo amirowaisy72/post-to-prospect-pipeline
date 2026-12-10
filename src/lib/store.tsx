@@ -44,6 +44,8 @@ import {
   commentReject,
   commentLinks,
   commentStartBatch,
+  commentEligibility,
+  registerInboxClients,
   chatHealth,
   chatMessagesPage,
   chatStart,
@@ -127,7 +129,7 @@ interface StoreValue {
    * under the person's comment (they message us first). */
   startChats: (
     threadIds: string[],
-    way: "messenger" | "comment",
+    way: "messenger" | "comment" | "auto",
   ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }>;
   /** Round 3: reach a Problem chat through a comment instead (the group must be Joined). */
   reachViaComment: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -239,6 +241,8 @@ interface StoreValue {
 
 export interface LiveInfo {
   friend?: string;
+  friendStatus?: string;
+  friendDetail?: string;
   channel: "messenger" | "comment";
   linkPending: boolean;
   /** Round 3: '' = fine; otherwise the kind of problem, with a plain sentence. */
@@ -308,6 +312,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(every);
     };
   }, [hydrated, state.leads.length, syncAudit]);
+
+  // Every client in the Inbox gets an automatic friend request queued
+  // by itself (own account's agent, daily cap + gap). No manual click.
+  const registeredInbox = useRef(new Set<string>());
+  useEffect(() => {
+    if (!hydrated) return;
+    const register = () => {
+      const s = stateRef.current;
+      const byAccount = new Map<string, typeof s.threads>();
+      for (const t of s.threads) {
+        if (!t.profileUrl || registeredInbox.current.has(t.id)) continue;
+        const list = byAccount.get(t.accountId) ?? [];
+        list.push(t);
+        byAccount.set(t.accountId, list);
+      }
+      for (const [accountId, threads] of byAccount) {
+        void registerInboxClients(
+          s.settings.agentUrl,
+          accountId,
+          threads.map((t) => ({
+            threadId: t.id, accountId: t.accountId, profileUrl: t.profileUrl,
+            profileName: t.profileName, sourceType: t.sourceType, sourceText: t.sourceText,
+          })),
+        ).then((r) => {
+          if (r.ok) for (const t of threads) registeredInbox.current.add(t.id);
+        });
+      }
+    };
+    register();
+    const every = window.setInterval(register, 30000);
+    return () => window.clearInterval(every);
+  }, [hydrated, state.threads]);
 
   // Leads / chats saved before their source was synced get the exact comment link from the agent.
   const askedLinks = useRef(new Set<string>());
@@ -676,6 +712,53 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         };
         const ids = threadIds.filter((id) => s0.threads.find((t) => t.id === id)?.status === "not-started");
         if (ids.length === 0) return none;
+        if (way === "auto") {
+          // Auto mode: the agent decides per client. Already friends ->
+          // Messenger. A joined group with a comment/post link -> comment
+          // way (they message first). Anything else -> Messenger. A comment
+          // the agent refuses (not joined / no link) falls back to Messenger.
+          const eligItems = ids.flatMap((id) => {
+            const t = s0.threads.find((x) => x.id === id)!;
+            const lead = svc.leadForThread(s0, t);
+            const postUrl = lead?.sourcePostUrl || t.sourceUrl || "";
+            return postUrl ? [{ threadId: id, postUrl }] : [];
+          });
+          const joined = new Map<string, boolean>();
+          if (eligItems.length > 0) {
+            const r = await commentEligibility(s0.settings.agentUrl, eligItems);
+            if (r.ok) for (const i of r.value.items) joined.set(i.threadId, i.joined);
+          }
+          const commentIds: string[] = [];
+          const messengerIds: string[] = [];
+          for (const id of ids) {
+            const t = s0.threads.find((x) => x.id === id)!;
+            const lead = svc.leadForThread(s0, t);
+            const hasTarget = !!(t.commentUrl || lead?.commentUrl || lead?.sourcePostUrl || t.sourceUrl);
+            if (t.friend !== "friends" && hasTarget && joined.get(id) !== false) commentIds.push(id);
+            else messengerIds.push(id);
+          }
+          const total = { queued: 0, rejected: 0, notJoined: 0, noLink: 0, preparing: 0, error: "" };
+          const add = (r: { queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }) => {
+            total.queued += r.queued; total.rejected += r.rejected;
+            total.notJoined += r.notJoined; total.noLink += r.noLink;
+            total.preparing += r.preparing ?? 0;
+            if (r.error && !total.error) total.error = r.error;
+          };
+          if (commentIds.length > 0) {
+            const r = await value.startChats(commentIds, "comment");
+            add(r);
+            const refused = commentIds.filter(
+              (id) => stateRef.current.threads.find((t) => t.id === id)?.status === "not-started",
+            );
+            if (refused.length > 0 && (r.rejected > 0 || r.noLink > 0)) {
+              total.rejected -= Math.min(total.rejected, refused.length);
+              total.notJoined = 0; total.noLink = 0;
+              add(await value.startChats(refused, "messenger"));
+            }
+          }
+          if (messengerIds.length > 0) add(await value.startChats(messengerIds, "messenger"));
+          return { ...total, ...(total.error ? { error: total.error } : {}) };
+        }
         const out = svc.outreachSettings(s0.settings);
         const leadIdsOf = (st: AppState) =>
           ids
@@ -1116,6 +1199,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               comment: t.comment ?? null,
               review: t.review ?? null,
               friend: t.friend ?? "",
+              friendStatus: t.friendStatus ?? "",
+              friendDetail: t.friendDetail ?? "",
             };
           }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
