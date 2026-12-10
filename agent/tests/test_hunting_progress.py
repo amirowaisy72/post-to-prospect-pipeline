@@ -241,8 +241,11 @@ def test_member_scan_matches_are_shortlisted_not_skipped_already_checked(monkeyp
         "match", "Interested in stock market", query)
     db.save_member(
         SRC, "BT3", "https://www.facebook.com/ananyasharma",
-        "Ananya Sharma", "Learning stock market investing as a beginner",
-        "match", "Interested in stock market", query)
+        "Ananya Sharma",
+        "Edit cover photo Share a thought... Ananya Sharma 13 friends "
+        "New Delhi People You May Know Shaitan Singh Followed by 32K",
+        "match", "Hobbies include Reading, Traveling, and Stock Market",
+        query)
 
     def fake_llm(cfg, prompt, *a):
         if '"terms"' in prompt:
@@ -267,6 +270,12 @@ def test_member_scan_matches_are_shortlisted_not_skipped_already_checked(monkeyp
     assert {m["name"] for m in first["matches"]} == {
         "Bullish Eyes", "Ananya Sharma"}
     assert first["progress"]["memberMatches"] == 2
+    ananya = next(m for m in first["matches"] if m["name"] == "Ananya Sharma")
+    assert "Stock Market" in ananya["reason"]
+    assert "Edit cover photo" not in ananya["quote"]
+    assert "People You May Know" not in ananya["quote"]
+    assert "Edit cover photo" not in ananya["reference"]["itemText"]
+    assert "Stock Market" in ananya["reference"]["itemText"]
 
     # Second run would previously reuse the already-checked verdicts;
     # member-scan matches must still be selected, not skipped.

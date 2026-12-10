@@ -32,7 +32,16 @@ import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
+const RAW_PROFILE_TEXT = /Edit cover photo|People You May Know|Share a thought\.\.\.|Followed by [\d.]+K/i;
+const cleanEvidence = (text: string | undefined, reason: string) =>
+  text && RAW_PROFILE_TEXT.test(text) ? reason : text;
+
 export const Route = createFileRoute("/analysis/$runId")({
+  // Working as all links here with ?account=<id> so each account's own
+  // matches list opens even when another account is the active one.
+  validateSearch: (search: Record<string, unknown>): { account?: string | undefined } => ({
+    account: typeof search["account"] === "string" ? search["account"] : undefined,
+  }),
   head: () => ({
     meta: [
       { title: "Analysis — LeadHunter" },
@@ -47,10 +56,14 @@ const PAGE_SIZE = 20;
 
 function AnalysisQueryPage() {
   const { runId } = Route.useParams();
+  const { account: accountParam } = Route.useSearch();
   const { state, saveLeads } = useStore();
   const navigate = useNavigate();
   const agentUrl = state.settings.agentUrl;
-  const accountId = state.activeAccountId;
+  const accountId =
+    accountParam && state.accounts.some((a) => a.id === accountParam)
+      ? accountParam
+      : state.activeAccountId;
   const provider = state.settings.provider;
   const model = state.settings.model;
   const geminiKey = state.settings.geminiApiKey;
@@ -379,7 +392,7 @@ function AnalysisQueryPage() {
                       <div className="flex shrink-0 gap-1.5">
                         {isNew(m) && <Badge variant="success">{tr("New")}</Badge>}
                         {m.category && <Badge variant="info">{m.category}</Badge>}
-                        <Badge variant="outline">{m.role === "poster" ? "Posted" : "Commented"}</Badge>
+                        <Badge variant="outline">{m.role === "poster" ? "Posted" : m.role === "member" ? "Member" : "Commented"}</Badge>
                         <Badge variant="accent" className="tabular">{m.score}%</Badge>
                       </div>
                     </div>
@@ -396,7 +409,7 @@ function AnalysisQueryPage() {
                     <p className="text-sm text-foreground">{m.reason}</p>
                     <div>
                       <p className="text-xs text-muted-foreground">{tr("{name} wrote:", { name: m.name })}</p>
-                      <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{m.quote}”</blockquote>
+                      <blockquote className="border-l-2 border-primary pl-3 text-sm italic text-muted-foreground">“{cleanEvidence(m.quote, m.reason)}”</blockquote>
                     </div>
                     <FbLink url={m.commentUrl || m.reference?.commentUrl} fallbackUrl={m.reference?.postUrl || m.postUrl} label={m.where === "post" ? tr("Open the post") : tr("Open the comment")} />
                     {m.reference && (
@@ -410,7 +423,7 @@ function AnalysisQueryPage() {
                                 {tr("Matched: written by {name}", { name: m.reference.authorName || m.name })}
                                 {m.reference.itemKind ? ` (${m.reference.itemKind})` : ""}
                               </p>
-                              <p className="whitespace-pre-wrap text-foreground">{m.reference.itemText}</p>
+                              <p className="whitespace-pre-wrap text-foreground">{cleanEvidence(m.reference.itemText, m.reason)}</p>
                             </div>
                           )}
                           {m.reference.parentText && (
@@ -418,7 +431,7 @@ function AnalysisQueryPage() {
                               <p className="text-xs font-semibold uppercase tracking-wider">
                                 {tr("In reply to a comment by {name} (context only)", { name: m.reference.parentAuthor || tr("another person") })}
                               </p>
-                              <p className="whitespace-pre-wrap">{m.reference.parentText}</p>
+                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.parentText, m.reason)}</p>
                             </div>
                           )}
                           {m.reference.postText && m.reference.itemKind !== "post" && (
@@ -426,7 +439,7 @@ function AnalysisQueryPage() {
                               <p className="text-xs font-semibold uppercase tracking-wider">
                                 {tr("Post written by {name} (context only)", { name: m.reference.postAuthor || tr("another person") })}
                               </p>
-                              <p className="whitespace-pre-wrap">{m.reference.postText}</p>
+                              <p className="whitespace-pre-wrap">{cleanEvidence(m.reference.postText, m.reason)}</p>
                             </div>
                           )}
                           <FbLink url={m.commentUrl || m.reference.commentUrl} fallbackUrl={m.reference.postUrl || m.postUrl} label={tr("Open the matched comment")} />

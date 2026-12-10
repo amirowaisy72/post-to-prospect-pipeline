@@ -3654,6 +3654,8 @@ class FacebookWorker:
         (ok, detail); an unconfirmed publish says so plainly and is
         never resent by the caller. Never raises."""
         ctx = ctx or {"note": lambda m: None, "should_stop": lambda: False}
+        if not image_path:
+            return False, "poster image required (nothing posted)"
         try:
             box = None
             textbox_selectors = (
@@ -3898,6 +3900,8 @@ class FacebookWorker:
         carries the text). Default audience, never changed here.
         Returns (ok, detail); unconfirmed is never resent."""
         ctx = ctx or {"note": lambda m: None, "should_stop": lambda: False}
+        if not image_path:
+            return False, "poster image required (nothing posted)"
         try:
             gate = self._stable_gate(
                 page, f"{self.base_url}/stories/create", ctx, "stable-story")

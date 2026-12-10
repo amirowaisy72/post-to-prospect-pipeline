@@ -1261,12 +1261,21 @@ def _member_scan_matches(db, account_id, source_ids, criteria):
 
 def _member_match_verdict(p, row):
     where = max(p["items"], key=lambda i: len(i["text"]))
-    quote = own_substring(where["text"]) if where["text"].strip() else (
-        row.get("reason") or "Member scan match")
+    # Evidence is the member-scan reason itself. The person's scraped
+    # profile text (Edit cover photo / People You May Know / followers
+    # lists) is page chrome, never the reason they matched.
+    evidence = (row.get("reason") or "Member scan match").strip()
     v = _build_verdict(
-        p, where, quote, "seeker", "yes", "", "other", True,
+        p, where, evidence, "seeker", "yes", "", "other", True,
         note="Member scan match"
-        + (f": {row['reason']}" if row.get("reason") else ""))
+        + (f": {evidence}" if row.get("reason") else ""))
+    v["reference"] = {
+        **(v.get("reference") or {}),
+        "itemText": evidence,
+        "itemKind": "member scan",
+        "postText": "",
+        "parentText": "",
+    }
     v.update({
         "score": 85,
         "match": True,

@@ -27,6 +27,7 @@ import { isAgentDownError } from "@/lib/agent-error";
 import { fmtDate } from "@/lib/format";
 import { accountName } from "@/lib/leadhunter-service";
 import { listAgentSources, type AgentSource } from "@/lib/sourcing-client";
+import { centralStart } from "@/lib/chat-client";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
@@ -60,15 +61,27 @@ function AnalysisHome() {
   const accountId = state.activeAccountId;
   const agentUrl = state.settings.agentUrl;
   const account = state.accounts.find((a) => a.id === accountId);
-  const accountBlocked = account?.status !== "active";
+  const workingAsAll = !!state.workingAsAll;
+  // Working as all: this page covers EVERY active account, grouped and
+  // labelled per account - never just the last selected account.
+  const scopeAccounts = workingAsAll
+    ? state.accounts.filter((a) => a.status === "active")
+    : state.accounts.filter((a) => a.id === accountId);
+  const scopeIds = scopeAccounts.map((a) => a.id);
+  const scopeKey = scopeIds.join(",");
+  const accountLabel = (id: string) => {
+    const a = state.accounts.find((x) => x.id === id);
+    return a ? `${a.name} · ${a.facebookName}` : accountName(state, id);
+  };
+  const accountBlocked = workingAsAll ? scopeAccounts.length === 0 : account?.status !== "active";
   const provider = state.settings.provider;
   const model = state.settings.model;
   const geminiKey = state.settings.geminiApiKey;
   const ollamaUrl = state.settings.ollamaUrl;
   const modelOk = !!model.trim() && (provider !== "gemini" || !!geminiKey.trim());
 
-  const [sources, setSources] = useState<AgentSource[]>([]);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [sourcesByAccount, setSourcesByAccount] = useState<Record<string, AgentSource[]>>({});
+  const [selectedByAccount, setSelectedByAccount] = useState<Record<string, string[]>>({});
   const [criteria, setCriteria] = useState("");
   const [quantity, setQuantity] = useState(state.settings.leadRules.defaultLeadsCount || 20);
   // Optional: stop (and complete) once this many matches exist - set before the run starts.
@@ -76,7 +89,7 @@ function AnalysisHome() {
   const [recheck, setRecheck] = useState(false);
   const [offline, setOffline] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [runs, setRuns] = useState<AnalysisSummary[]>([]);
+  const [runsByAccount, setRunsByAccount] = useState<Record<string, AnalysisSummary[]>>({});
   const [starting, setStarting] = useState(false);
   const [checkingTraining, setCheckingTraining] = useState(false);
   const [foundTraining, setFoundTraining] = useState<Training | null>(null);
@@ -84,48 +97,68 @@ function AnalysisHome() {
   const [trainingMode, setTrainingMode] = useState(false);
   const [trainingCriteria, setTrainingCriteria] = useState("");
   const [page, setPage] = useState(0);
-  const [counts, setCounts] = useState<Record<string, { people: number; unchecked: number }>>({});
+  const [countsByAccount, setCountsByAccount] = useState<Record<string, Record<string, { people: number; unchecked: number }>>>({});
   const [panelFor, setPanelFor] = useState<{ id: string; name: string } | null>(null);
 
   const leadUrls = state.leads.map((l) => l.profileUrl);
+  const sources = scopeIds.flatMap((id) => sourcesByAccount[id] ?? []);
+  const selected = selectedByAccount[accountId] ?? [];
+  const selectedTotal = scopeIds.reduce((n, id) => n + (selectedByAccount[id]?.length ?? 0), 0);
+  const runs = scopeIds.flatMap((id) => runsByAccount[id] ?? []);
   const liveRun = runs.find((r) => isRunLive(r)) ?? null;
-  const sourceName = useCallback((id: string) => sources.find((s) => s.id === id)?.name ?? "(deleted source)", [sources]);
+  const sourceNameFor = (ownerId: string) => (id: string) =>
+    (sourcesByAccount[ownerId] ?? []).find((s) => s.id === id)?.name ?? "(deleted source)";
 
   const loadRuns = useCallback(async () => {
-    const r = await listAnalyses(agentUrl, accountId);
-    if (r.ok) {
-      setRuns(r.value.runs);
+    const ids = scopeKey ? scopeKey.split(",") : [];
+    const results = await Promise.all(ids.map(async (id) => [id, await listAnalyses(agentUrl, id)] as const));
+    const ok = results.filter(([, r]) => r.ok);
+    if (ok.length > 0) {
+      setRunsByAccount(Object.fromEntries(ok.map(([id, r]) => [id, r.ok ? r.value.runs : []])));
       setOffline(false);
-    } else setOffline(isAgentDownError(r.error));
-  }, [agentUrl, accountId]);
+    } else if (results[0]) setOffline(isAgentDownError(results[0][1].ok ? "" : results[0][1].error));
+  }, [agentUrl, scopeKey]);
 
   useEffect(() => {
     let off = false;
-    setSelected([]);
+    setSelectedByAccount({});
     setLoaded(false);
     void (async () => {
-      const [s] = await Promise.all([listAgentSources(agentUrl, accountId), loadRuns()]);
+      const ids = scopeKey ? scopeKey.split(",") : [];
+      const [rows] = await Promise.all([
+        Promise.all(ids.map(async (id) => [id, await listAgentSources(agentUrl, id)] as const)),
+        loadRuns(),
+      ]);
       if (off) return;
-      setOffline(!s.ok && isAgentDownError(s.error));
-      if (s.ok) {
-        const withPosts = s.value.sources.filter((x) => x.postCount > 0 || (x.peopleCount ?? 0) > 0);
-        setSources(withPosts);
-        setSelected(withPosts.map((x) => x.id));
+      setOffline(rows.length > 0 && rows.every(([, r]) => !r.ok && isAgentDownError(r.error)));
+      const byAccount: Record<string, AgentSource[]> = {};
+      const selectedMap: Record<string, string[]> = {};
+      for (const [id, r] of rows) {
+        if (!r.ok) continue;
+        const withPosts = r.value.sources.filter((x) => x.postCount > 0 || (x.peopleCount ?? 0) > 0);
+        byAccount[id] = withPosts;
+        selectedMap[id] = withPosts.map((x) => x.id);
       }
+      setSourcesByAccount(byAccount);
+      setSelectedByAccount(selectedMap);
       setLoaded(true);
     })();
     return () => {
       off = true;
     };
-  }, [agentUrl, accountId, loadRuns]);
+  }, [agentUrl, scopeKey, loadRuns]);
 
   useEffect(() => {
     let off = false;
-    void uncheckedCounts(agentUrl, accountId).then((u) => !off && u.ok && setCounts(u.value.sources));
+    const ids = scopeKey ? scopeKey.split(",") : [];
+    void Promise.all(ids.map(async (id) => [id, await uncheckedCounts(agentUrl, id)] as const)).then((rows) => {
+      if (off) return;
+      setCountsByAccount(Object.fromEntries(rows.filter(([, u]) => u.ok).map(([id, u]) => [id, u.ok ? u.value.sources : {}])));
+    });
     return () => {
       off = true;
     };
-  }, [agentUrl, accountId, runs.length, liveRun?.id]);
+  }, [agentUrl, scopeKey, runs.length, liveRun?.id]);
 
   useEffect(() => {
     const t = window.setInterval(() => void loadRuns(), liveRun ? 2500 : 8000);
@@ -137,6 +170,24 @@ function AnalysisHome() {
   const doStart = async (training?: Training, rescan = false) => {
     if (liveRun || starting) return;
     setStarting(true);
+    if (workingAsAll) {
+      // One common query on every account's own selected data, all at once.
+      const r = await centralStart(agentUrl, "hunting", {
+        ...settings,
+        accountIds: scopeIds,
+        criteria: criteria.trim(),
+        quantity: Math.max(1, Math.floor(quantity) || 20),
+        ...(Math.floor(Number(stopAtText)) >= 1 ? { stopAt: Math.floor(Number(stopAtText)) } : {}),
+        rescan: rescan || recheck,
+        sourceIdsByAccount: Object.fromEntries(scopeIds.map((id) => [id, selectedByAccount[id] ?? []])),
+        mode: "once", natural: false, continuous: false, rounds: 1,
+        intervalSeconds: 3600, paceSeconds: 2, staggerSeconds: 2, dailyCap: 0,
+      });
+      setStarting(false);
+      if (!r.ok) { toast.error(r.error); return; }
+      void navigate({ to: "/all-accounts" });
+      return;
+    }
     const r = await startAnalysis(agentUrl, {
       ...settings,
       accountId,
@@ -158,6 +209,7 @@ function AnalysisHome() {
   /** Start click: check for saved training first, then train, then start. */
   const handleStartClick = async () => {
     if (liveRun || starting || checkingTraining || trainingMode) return;
+    if (workingAsAll) { void doStart(undefined, false); return; }
     const crit = criteria.trim();
     setTrainingCriteria(crit);
     setCheckingTraining(true);
@@ -180,7 +232,7 @@ function AnalysisHome() {
   const start = handleStartClick;
 
   const canStart =
-    !liveRun && !starting && !checkingTraining && !trainingMode && !accountBlocked && !offline && modelOk && selected.length > 0 && criteria.trim().length >= 5;
+    !liveRun && !starting && !checkingTraining && !trainingMode && !accountBlocked && !offline && modelOk && selectedTotal > 0 && criteria.trim().length >= 5;
 
   const guide = (() => {
     if (offline) return { tone: "bad", text: "The agent is not running. Start run-agent.bat, then refresh the page." };
@@ -188,7 +240,7 @@ function AnalysisHome() {
       return { tone: "info", text: "First scrape posts from a group/page on the Data Sourcing page. Then come back here." };
     if (liveRun) return { tone: "info", text: "An analysis is running. Click it in the list below to see its progress." };
     if (!modelOk) return { tone: "bad", text: "No AI model is set. Pick a model in Configurations, Test it, and Save." };
-    if (selected.length === 0) return { tone: "info", text: "Step 1: on the left, pick the groups/pages whose data you want to check." };
+    if (selectedTotal === 0) return { tone: "info", text: "Step 1: on the left, pick the groups/pages whose data you want to check." };
     if (criteria.trim().length < 5) return { tone: "info", text: "Step 2: on the right, write who you are looking for (in your own words)." };
     return { tone: "ok", text: "Everything is ready. Click Start below. A new query checks people again for this account; tick Recheck below to re-evaluate people already checked for this same query." };
   })();
@@ -201,12 +253,15 @@ function AnalysisHome() {
           ? "border-primary/30 bg-accent/60 text-accent-foreground"
           : "bg-muted/50 text-foreground";
 
-  const groups = groupRuns(runs);
+  const sections = scopeAccounts.map((a) => ({ account: a, groups: groupRuns(runsByAccount[a.id] ?? []) }));
+  const groups = sections.flatMap((x) => x.groups);
   const gPages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
   const gPage = Math.min(page, gPages - 1);
-  const pageGroups = groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE);
-
-  const toggle = (id: string) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const toggle = (ownerId: string, id: string) =>
+    setSelectedByAccount((prev) => {
+      const cur = prev[ownerId] ?? [];
+      return { ...prev, [ownerId]: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] };
+    });
   return (
     <>
       <PageHeader
@@ -225,12 +280,12 @@ function AnalysisHome() {
             <div>
               <CardTitle className="text-base">{tr("1. Which data?")}</CardTitle>
               <CardDescription>
-                {sources.length} {tr("group/page with collected data ·")} {accountName(state, accountId)}
+                {sources.length} {tr("group/page with collected data ·")} {workingAsAll ? tr("Working as all") : accountName(state, accountId)}
               </CardDescription>
             </div>
             {sources.length > 0 && (
-              <Button variant="ghost" size="sm" onClick={() => setSelected(selected.length === sources.length ? [] : sources.map((s) => s.id))} disabled={trainingMode}>
-                {selected.length === sources.length ? "Deselect all" : "Select all"}
+              <Button variant="ghost" size="sm" onClick={() => setSelectedByAccount(selectedTotal === sources.length ? {} : Object.fromEntries(scopeIds.map((id) => [id, (sourcesByAccount[id] ?? []).map((x) => x.id)])))} disabled={trainingMode}>
+                {selectedTotal === sources.length ? "Deselect all" : "Select all"}
               </Button>
             )}
           </CardHeader>
@@ -240,37 +295,34 @@ function AnalysisHome() {
                 <Link to="/data-sourcing" className="font-semibold text-primary">{tr("Data Sourcing")}</Link> {tr("page — scrape posts there.")}
               </EmptyState>
             ) : (
-              sources.map((s) => {
-                const on = selected.includes(s.id);
-                return (
-                  <label key={s.id} className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${on ? "border-primary bg-accent/60" : "hover:bg-muted/50"}`}>
-                    <Checkbox checked={on} onCheckedChange={() => toggle(s.id)} disabled={trainingMode} />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-foreground">{s.name}</p>
-                      <p className="text-xs text-muted-foreground tabular">{s.postCount} {tr("posts scraped")}{(s.peopleCount ?? 0) > 0 ? ` · ${s.peopleCount} ${tr("people read")}` : ""}</p>
-                      {counts[s.id] && (
-                        <div className="mt-1.5 flex flex-wrap gap-1.5">
-                          <Badge variant="outline" className="tabular">{counts[s.id]?.people ?? 0} {tr("unique people")}</Badge>
-                          <Badge variant="success" className="tabular">{(counts[s.id]?.people ?? 0) - (counts[s.id]?.unchecked ?? 0)} {tr("checked")}</Badge>
-                          <Badge variant="warning" className="tabular">{counts[s.id]?.unchecked ?? 0} {tr("new (no analysis yet)")}</Badge>
+              scopeAccounts.map((owner) => (
+                <div key={owner.id} className="space-y-2">
+                  {workingAsAll && <p className="pt-2 text-sm font-bold text-foreground">{accountLabel(owner.id)}</p>}
+                  {(sourcesByAccount[owner.id] ?? []).map((s) => {
+                    const on = (selectedByAccount[owner.id] ?? []).includes(s.id);
+                    const counts = countsByAccount[owner.id] ?? {};
+                    return (
+                      <label key={`${owner.id}:${s.id}`} className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${on ? "border-primary bg-accent/60" : "hover:bg-muted/50"}`}>
+                        <Checkbox checked={on} onCheckedChange={() => toggle(owner.id, s.id)} disabled={trainingMode} />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-semibold text-foreground">{s.name}</p>
+                          <p className="text-xs text-muted-foreground tabular">{s.postCount} {tr("posts scraped")}{(s.peopleCount ?? 0) > 0 ? ` · ${s.peopleCount} ${tr("people read")}` : ""}</p>
+                          {counts[s.id] && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                              <Badge variant="outline" className="tabular">{counts[s.id]?.people ?? 0} {tr("unique people")}</Badge>
+                              <Badge variant="success" className="tabular">{(counts[s.id]?.people ?? 0) - (counts[s.id]?.unchecked ?? 0)} {tr("checked")}</Badge>
+                              <Badge variant="warning" className="tabular">{counts[s.id]?.unchecked ?? 0} {tr("new (no analysis yet)")}</Badge>
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setPanelFor({ id: s.id, name: s.name });
-                      }}
-                    >
-                      {tr("Detail")}
-                    </Button>
-                  </label>
-                );
-              })
+                        <Button type="button" size="sm" variant="outline" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setPanelFor({ id: s.id, name: s.name }); }}>
+                          {tr("Detail")}
+                        </Button>
+                      </label>
+                    );
+                  })}
+                </div>
+              ))
             )}
           </CardContent>
         </Card>
@@ -343,7 +395,7 @@ function AnalysisHome() {
             )}
             <Button className="w-full" size="lg" onClick={() => void start()} disabled={!canStart}>
               {starting || checkingTraining ? <Loader2 className="animate-spin" /> : <Plus />}
-              {checkingTraining ? "Checking training…" : "Start a new analysis"}
+              {checkingTraining ? "Checking training…" : workingAsAll ? tr("Start a new analysis for all accounts") : "Start a new analysis"}
             </Button>
             {trainingMode && <p className="text-xs text-muted-foreground">{tr("Answer the questions in the chat below — the analysis starts once you save the training (or skip it).")}</p>}
             {liveRun && <p className="text-xs text-muted-foreground">{tr("Only one analysis can run at a time. Stop the running one first.")}</p>}
@@ -362,34 +414,43 @@ function AnalysisHome() {
         {loaded && groups.length === 0 ? (
           <EmptyState title={tr("No analyses yet")}>{tr("Start your first query above.")}</EmptyState>
         ) : (
-          <div className="space-y-3">
-            {pageGroups.map((g) => {
-              const newest = g.runs[0];
+          <div className="space-y-6">
+            {sections.map((section) => {
+              const visible = workingAsAll ? section.groups : section.groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE);
+              if (workingAsAll && visible.length === 0) return null;
               return (
-                <Link key={g.key} to="/analysis/$runId" params={{ runId: g.id }} className="block">
-                  <Card className="shadow-card transition-colors hover:bg-muted/40">
-                    <CardContent className="flex flex-wrap items-center gap-3 p-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="line-clamp-2 text-sm font-semibold text-foreground">{g.criteria}</p>
-                        <p className="mt-0.5 text-xs text-muted-foreground">
-                          {g.sourceIds.map(sourceName).join(", ")} · {newest ? fmtDate(newest.createdAt) : ""}
-                        </p>
-                        {g.live && newest && <p className="mt-1 text-xs text-muted-foreground">{newest.progress.message}</p>}
-                      </div>
-                      <Badge variant="outline" className="tabular">
-                        {g.best} {tr("matches")}
-                        {newest ? ` · ${newest.rejectedCount ?? 0} ${tr("rejected by the checks")}` : ""}
-                      </Badge>
-                      {newest && <RunStatusBadge run={newest} />}
-                      <ChevronRight className="size-4 text-muted-foreground" />
-                    </CardContent>
-                  </Card>
-                </Link>
+                <div key={section.account.id} className="space-y-3">
+                  {workingAsAll && <h3 className="text-base font-bold text-foreground">{accountLabel(section.account.id)}</h3>}
+                  {visible.map((g) => {
+                    const newest = g.runs[0];
+                    return (
+                      <Link key={`${section.account.id}:${g.key}`} to="/analysis/$runId" params={{ runId: g.id }} search={{ account: section.account.id }} className="block">
+                        <Card className="shadow-card transition-colors hover:bg-muted/40">
+                          <CardContent className="flex flex-wrap items-center gap-3 p-4">
+                            <div className="min-w-0 flex-1">
+                              <p className="line-clamp-2 text-sm font-semibold text-foreground">{g.criteria}</p>
+                              <p className="mt-0.5 text-xs text-muted-foreground">
+                                {g.sourceIds.map(sourceNameFor(section.account.id)).join(", ")} · {newest ? fmtDate(newest.createdAt) : ""}
+                              </p>
+                              {g.live && newest && <p className="mt-1 text-xs text-muted-foreground">{newest.progress.message}</p>}
+                            </div>
+                            <Badge variant="outline" className="tabular">
+                              {g.best} {tr("matches")}
+                              {newest ? ` · ${newest.rejectedCount ?? 0} ${tr("rejected by the checks")}` : ""}
+                            </Badge>
+                            {newest && <RunStatusBadge run={newest} />}
+                            <ChevronRight className="size-4 text-muted-foreground" />
+                          </CardContent>
+                        </Card>
+                      </Link>
+                    );
+                  })}
+                </div>
               );
             })}
           </div>
         )}
-        {groups.length > PAGE_SIZE && (
+        {!workingAsAll && groups.length > PAGE_SIZE && (
           <div className="mt-4 flex items-center justify-between text-sm text-muted-foreground">
             <span>{tr("Page")} {gPage + 1} / {gPages}</span>
             <div className="flex gap-2">

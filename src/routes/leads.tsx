@@ -49,7 +49,15 @@ function LeadsPage() {
   }, [state.chatDefaults?.topic, state.chatDefaults?.endGoal]);
   const defaultsChanged =
     defTopic.trim() !== (state.chatDefaults?.topic ?? "") || defGoal.trim() !== (state.chatDefaults?.endGoal ?? "");
-  const { leads, accountId } = useActiveAccountData();
+  const { leads: activeLeads, accountId } = useActiveAccountData();
+  // Working as all: the Leads list covers every account (each row is
+  // labelled with its account), not only the active one.
+  const workingAsAll = !!state.workingAsAll;
+  const leads = workingAsAll ? state.leads : activeLeads;
+  const accountLabel = (id: string) => {
+    const a = state.accounts.find((x) => x.id === id);
+    return a ? `${a.name} · ${a.facebookName || a.name}` : id;
+  };
   const [reach, setReach] = useState<string[] | null>(null);
   const plan = useMemo(() => planMoveToInbox(state, accountId), [state, accountId]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
@@ -60,8 +68,20 @@ function LeadsPage() {
   // Leads whose chat already started are hidden from the main list (all
   // their data is kept) and live under "In Inbox".
   const openLeads = useMemo(() => leads.filter((l) => isOpenLead(state, l)), [leads, state]);
-  const inInbox = useMemo(() => inboxLeads(state, accountId), [state, accountId]);
-  const attention = useMemo(() => attentionLeads(state, accountId), [state, accountId]);
+  const inInbox = useMemo(
+    () =>
+      workingAsAll
+        ? state.accounts.flatMap((a) => inboxLeads(state, a.id))
+        : inboxLeads(state, accountId),
+    [state, accountId, workingAsAll],
+  );
+  const attention = useMemo(
+    () =>
+      workingAsAll
+        ? state.accounts.flatMap((a) => attentionLeads(state, a.id))
+        : attentionLeads(state, accountId),
+    [state, accountId, workingAsAll],
+  );
   const pool = tab === "open" ? openLeads : tab === "inbox" ? inInbox : attention;
   const rows = useMemo(() => {
     const term = q.trim().toLowerCase();
@@ -253,6 +273,11 @@ function LeadsPage() {
                         >
                           {l.name} <ExternalLink className="size-3" />
                         </a>
+                        {workingAsAll && (
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {accountLabel(l.accountId)}
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell>
                         <PriorityBadge priority={l.priority} />

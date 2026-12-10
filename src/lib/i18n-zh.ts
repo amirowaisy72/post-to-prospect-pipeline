@@ -1043,4 +1043,6 @@ export const ZH: Record<string, string> = {
   "Each account uses only its own groups/pages below.": "每个账户只使用下方自己的群组/主页。",
   "Start a new analysis for all accounts": "为所有账户开始新的分析",
   "group/page with collected data": "个已收集数据的群组/主页",
+  "View {n} matches": "查看 {n} 个匹配",
+  "The {n} matched people are listed per account in AI Analysis (View matches above). They are not added to Leads automatically — open the list and use Add to Leads for the people you want.": "这 {n} 位匹配的人按账户列在 AI Analysis 中（见上方“查看匹配”）。他们不会自动加入 Leads——打开列表，对你想要的人使用“Add to Leads”。",
 };

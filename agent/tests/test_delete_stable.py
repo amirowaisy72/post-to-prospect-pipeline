@@ -863,7 +863,7 @@ class TestFacebookStable:
     def test_create_post_unconfirmed_is_not_resent(self):
         page = _FakePage()
         page.post_dead = True
-        ok, detail = _worker(page).create_post(page, "Hello garden.", "", CTX)
+        ok, detail = _worker(page).create_post(page, "Hello garden.", "/tmp/card.png", CTX)
         assert not ok and "not confirmed" in detail
         post_clicks = [e for e in page.events
                        if e[0] == "click" and 'aria-label="Post"' in e[1]]
@@ -877,23 +877,23 @@ class TestFacebookStable:
         assert ok and "story published" in detail
         assert page.shared
 
-    def test_create_story_text_only(self):
+    def test_create_story_text_only_is_refused(self):
         page = _FakePage()
         page.url = "https://www.facebook.com/stories/create"
-        ok, _detail = _worker(page).create_story(page, "A calm thought.", "", CTX)
-        assert ok
-        assert page.typed == "A calm thought."
+        ok, detail = _worker(page).create_story(page, "A calm thought.", "", CTX)
+        assert not ok and "poster image required" in detail
+        assert page.typed == ""
 
     def test_checkpoint_gate_pauses_without_clicking(self):
         page = _FakePage()
         ok, detail = _worker(page, session="checkpoint").create_post(
-            page, "Hello.", "", CTX)
+            page, "Hello.", "/tmp/card.png", CTX)
         assert not ok and detail.startswith("checkpoint")
         assert page.events == []
 
     def test_dry_run_stops_before_final_click(self, monkeypatch):
         monkeypatch.setenv("LEADHUNTER_STABLE_DRY_RUN", "1")
         page = _FakePage()
-        ok, detail = _worker(page).create_post(page, "Hello garden.", "", CTX)
+        ok, detail = _worker(page).create_post(page, "Hello garden.", "/tmp/card.png", CTX)
         assert not ok and "dry run" in detail
         assert not page.posted
