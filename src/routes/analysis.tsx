@@ -404,13 +404,42 @@ function AnalysisHome() {
       </div>
 
       <div className="mt-10">
-        <h2 className="text-lg font-bold text-foreground">{tr("My analyses (")}{groups.length})</h2>
-        <p className="mb-3 text-sm text-muted-foreground">{tr("One card per query. Click it to open its full record.")}</p>
+        <h2 className="text-lg font-bold text-foreground">{tr("My analyses (")}{workingAsAll ? Math.min(groups.length, 1) : groups.length})</h2>
+        <p className="mb-3 text-sm text-muted-foreground">{workingAsAll ? tr("One combined record for all accounts. Click it to open every match together.") : tr("One card per query. Click it to open its full record.")}</p>
         {loaded && groups.length === 0 ? (
           <EmptyState title={tr("No analyses yet")}>{tr("Start your first query above.")}</EmptyState>
+        ) : workingAsAll ? (
+          <div className="space-y-3">
+            {(() => {
+              const totalMatches = groups.reduce((n, g) => n + g.best, 0);
+              const totalRejected = groups.reduce((n, g) => n + (g.runs[0]?.rejectedCount ?? 0), 0);
+              const newest = groups.flatMap((g) => g.runs).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+              const liveGroup = groups.find((g) => g.live);
+              const criteria = [...new Set(groups.map((g) => g.criteria))].join(" · ");
+              return (
+                <Link to="/analysis/$runId" params={{ runId: "combined" }} search={{ account: "all" }} className="block">
+                  <Card className="shadow-card transition-colors hover:bg-muted/40">
+                    <CardContent className="flex flex-wrap items-center gap-3 p-4">
+                      <div className="min-w-0 flex-1">
+                        <p className="line-clamp-2 text-sm font-semibold text-foreground">{criteria}</p>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {groups.length} {tr("analyses combined")} · {scopeAccounts.length} {tr("accounts")}{newest ? ` · ${fmtDate(newest.createdAt)}` : ""}
+                        </p>
+                      </div>
+                      <Badge variant="outline" className="tabular">
+                        {totalMatches} {tr("matches")} · {totalRejected} {tr("rejected by the checks")}
+                      </Badge>
+                      {(liveGroup?.runs[0] ?? newest) && <RunStatusBadge run={(liveGroup?.runs[0] ?? newest)!} />}
+                      <ChevronRight className="size-4 text-muted-foreground" />
+                    </CardContent>
+                  </Card>
+                </Link>
+              );
+            })()}
+          </div>
         ) : (
           <div className="space-y-3">
-            {(workingAsAll ? groups : groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE)).map((g) => {
+            {groups.slice(gPage * PAGE_SIZE, gPage * PAGE_SIZE + PAGE_SIZE).map((g) => {
                     const newest = g.runs[0];
                     return (
                       <Link key={`${g.accountId}:${g.key}`} to="/analysis/$runId" params={{ runId: g.id }} search={{ account: g.accountId }} className="block">

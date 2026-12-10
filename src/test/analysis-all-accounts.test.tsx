@@ -88,15 +88,11 @@ describe("AI Analysis page scope",()=>{
   expect(screen.queryByText(/BT1 · Jerrell Corkery/)).not.toBeInTheDocument();
   expect(screen.queryByText(/BT2 · BT2/)).not.toBeInTheDocument();
   expect(screen.queryByText(/BT3 · Ananya Sharma/)).not.toBeInTheDocument();
-  expect(screen.getByText("Query acc-1")).toBeInTheDocument();
-  expect(screen.getByText("Query acc-2")).toBeInTheDocument();
-  expect(screen.getByText("Query acc-3")).toBeInTheDocument();
-  expect(screen.getByText(/1 matches/)).toBeInTheDocument();
-  expect(screen.getByText(/2 matches/)).toBeInTheDocument();
-  const links=screen.getAllByRole("link").map(a=>a.getAttribute("href")??"");
-  expect(links.some(h=>h.includes("/analysis/run-bt1")&&h.includes("account=acc-1"))).toBe(true);
-  expect(links.some(h=>h.includes("/analysis/run-bt2")&&h.includes("account=acc-2"))).toBe(true);
-  expect(links.some(h=>h.includes("/analysis/run-bt3")&&h.includes("account=acc-3"))).toBe(true);
+  expect(screen.getByText(/My analyses \(1\)/)).toBeInTheDocument();
+  expect(screen.getByText(/3 matches/)).toBeInTheDocument();
+  const links=screen.getAllByRole("link").map(a=>a.getAttribute("href")??"").filter(h=>h.startsWith("/analysis/"));
+  expect(links).toHaveLength(1);
+  expect(links[0]).toContain("/analysis/combined");
  });
  it("saved member match shows clean reason, not raw profile scrape text",async()=>{
   window.localStorage.setItem(STORAGE_KEY,JSON.stringify(seedState()));
