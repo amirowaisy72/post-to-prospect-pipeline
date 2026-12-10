@@ -367,6 +367,16 @@ function CentralRunPanel({
                     })}
                   </span>
                 )}
+                {kind === "hunting" && a.runId && (a.matchesFound ?? a.found ?? 0) > 0 && (
+                  <Link
+                    to="/analysis/$runId"
+                    params={{ runId: a.runId }}
+                    search={{ account: a.accountId }}
+                    className="font-semibold text-primary hover:underline"
+                  >
+                    {tr("View {n} matches", { n: a.matchesFound ?? a.found ?? 0 })}
+                  </Link>
+                )}
                 {kind === "members" && (
                   <span className="text-muted-foreground">
                     {a.sourcesChecked ?? 0}/{a.sourcesTotal ?? "?"} {tr("groups scanned")} ·{" "}
@@ -392,6 +402,14 @@ function CentralRunPanel({
             );
           })}
         </ul>
+      )}
+      {kind === "hunting" && huntingProgress.matchesFound > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {tr(
+            "The {n} matched people are listed per account in AI Analysis (View matches above). They are not added to Leads automatically — open the list and use Add to Leads for the people you want.",
+            { n: huntingProgress.matchesFound },
+          )}
+        </p>
       )}
     </div>
   );
