@@ -98,7 +98,7 @@ def test_central_parallel_and_sequential_failure_isolation():
     assert set(calls) == {"A", "B", "C"}
 
 
-def test_central_hunting_queues_accounts_and_uses_own_sources(monkeypatch):
+def test_central_hunting_runs_accounts_simultaneously_on_own_sources(monkeypatch):
     import analysis_engine
     import main
 
@@ -136,10 +136,11 @@ def test_central_hunting_queues_accounts_and_uses_own_sources(monkeypatch):
             "provider": "ollama",
             "model": "test",
             "paceSeconds": 0,
-            "mode": "once",  # natural rotation is covered separately
+            "staggerSeconds": 0,
+            "mode": "once",
         },
     )
     assert response.status_code == 202
     run = wait_done("hunting")
-    assert seen == [("A", ["s-A"]), ("B", ["s-B"])]
+    assert sorted(seen) == [("A", ["s-A"]), ("B", ["s-B"])]
     assert [a["status"] for a in run["accounts"]] == ["done", "done"]

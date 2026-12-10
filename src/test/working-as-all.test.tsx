@@ -83,6 +83,7 @@ const AGENTS_VIEW = {
 };
 
 function fetchMock(opts?: {
+  jobs?: unknown[];
   central?: Record<string, unknown>;
   orchestration?: unknown;
   agents?: unknown;
@@ -93,6 +94,14 @@ function fetchMock(opts?: {
     const path = String(url);
     const method = init?.method ?? "GET";
     if (path.includes("/health")) return jsonResponse({ chat: { watching: true, threads: 0 } });
+    if (path.endsWith("/jobs")) return jsonResponse({ jobs: opts?.jobs ?? [] });
+    if (path.includes("/sources?")) {
+      const accountId = new URL(path, "http://agent").searchParams.get("accountId");
+      const source = accountId === "acc-1"
+        ? { id: "s1", name: "BT1 Stock Group", postCount: 10, peopleCount: 15 }
+        : { id: "s3", name: "BT2 Stock Group", postCount: 8, peopleCount: 9 };
+      return jsonResponse({ sources: [{ ...source, type: "group", url: "https://facebook.com/groups/x", memberCount: 100, status: "joined", accountId, lastScrapedAt: null }] });
+    }
     if (path.includes("/chat/threads")) return jsonResponse({ watching: true, threads: [] });
     if (path.endsWith("/agent/agents")) return jsonResponse(opts?.agents ?? AGENTS_VIEW);
     if (path.endsWith("/agent/orchestration") && method === "GET") {
@@ -202,6 +211,10 @@ describe("Working as all dashboard", () => {
     expect(await screen.findByText(/9 sourced people · 0 AI checked · 9 new/)).toBeInTheDocument();
     expect(screen.getByLabelText("Posts per source")).toBeInTheDocument();
     expect(screen.getByLabelText("Who are you looking for?")).toBeInTheDocument();
+    expect(await screen.findByText("1. Which data?")).toBeInTheDocument();
+    expect(await screen.findByText("BT1 Stock Group")).toBeInTheDocument();
+    expect(await screen.findByText("BT2 Stock Group")).toBeInTheDocument();
+    expect(screen.getByText("Recheck people already checked for this query")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Data sourcing" }));
     expect(await screen.findByLabelText("Category / topic")).toBeInTheDocument();
     expect(screen.getByLabelText("Country (optional)")).toBeInTheDocument();
@@ -234,12 +247,12 @@ describe("Working as all dashboard", () => {
     });
     fireEvent.click(within(scanDialog).getByRole("button", { name: "Start reading members" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Start hunting for all accounts" })).not.toBeDisabled(),
+      expect(screen.getByRole("button", { name: "Start a new analysis for all accounts" })).not.toBeDisabled(),
     );
     fireEvent.change(screen.getByLabelText("Who are you looking for?"), {
       target: { value: "people learning stock market" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Start hunting for all accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start a new analysis for all accounts" }));
 
     await waitFor(() => {
       const centralCalls = fetch.mock.calls.filter(([url]) =>
@@ -257,17 +270,16 @@ describe("Working as all dashboard", () => {
       }
       const bodies = centralCalls.map(([, init]) =>
         JSON.parse(String((init as RequestInit).body)));
-      for (const body of bodies.slice(0, 3)) {
+      for (const body of bodies) {
         expect(body.mode).toBe("once");
         expect(body.natural).toBe(false);
         expect(body.continuous).toBe(false);
         expect(body.rounds).toBe(1);
         expect(body.dailyCap).toBe(0);
       }
-      expect(bodies[3].mode).toBe("natural");
-      expect(bodies[3].natural).toBe(true);
-      expect(bodies[3].continuous).toBe(true);
-      expect(bodies[3].dailyCap).toBe(6);
+      expect(bodies[3].criteria).toBe("people learning stock market");
+      expect(bodies[3].sourceIdsByAccount).toEqual({ "acc-1": ["s1"], "acc-2": ["s3"] });
+      expect(bodies[3].rescan).toBe(false);
       expect(bodies[0].keyword).toBe("stock market Pakistan");
       expect(bodies[0].type).toBe("group");
       expect(bodies[0].maxNew).toBe(5);
@@ -597,5 +609,42 @@ describe("Working as all dashboard", () => {
     expect(screen.getByText(/Done today/)).toBeInTheDocument();
     expect(screen.getByText(/Not yet today/)).toBeInTheDocument();
     expect(screen.getAllByText("Not reported yet").length).toBeGreaterThan(0);
+  });
+  it("Data Sourcing strip matches All accounts central scraping figures, not single-job 0", async () => {
+    const seed = seedState();
+    seed.accounts.push({
+      id: "acc-3", name: "BT3", facebookName: "Ananya Sharma",
+      status: "active", createdAt: "2026-12-09T00:00:00.000Z",
+      facebookCreatedAt: null,
+    });
+    seed.workingAsAll = true;
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
+    const run = {
+      id: "run-scraping", kind: "scraping", running: true, live: true,
+      startedAt: "2026-12-10T13:44:00+05:00", finishedAt: null,
+      progress: { sourcesChecked: 19, sourcesTotal: 29, postsScraped: 2 },
+      accounts: [
+        { accountId: "acc-1", status: "running", detail: "", sourcesChecked: 8, sourcesTotal: 10, postsScraped: 1 },
+        { accountId: "acc-2", status: "done", detail: "", sourcesChecked: 3, sourcesTotal: 3, postsScraped: 1 },
+        { accountId: "acc-3", status: "running", detail: "", sourcesChecked: 8, sourcesTotal: 16, postsScraped: 0 },
+      ],
+    };
+    vi.stubGlobal("fetch", fetchMock({
+      central: { scraping: run },
+      jobs: [{
+        id: "job-1", kind: "scrape", sourceId: "s1", postId: null,
+        status: "running", postsProcessed: 0, newPosts: 0,
+        startedAt: null, finishedAt: null, error: null, message: null,
+        accountId: "acc-3",
+      }],
+    }));
+    await renderAt("/data-sourcing");
+
+    const strip = await screen.findByTestId("central-top-progress");
+    expect(strip).toHaveTextContent("19/29 sources checked · 2 posts scraped");
+    expect(strip).toHaveTextContent("BT1 · Jerrell Corkery: 8/10 sources checked · 1 posts scraped");
+    expect(strip).toHaveTextContent("BT2 · Second Person: 3/3 sources checked · 1 posts scraped");
+    expect(strip).toHaveTextContent("BT3 · Ananya Sharma: 8/16 sources checked · 0 posts scraped");
+    expect(screen.queryByText("0 posts", { exact: true })).not.toBeInTheDocument();
   });
 });

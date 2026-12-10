@@ -136,7 +136,7 @@ def test_central_members_starter_plainly_fails_no_group_account(monkeypatch):
 
     monkeypatch.setattr(main, "_require_hub", lambda: None)
     monkeypatch.setattr(main, "_central_unavailable", lambda account_id: "")
-    monkeypatch.setattr(main, "_central_parallel", lambda ids: set(ids))
+    monkeypatch.setattr(main, "_central_parallel", lambda ids, kind="": set(ids))
     monkeypatch.setattr(central, "start", fake_central_start)
 
     run = main._central_start("members", {

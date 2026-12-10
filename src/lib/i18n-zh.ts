@@ -3,6 +3,7 @@
  * (see i18n.tsx). A key missing here simply shows in English.
  */
 export const ZH: Record<string, string> = {
+  "for": "为",
   "(from Configurations).": "（来自“配置”）。",
   ") · Replies (": "）· 回复（",
   "+ : lead": "+ ：线索",
@@ -1038,4 +1039,8 @@ export const ZH: Record<string, string> = {
   "Join groups / follow pages and profiles (and save in records)": "加入群组 / 关注主页和个人资料（并保存到记录）",
   "Let the agent find them, or add your own group/page/profile.": "让代理查找，或添加你自己的群组/主页/个人资料。",
   "Profiles": "个人资料",
+  "Pick data, write who you're looking for, and the AI will read every post, comment, and reply to find them. The same common query starts for every account at the same time, on each account's own selected data.": "选择数据，写下你要找的人，AI 会阅读每篇帖子、评论和回复来找到他们。同一个共同查询会同时在每个账户上启动，并使用各账户自己选择的数据。",
+  "Each account uses only its own groups/pages below.": "每个账户只使用下方自己的群组/主页。",
+  "Start a new analysis for all accounts": "为所有账户开始新的分析",
+  "group/page with collected data": "个已收集数据的群组/主页",
 };

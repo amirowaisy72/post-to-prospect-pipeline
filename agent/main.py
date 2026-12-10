@@ -4106,12 +4106,15 @@ def _central_account_ids(body: dict) -> list[str]:
     return [account_id] if account_id else []
 
 
-def _central_parallel(ids: list[str]) -> set[str]:
+def _central_parallel(ids: list[str], kind: str = "") -> set[str]:
     """Every mapped account starts its own duty concurrently.
 
     Hub and sidecars are separate processes/profiles; duplicate
     sources remain prevented by the shared source claim, and starts
-    are still staggered for safety pacing."""
+    are still staggered for safety pacing. AI Analysis needs no
+    browser, so its common query starts on every account at once."""
+    if kind == "hunting":
+        return set(ids)
     if not _agents.multi_agent_active():
         return set()
     return set(ids) & set(_agents.mapped_accounts())
@@ -4946,7 +4949,7 @@ def _central_start(kind: str, body: dict):
 
             run = central.start(
                 kind, ids, starter, waiter=_wait_job,
-                parallel_ids=_central_parallel(ids),
+                parallel_ids=_central_parallel(ids, kind),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
                 pauser=_central_pauser(kind),
@@ -4984,7 +4987,7 @@ def _central_start(kind: str, body: dict):
 
             run = central.start(
                 kind, ids, starter, waiter=_wait_sync,
-                parallel_ids=_central_parallel(ids),
+                parallel_ids=_central_parallel(ids, kind),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
                 pauser=_central_pauser(kind),
@@ -5021,7 +5024,7 @@ def _central_start(kind: str, body: dict):
 
             run = central.start(
                 kind, ids, starter, waiter=_wait_members,
-                parallel_ids=_central_parallel(ids),
+                parallel_ids=_central_parallel(ids, kind),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
                 pauser=_central_pauser(kind),
@@ -5054,30 +5057,26 @@ def _central_start(kind: str, body: dict):
                         (account_id,),
                     ).fetchall()
                 source_ids = [r["id"] for r in rows]
+                selected_by_account = body.get("sourceIdsByAccount")
+                if isinstance(selected_by_account, dict):
+                    selected = selected_by_account.get(account_id)
+                    if isinstance(selected, list):
+                        wanted = {str(x) for x in selected}
+                        source_ids = [x for x in source_ids if x in wanted]
                 if not source_ids:
                     return 400, {
-                        "detail": "No scraped posts yet for this account "
-                                  "— scrape first."
+                        "detail": "No selected scraped data for this account "
+                                  "— select its groups/pages or scrape first."
                     }
-                # Reuse a live analysis for this account instead of
-                # duplicating it; otherwise wait for any analysis
-                # already running in this hub (sequential per
-                # account, pause/stop aware via central status).
-                while _analysis._ACTIVE:
-                    live = [rid for rid in list(_analysis._ACTIVE)
-                            if (_analysis.run_view(db, rid) or {})
-                            .get("accountId") == account_id]
-                    if live:
-                        return 202, {"reused": True, "id": live[0],
-                                     "detail": "Already hunting — reusing "
-                                               "the running analysis."}
-                    if central.is_stopped("hunting"):
-                        return 409, {"detail": "Stopped."}
-                    central.note(
-                        "hunting", account_id, status="waiting",
-                        detail="Waiting for the current analysis to finish.",
-                        phase="waiting for current analysis")
-                    time.sleep(2.0)
+                # Reuse only this account's live analysis. Other
+                # accounts run the same common query simultaneously
+                # on their own selected data.
+                live = [rid for rid, st in list(_analysis._ACTIVE.items())
+                        if st.get("accountId") == account_id]
+                if live:
+                    return 202, {"reused": True, "id": live[0],
+                                 "detail": "Already hunting — reusing "
+                                           "this account's running analysis."}
                 training = _analysis.get_training(db, account_id, criteria)
                 params = {
                     "provider": body.get("provider") or "ollama",
@@ -5154,7 +5153,7 @@ def _central_start(kind: str, body: dict):
 
             run = central.start(
                 kind, ids, starter, waiter=waiter,
-                parallel_ids=_central_parallel(ids),
+                parallel_ids=_central_parallel(ids, kind),
                 preflight=_central_preflight,
                 stopper=_central_stopper(kind),
                 pauser=_central_pauser(kind),
