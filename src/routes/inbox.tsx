@@ -26,7 +26,7 @@ import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
 import { FbLink } from "@/components/fb-link";
-import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, friendRequest, shotUrl } from "@/lib/chat-client";
+import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, shotUrl } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -127,7 +127,6 @@ function InboxPage() {
     sendOwnMessage,
     deleteChatThread,
     refreshChatLive,
-    markFriend,
     loadOlderMessages,
     sendChatWatch,
     stopAllChatting,
@@ -310,12 +309,14 @@ function InboxPage() {
   const notStartedIds = sortedAll.filter((x) => inView(x, "not-started")).map((x) => x.id);
   const channelOf = (th: ChatThread): "messenger" | "comment" | null =>
     th.status === "not-started" ? null : (liveInfo[th.id]?.channel ?? th.channel ?? "messenger");
-  const bulkWay = async (way: "messenger" | "comment") => {
+  const bulkWay = async (way: "messenger" | "comment" | "auto") => {
     if (notStartedIds.length === 0) return;
     const ok = window.confirm(
       way === "messenger"
         ? t("Send the first message to {n} Not started chat(s)?", { n: notStartedIds.length })
-        : t("Let {n} Not started chat(s) message you first (a comment is posted under theirs)?", { n: notStartedIds.length }),
+        : way === "auto"
+          ? t("Auto mode for {n} Not started chat(s)? The agent decides the way for each client.", { n: notStartedIds.length })
+          : t("Let {n} Not started chat(s) message you first (a comment is posted under theirs)?", { n: notStartedIds.length }),
     );
     if (!ok) return;
     const r = await startChats(notStartedIds, way);
@@ -333,6 +334,30 @@ function InboxPage() {
   const selected = sortedAll.find((x) => x.id === selectedId) ?? null;
   const selLive = selected ? liveInfo[selected.id] : undefined;
   const selLead = selected ? leadForThread(state, selected) : undefined;
+  // Automatic friend request position (queued by itself on Inbox add).
+  // Comment-first approach position, always visible in list + chat.
+  const commentStatusOf = (th: ChatThread): { label: string; variant: "info" | "success" | "danger" | "warning" } | null => {
+    const c = liveInfo[th.id]?.comment;
+    const channel = liveInfo[th.id]?.channel ?? th.channel;
+    if (!c && channel !== "comment") return null;
+    switch (c?.state) {
+      case "posted": case "followed-up": case "replied": case "no-response": case "they-messaged":
+        return { label: t("Comment: sent"), variant: "success" };
+      case "failed":
+        return { label: t("Comment: failed"), variant: "danger" };
+      case "review":
+        return { label: t("Comment: waiting approval"), variant: "warning" };
+      default:
+        return { label: t("Comment: sending"), variant: "info" };
+    }
+  };
+  const friendStatusOf = (th: ChatThread) => {
+    const live = liveInfo[th.id];
+    if (live?.friendStatus) return live.friendDetail || live.friendStatus;
+    if (th.friend === "friends") return t("Already friends");
+    if (th.friend === "sent") return t("Friend request sent");
+    return t("Friend request: queued");
+  };
   const selCommentUrl = selected?.commentUrl || selLead?.commentUrl || "";
   const selPostUrl = selLead?.sourcePostUrl || selected?.sourceUrl || "";
   // The comment flow needs the group to be Joined: ask the agent when a Not started chat is open.
@@ -397,23 +422,6 @@ function InboxPage() {
     setProblemBusy("");
     if (!r.ok) toast.error(r.error);
     else toast.success(t("Chat saved. The agent sends the message now."));
-  };
-  const addFriend = async () => {
-    if (!selected) return;
-    setProblemBusy("friend");
-    const r = await friendRequest(state.settings.agentUrl, {
-      threadId: selected.id,
-      profileUrl: selected.profileUrl,
-      profileName: selected.profileName,
-      accountId: selected.accountId,
-    });
-    setProblemBusy("");
-    if (!r.ok) toast.error(r.error);
-    else if (r.value.state === "failed") toast.error(tAgent(r.value.detail));
-    else {
-      markFriend(selected.id, r.value.state === "friends" ? "friends" : "sent");
-      toast.success(tAgent(r.value.detail));
-    }
   };
   const cancelHelp = async () => {
     setProblemBusy("cancel");
@@ -751,6 +759,9 @@ function InboxPage() {
               <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void bulkWay("comment")}>
                 {t("Let them message first")}
               </Button>
+              <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void bulkWay("auto")}>
+                {t("Auto mode")}
+              </Button>
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -823,8 +834,14 @@ function InboxPage() {
                             )}
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
+                            <Badge variant="outline" className="gap-1" title={t("Sent automatically — no click needed")}>
+                              <UserPlus className="size-3" />
+                              {t(friendStatusOf(th))}
+                            </Badge>
                             {needsApproval(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
-                            {liveInfo[th.id]?.comment?.postedText && <Badge variant="success">{t("Comment posted")}</Badge>}
+                            {commentStatusOf(th) && (
+                              <Badge variant={commentStatusOf(th)!.variant}>{commentStatusOf(th)!.label}</Badge>
+                            )}
                             {th.status !== "active" && (
                               <Badge variant={statusVariant(th.status)}>{doneLabel(th)}</Badge>
                             )}
@@ -904,24 +921,15 @@ function InboxPage() {
                     </span>
                   </div>
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="shrink-0"
-                  disabled={!agentOnline || !!problemBusy || !!selLive?.friend || !!selected.friend}
-                  onClick={() => void addFriend()}
-                >
-                  <UserPlus />
-                  <span className="hidden sm:inline">
-                    {(selLive?.friend || selected.friend) === "friends"
-                      ? t("Already friends")
-                      : (selLive?.friend || selected.friend) === "sent"
-                        ? t("Friend request sent")
-                        : problemBusy === "friend"
-                          ? t("Sending…")
-                          : t("Send Friend Request")}
-                  </span>
-                </Button>
+                {commentStatusOf(selected) && (
+                  <Badge variant={commentStatusOf(selected)!.variant} className="hidden shrink-0 sm:inline-flex">
+                    {commentStatusOf(selected)!.label}
+                  </Badge>
+                )}
+                <Badge variant="outline" className="shrink-0 gap-1" title={t("Sent automatically — no click needed")}>
+                  <UserPlus className="size-3" />
+                  <span>{t(friendStatusOf(selected))}</span>
+                </Badge>
                 <Button
                   variant="ghost"
                   size="icon"
@@ -1092,6 +1100,9 @@ function InboxPage() {
                           {t("Let them message first")}
                         </Button>
                       </span>
+                      <Button size="sm" variant="outline" onClick={() => void startChats([selected.id], "auto")}>
+                        {t("Auto mode")}
+                      </Button>
                     </div>
                     {joinedMap[selected.id] === false && (
                       <p className="text-xs text-warning">{t("Comment way disabled: this group is not Joined. Inbox (Messenger) only.")}</p>
@@ -1115,6 +1126,17 @@ function InboxPage() {
                       </Button>
                       <FbLink url={selLive.comment.commentUrl} fallbackUrl={selLive.comment.postUrl} stop={false} />
                     </div>
+                  </div>
+                )}
+                {(selLive?.comment?.state === "queued" || (!selLive?.comment && selected.channel === "comment" && selected.status === "active")) && (
+                  <div className="mx-auto max-w-xl rounded-xl border border-dashed p-3 text-sm" role="status">
+                    <p className="font-semibold">{t("Comment is being sent — the agent posts it under their comment/post shortly.")}</p>
+                  </div>
+                )}
+                {selLive?.comment && ["posted", "followed-up", "replied", "no-response", "they-messaged"].includes(selLive.comment.state) && (
+                  <div className="mx-auto max-w-xl rounded-xl border border-success/40 bg-success/10 p-3 text-sm" role="status">
+                    <p className="font-semibold">{t("Comment sent — waiting for them to message you.")}</p>
+                    {selLive.comment.postedText && <p className="mt-1 whitespace-pre-wrap break-words">{selLive.comment.postedText}</p>}
                   </div>
                 )}
                 {selLive?.comment?.state === "approved" && (

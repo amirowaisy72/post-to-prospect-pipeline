@@ -52,7 +52,10 @@ export function AppSidebar() {
   const badgeLeads = state.workingAsAll ? state.leads : leads;
   const newLeads = badgeLeads.filter((l) => isOpenLead(state, l)).length;
   const badgeThreads = state.workingAsAll ? state.threads : threads;
-  const activeChats = badgeThreads.filter((t) => t.status === "active").length;
+  // Actual Inbox count, exactly like the "All" count inside Inbox:
+  // every chat (active, not started, completed), all accounts when
+  // Working as all, only the selected account otherwise.
+  const inboxChats = badgeThreads.length;
 
   return (
     <Sidebar collapsible="icon">
@@ -85,8 +88,8 @@ export function AppSidebar() {
                   {item.url === "/leads" && newLeads > 0 && (
                     <SidebarMenuBadge>{newLeads}</SidebarMenuBadge>
                   )}
-                  {item.url === "/inbox" && activeChats > 0 && (
-                    <SidebarMenuBadge>{activeChats}</SidebarMenuBadge>
+                  {item.url === "/inbox" && inboxChats > 0 && (
+                    <SidebarMenuBadge>{inboxChats}</SidebarMenuBadge>
                   )}
                 </SidebarMenuItem>
               ))}

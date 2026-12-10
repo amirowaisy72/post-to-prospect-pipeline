@@ -2090,9 +2090,16 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         # watcher builds its own ctx without one, so it stays silent.
         "stage": lambda s, d="": set_send_stage(message_id, s, d),
     }
-    set_send_stage(message_id, "checking session")
+    set_send_stage(message_id, "checking session", "opening Messenger")
+    # Open Messenger itself for the session check (the known/direct
+    # thread when we have it), never just the account browser/profile:
+    # a first message must visibly land in Messenger, and open_chat
+    # then reuses this page instead of navigating from scratch.
+    _known = payload.get("knownUrl") or (db.get_chat_thread(thread_id) or {}).get("messenger_thread_url") or ""
+    _uid = chat_open.profile_id_from_url(profile_url)
+    _messenger_target = _known or (f"{chat_open.BASE}/messages/t/{_uid}" if _uid else f"{chat_open.BASE}/messages/")
     try:
-        state = worker.verify_session(page, ctx, target_url=profile_url)
+        state = worker.verify_session(page, ctx, target_url=_messenger_target)
     except Exception as exc:  # noqa: BLE001
         result["detail"] = f"session check failed: {exc}"
         set_send_stage(message_id, "failed", result["detail"])
@@ -2111,7 +2118,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
                 "login" if state == "logged_out" else "checkpoint", result["detail"]
             )
         return result
-    set_send_stage(message_id, "opening chat")
+    set_send_stage(message_id, "opening chat", "opening Messenger chat")
     # A retry must never duplicate: if an earlier try already put this text
     # into a chat, find it first (Messenger list / Message Requests).
     if payload.get("attempt") or payload.get("checkSent"):
@@ -2140,6 +2147,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
             record_problem(thread_id, page, result["detail"], message_id)
         return result
     result["threadUrl"] = thread_url
+    ctx["chat_open_verified"] = True  # send must not re-navigate/re-read this chat
     if not thread_url.startswith("compose:"):
         db.set_chat_thread(thread_id, messenger_thread_url=thread_url)
     try:

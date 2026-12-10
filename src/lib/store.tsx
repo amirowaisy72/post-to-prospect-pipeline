@@ -44,6 +44,8 @@ import {
   commentReject,
   commentLinks,
   commentStartBatch,
+  commentEligibility,
+  registerInboxClients,
   chatHealth,
   chatMessagesPage,
   chatStart,
@@ -114,8 +116,10 @@ interface StoreValue {
   runAnalysis: (postIds: string[]) => svc.AnalysisResult;
   saveLeads: (leads: Lead[], postCount: number) => void;
   setLeadStatus: (leadId: string, status: LeadStatus) => void;
-  /** Move leads (all open ones, or the given ones) to the Inbox as "Not started" chats.
-   * NOTHING is sent. Pick a way afterwards with startChats(). */
+  /** Move leads (all open ones, or the given ones) to the Inbox. The
+   * auto sequence then runs by itself: friend request first (status at
+   * the top of the chat), the agent decides Messenger vs comment, and
+   * the first message/comment is sent with no approval wait. */
   moveLeadsToInbox: (leadIds?: string[]) => {
     moved: number;
     threadIds: string[];
@@ -127,7 +131,8 @@ interface StoreValue {
    * under the person's comment (they message us first). */
   startChats: (
     threadIds: string[],
-    way: "messenger" | "comment",
+    way: "messenger" | "comment" | "auto",
+    options?: { noApproval?: boolean },
   ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }>;
   /** Round 3: reach a Problem chat through a comment instead (the group must be Joined). */
   reachViaComment: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -239,6 +244,8 @@ interface StoreValue {
 
 export interface LiveInfo {
   friend?: string;
+  friendStatus?: string;
+  friendDetail?: string;
   channel: "messenger" | "comment";
   linkPending: boolean;
   /** Round 3: '' = fine; otherwise the kind of problem, with a plain sentence. */
@@ -308,6 +315,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(every);
     };
   }, [hydrated, state.leads.length, syncAudit]);
+
+  // Every client in the Inbox gets an automatic friend request queued
+  // by itself (own account's agent, daily cap + gap). No manual click.
+  const registeredInbox = useRef(new Set<string>());
+  useEffect(() => {
+    if (!hydrated) return;
+    const register = () => {
+      const s = stateRef.current;
+      const byAccount = new Map<string, typeof s.threads>();
+      for (const t of s.threads) {
+        if (!t.profileUrl || registeredInbox.current.has(t.id)) continue;
+        const list = byAccount.get(t.accountId) ?? [];
+        list.push(t);
+        byAccount.set(t.accountId, list);
+      }
+      for (const [accountId, threads] of byAccount) {
+        void registerInboxClients(
+          s.settings.agentUrl,
+          accountId,
+          threads.map((t) => ({
+            threadId: t.id, accountId: t.accountId, profileUrl: t.profileUrl,
+            profileName: t.profileName, sourceType: t.sourceType, sourceText: t.sourceText,
+          })),
+        ).then((r) => {
+          if (r.ok) for (const t of threads) registeredInbox.current.add(t.id);
+        });
+      }
+    };
+    register();
+    const every = window.setInterval(register, 30000);
+    return () => window.clearInterval(every);
+  }, [hydrated, state.threads]);
 
   // Leads / chats saved before their source was synced get the exact comment link from the agent.
   const askedLinks = useRef(new Set<string>());
@@ -664,7 +703,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setState(made.state);
         return { moved: made.threadIds.length, threadIds: made.threadIds, alreadyInInbox: plan.alreadyInInbox, badLink: plan.badLink };
       },
-      startChats: async (threadIds, way) => {
+      startChats: async (threadIds, way, options) => {
         const s0 = stateRef.current;
         const none = { queued: 0, rejected: 0, notJoined: 0, noLink: 0 };
         if (s0.accounts.length === 0) return { ...none, error: "Create an account first." };
@@ -676,6 +715,53 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         };
         const ids = threadIds.filter((id) => s0.threads.find((t) => t.id === id)?.status === "not-started");
         if (ids.length === 0) return none;
+        if (way === "auto") {
+          // Auto mode: the agent decides per client. Already friends ->
+          // Messenger. A joined group with a comment/post link -> comment
+          // way (they message first). Anything else -> Messenger. A comment
+          // the agent refuses (not joined / no link) falls back to Messenger.
+          const eligItems = ids.flatMap((id) => {
+            const t = s0.threads.find((x) => x.id === id)!;
+            const lead = svc.leadForThread(s0, t);
+            const postUrl = lead?.sourcePostUrl || t.sourceUrl || "";
+            return postUrl ? [{ threadId: id, postUrl }] : [];
+          });
+          const joined = new Map<string, boolean>();
+          if (eligItems.length > 0) {
+            const r = await commentEligibility(s0.settings.agentUrl, eligItems);
+            if (r.ok) for (const i of r.value.items) joined.set(i.threadId, i.joined);
+          }
+          const commentIds: string[] = [];
+          const messengerIds: string[] = [];
+          for (const id of ids) {
+            const t = s0.threads.find((x) => x.id === id)!;
+            const lead = svc.leadForThread(s0, t);
+            const hasTarget = !!(t.commentUrl || lead?.commentUrl || lead?.sourcePostUrl || t.sourceUrl);
+            if (t.friend !== "friends" && hasTarget && joined.get(id) !== false) commentIds.push(id);
+            else messengerIds.push(id);
+          }
+          const total = { queued: 0, rejected: 0, notJoined: 0, noLink: 0, preparing: 0, error: "" };
+          const add = (r: { queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }) => {
+            total.queued += r.queued; total.rejected += r.rejected;
+            total.notJoined += r.notJoined; total.noLink += r.noLink;
+            total.preparing += r.preparing ?? 0;
+            if (r.error && !total.error) total.error = r.error;
+          };
+          if (commentIds.length > 0) {
+            const r = await value.startChats(commentIds, "comment", { noApproval: true });
+            add(r);
+            const refused = commentIds.filter(
+              (id) => stateRef.current.threads.find((t) => t.id === id)?.status === "not-started",
+            );
+            if (refused.length > 0 && (r.rejected > 0 || r.noLink > 0)) {
+              total.rejected -= Math.min(total.rejected, refused.length);
+              total.notJoined = 0; total.noLink = 0;
+              add(await value.startChats(refused, "messenger"));
+            }
+          }
+          if (messengerIds.length > 0) add(await value.startChats(messengerIds, "messenger"));
+          return { ...total, ...(total.error ? { error: total.error } : {}) };
+        }
         const out = svc.outreachSettings(s0.settings);
         const leadIdsOf = (st: AppState) =>
           ids
@@ -785,7 +871,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         if (items.length === 0) return { ...none, noLink };
         const r = await commentStartBatch(s0.settings.agentUrl, items, {
-          review: out.commentReview,
+          // Auto sequence: the agent decides and sends — never wait for approval.
+          review: options?.noApproval ? false : out.commentReview,
           commentCap: out.commentCap,
         });
         if (!r.ok) return { ...none, noLink, error: r.error };
@@ -1116,6 +1203,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               comment: t.comment ?? null,
               review: t.review ?? null,
               friend: t.friend ?? "",
+              friendStatus: t.friendStatus ?? "",
+              friendDetail: t.friendDetail ?? "",
             };
           }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
@@ -1377,6 +1466,84 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // Google Sheet leads with a chat: read what happened, then write it into the sheet.
   const live = useRef({ value, liveInfo });
   live.current = { value, liveInfo };
+
+  // Auto sequence for every lead that lands in the Inbox — no waiting
+  // for a choice and no approval step:
+  //   1. friend request queued by itself (status shows at the top),
+  //   2. the agent itself decides Messenger vs comment per client,
+  //   3. the first message/comment is decided and sent by the agent.
+  // Wrong-lead (auto-audit) chats and a stopped chat switch are the
+  // only holds. A failed attempt (agent down, message still being
+  // prepared, daily cap) is retried when the lead's message becomes
+  // ready, otherwise once a minute — never in a tight loop.
+  const autoSeqBusy = useRef(false);
+  const autoSeqTried = useRef(new Map<string, { at: number; sig: string }>());
+  const autoApproved = useRef(new Set<string>());
+  useEffect(() => {
+    if (!hydrated) return;
+    const run = async () => {
+      if (autoSeqBusy.current || chatStoppedRef.current) return;
+      autoSeqBusy.current = true;
+      try {
+        const s = stateRef.current;
+        // A first comment drafted earlier must not sit waiting for
+        // approval: approve it by itself so the agent posts it.
+        for (const [id, info] of Object.entries(live.current.liveInfo)) {
+          if (info.comment?.state !== "review" || autoApproved.current.has(id)) continue;
+          const th = s.threads.find((t) => t.id === id);
+          if (!th || th.audit?.reason) continue;
+          autoApproved.current.add(id);
+          await commentApprove(s.settings.agentUrl, id);
+        }
+        const now = Date.now();
+        const ids = s.threads
+          .filter((t) => t.status === "not-started" && !t.audit?.reason)
+          // Opener still being written: wait for it (the effect reruns
+          // when it is ready) instead of racing the writer.
+          .filter((t) => svc.leadForThread(s, t)?.firstMessageState !== "pending")
+          // A manual New chat keeps its press-Send flow; the auto
+          // sequence is for leads moved into the Inbox.
+          .filter((t) => svc.leadForThread(s, t)?.reason !== "Added by you")
+          .filter((t) => {
+            const lead = svc.leadForThread(s, t);
+            const sig = `${lead?.firstMessageState ?? ""}:${lead?.firstMessageVersion ?? ""}:${t.hold ?? ""}`;
+            const tried = autoSeqTried.current.get(t.id);
+            if (tried && tried.sig === sig && now - tried.at < 60000) return false;
+            autoSeqTried.current.set(t.id, { at: now, sig });
+            return true;
+          })
+          .map((t) => t.id);
+        if (ids.length === 0) return;
+        // 1) Friend request first, per own account.
+        const byAccount = new Map<string, typeof s.threads>();
+        for (const id of ids) {
+          const t = s.threads.find((x) => x.id === id)!;
+          if (!t.profileUrl) continue;
+          const list = byAccount.get(t.accountId) ?? [];
+          list.push(t);
+          byAccount.set(t.accountId, list);
+        }
+        for (const [accountId, threads] of byAccount) {
+          const r = await registerInboxClients(
+            s.settings.agentUrl,
+            accountId,
+            threads.map((t) => ({
+              threadId: t.id, accountId: t.accountId, profileUrl: t.profileUrl,
+              profileName: t.profileName, sourceType: t.sourceType, sourceText: t.sourceText,
+            })),
+          );
+          if (r.ok) for (const t of threads) registeredInbox.current.add(t.id);
+        }
+        // 2+3) Agent decides Messenger vs comment and sends, no approval.
+        await live.current.value.startChats(ids, "auto");
+      } finally {
+        autoSeqBusy.current = false;
+      }
+    };
+    void run();
+    const every = window.setInterval(() => void run(), 15000);
+    return () => window.clearInterval(every);
+  }, [hydrated, state.threads, state.leads, chatStopped, liveInfo]);
   const sheetBusy = useRef(false);
   const hasSheetChats = state.threads.length > 0 && state.leads.some((l) => !!l.sheet);
   useEffect(() => {

@@ -55,9 +55,11 @@ const json = (body: unknown, status = 200) =>
 describe("Leads page", () => {
   const batches: unknown[] = [];
   const comments: { items: unknown[]; review: boolean; commentCap: number }[] = [];
+  const order: string[] = [];
   beforeEach(() => {
     batches.length = 0;
     comments.length = 0;
+    order.length = 0;
     window.localStorage.clear();
     vi.stubGlobal(
       "fetch",
@@ -65,14 +67,21 @@ describe("Leads page", () => {
         const u = String(url);
         if (u.endsWith("/chat/start-batch")) {
           const body = JSON.parse(String(init?.body)) as { items: unknown[] };
+          order.push("messenger");
           batches.push(body.items);
           return json({ queued: body.items.length, rejected: [] });
         }
         if (u.endsWith("/comment/start-batch")) {
           const body = JSON.parse(String(init?.body)) as { items: unknown[]; review: boolean; commentCap: number };
+          order.push("comment");
           comments.push(body);
           return json({ queued: body.items.length, rejected: [] });
         }
+        if (u.endsWith("/comment/eligibility")) {
+          const body = JSON.parse(String(init?.body)) as { items: { threadId: string }[] };
+          return json({ items: body.items.map((i) => ({ threadId: i.threadId, joined: true })) });
+        }
+        if (u.endsWith("/chat/inbox-clients")) { order.push("friend"); return json({ registered: 0 }); }
         if (u.includes("/health")) return json({ chat: { watching: false, threads: 0 } });
         if (u.includes("/chat/threads")) return json({ threads: [], watching: false });
         if (u.includes("/chat/limits")) return json({ paused: false, until: null, reason: "", queued: 0, newChatsToday: 0, commentsToday: 0 });
@@ -86,22 +95,19 @@ describe("Leads page", () => {
   const selectAll = async () => fireEvent.click(await screen.findByRole("button", { name: /Select All To Initiate Chat/ }));
   const saved = () => JSON.parse(window.localStorage.getItem(STORAGE_KEY)!) as AppState;
 
-  it("Select All moves the leads to the Inbox as Not started and sends NOTHING until a way is chosen", async () => {
+  it("Select All auto sequence: friend request first, agent decides Messenger, sends with no choice or approval wait", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();
     const btn = await screen.findByRole("button", { name: /Select All To Initiate Chat/ });
     expect(btn).toHaveTextContent("(2)");
     fireEvent.click(btn);
-    // the two ways are offered
-    expect(await screen.findByRole("button", { name: /Send first message/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Let them message first/ })).toBeInTheDocument();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(batches).toHaveLength(0);
-    expect(comments).toHaveLength(0);
+    await waitFor(() => expect(batches).toHaveLength(1));
+    expect(order.indexOf("friend")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("friend")).toBeLessThan(order.indexOf("messenger"));
+    expect(screen.queryByRole("button", { name: /Decide later/ })).not.toBeInTheDocument();
     const st = saved();
     expect(st.threads).toHaveLength(2);
-    expect(st.threads.every((t) => t.status === "not-started")).toBe(true);
-    expect(st.chatMessages).toHaveLength(0); // no message exists yet
+    expect(st.threads.every((t) => t.status === "active" && t.channel === "messenger")).toBe(true);
     // both leads left the main list
     await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/, hidden: true })).toBeInTheDocument());
     expect(screen.getByRole("tab", { name: /^Leads \(0\)/, hidden: true })).toBeInTheDocument();
@@ -124,22 +130,18 @@ describe("Leads page", () => {
     expect(btn).toHaveTextContent("(2)");
     expect(btn).not.toBeDisabled();
     fireEvent.click(btn);
-    expect(await screen.findByRole("button", { name: /Send first message/ })).toBeInTheDocument();
-    await waitFor(() => expect(saved().threads).toHaveLength(2));
-    expect(saved().threads.every((t) => t.accountId === "acc-3" && t.status === "not-started")).toBe(true);
-    await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/, hidden: true })).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /Send first message/ }));
     await waitFor(() => expect(batches).toHaveLength(1));
+    expect(saved().threads.every((t) => t.accountId === "acc-3" && t.status === "active")).toBe(true);
+    await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/, hidden: true })).toBeInTheDocument());
     const items = batches[0] as { accountId: string }[];
     expect(items).toHaveLength(2);
     expect(items.every((i) => i.accountId === "acc-3")).toBe(true);
   });
 
-  it("Send first message hands the openers to the agent in one batch with the caps", async () => {
+  it("auto Messenger hands the openers to the agent in one batch with the caps", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Send first message/ }));
     await waitFor(() => expect(batches).toHaveLength(1));
     const items = batches[0] as { firstMessage: string; dailyCap: number; newChatCap: number }[];
     expect(items).toHaveLength(2);
@@ -150,7 +152,7 @@ describe("Leads page", () => {
     expect(saved().chatMessages.every((m) => m.delivery === "pending-messenger")).toBe(true);
   });
 
-  it("Let them message first queues comment drafts (review mode ON by default), no DM", async () => {
+  it("auto comment sends with NO approval wait even when review mode is ON, no DM", async () => {
     window.localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify(
@@ -162,10 +164,9 @@ describe("Leads page", () => {
     );
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Let them message first/ }));
     await waitFor(() => expect(comments).toHaveLength(1));
     expect(batches).toHaveLength(0);
-    expect(comments[0]!.review).toBe(true);
+    expect(comments[0]!.review).toBe(false);
     expect(comments[0]!.commentCap).toBe(15);
     const items = comments[0]!.items as { commentUrl: string; postUrl: string }[];
     expect(items.some((i) => i.commentUrl.includes("comment_id=9"))).toBe(true);
@@ -173,7 +174,7 @@ describe("Leads page", () => {
     expect(saved().chatMessages).toHaveLength(0);
   });
 
-  it("an old message is written again first and NOT sent; hand-edited and current ones go", async () => {
+  it("an old message is written again first, then auto-sent; hand-edited and current ones go at once", async () => {
     const asked: string[] = [];
     const base = globalThis.fetch as unknown as (u: string, i?: RequestInit) => Promise<Response>;
     vi.stubGlobal(
@@ -199,7 +200,6 @@ describe("Leads page", () => {
     );
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Send first message/ }));
     await waitFor(() => expect(batches).toHaveLength(1));
     const items = batches[0] as { firstMessage: string; profileName: string; origin: string }[];
     const byName = Object.fromEntries(items.map((i) => [i.profileName, i]));
@@ -208,19 +208,37 @@ describe("Leads page", () => {
     expect(byName["Person 3"]).toMatchObject({ firstMessage: "Hi Person 3, I can help. What do you need?", origin: "ai" });
     await waitFor(() => expect(asked).toEqual(["Person 1"])); // only the stale one is written again
     await waitFor(() => expect(saved().leads[0]!.firstMessage).toBe("Fresh opener for Person 1"));
-    expect(saved().threads.filter((t) => t.status === "not-started")).toHaveLength(1);
-    expect(batches).toHaveLength(1); // it is never sent by itself
+    // No waiting: once the fresh opener is ready the auto sequence sends it too.
+    await waitFor(() => expect(batches).toHaveLength(2));
+    expect((batches[1] as { profileName: string }[]).map((i) => i.profileName)).toEqual(["Person 1"]);
+    await waitFor(() => expect(saved().threads.every((t) => t.status === "active")).toBe(true));
   });
 
-  it("Decide later leaves everything Not started and sends nothing", async () => {
+  it("auto sequence lets the agent decide per client with no click: joined comment way for one, Messenger for the other", async () => {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(
+        seedState("2020-01-01", [
+          lead(1, { commentUrl: "https://www.facebook.com/groups/1/posts/1/?comment_id=9", sourcePostUrl: "https://www.facebook.com/groups/1/posts/1/" }),
+          lead(2),
+        ]),
+      ),
+    );
+    await renderLeads();
+    await selectAll();
+    await waitFor(() => expect(comments).toHaveLength(1));
+    expect(comments[0]!.review).toBe(false);
+    await waitFor(() => expect(batches).toHaveLength(1));
+    expect((comments[0]!.items as { profileName: string }[]).map((i) => i.profileName)).toEqual(["Person 1"]);
+    expect((batches[0] as { profileName: string }[]).map((i) => i.profileName)).toEqual(["Person 2"]);
+  });
+
+  it("there is no Decide later wait: the sequence starts by itself", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Decide later/ }));
-    await new Promise((r) => setTimeout(r, 50));
-    expect(batches).toHaveLength(0);
-    expect(comments).toHaveLength(0);
-    expect(saved().threads.every((t) => t.status === "not-started")).toBe(true);
+    expect(screen.queryByRole("button", { name: /Decide later/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(saved().threads.every((t) => t.status === "active")).toBe(true));
   });
 
   it("a brand-new account (daily limit 0) sends nothing and the chats stay Not started", async () => {
@@ -228,7 +246,6 @@ describe("Leads page", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState(today)));
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Send first message/ }));
     await new Promise((r) => setTimeout(r, 80));
     expect(batches).toHaveLength(0);
     expect(saved().threads.every((t) => t.status === "not-started")).toBe(true);
@@ -246,7 +263,6 @@ describe("Leads page", () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();
     await selectAll();
-    fireEvent.click(await screen.findByRole("button", { name: /Decide later/ }));
     await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/ })).toBeInTheDocument());
     fireEvent.mouseDown(screen.getByRole("tab", { name: /In Inbox/ }));
     fireEvent.click(screen.getByRole("tab", { name: /In Inbox/ }));

@@ -17,7 +17,7 @@ import db  # noqa: E402
 import selfheal  # noqa: E402
 import main  # noqa: E402  (repoints db; the fixture re-inits a temp db)
 
-THREAD_URL = "https://www.facebook.com/messages/t/111"
+THREAD_URL = "https://www.facebook.com/messages/t/111111"
 
 
 class FakeWorker:
@@ -247,3 +247,41 @@ def test_queue_loop_retries_empty_page_then_succeeds(monkeypatch):
     main._start_queue_loop()
     assert calls["n"] == 2 and calls["relaunch"] == 1
     assert db.get_chat_thread("t1")["status"] == "active"
+
+
+def test_first_message_opens_messenger_itself_not_just_profile(monkeypatch):
+    _open_ok(monkeypatch, THREAD_URL)
+    seen = {}
+
+    class W(FakeWorker):
+        def verify_session(self, page, ctx, target_url=None):
+            seen["target"] = target_url
+            return "ok"
+
+    res = chat.start_chat(
+        W(), object(),
+        _payload(profileUrl="https://www.facebook.com/profile.php?id=111111"),
+        note=lambda m: None)
+    assert res["ok"] is True
+    assert seen["target"] == "https://www.facebook.com/messages/t/111111"
+
+
+def test_messenger_navigation_timeout_is_status_and_retryable(monkeypatch):
+    detail = "Messenger navigation timed out - page did not load"
+    assert selfheal.classify_failure(detail) == selfheal.EMPTY_PAGE
+    step = selfheal.next_step(detail, 1)
+    assert step["action"] == "retry" and step.get("relaunch")
+
+    def timed_out(*a, **k):
+        assert k.get("timeout") == 150
+        raise TimeoutError(detail)
+
+    monkeypatch.setattr(main.BROWSER, "run_with_page", timed_out)
+    chat.enqueue_starts([_payload()])
+    main._chat_start_busy = True
+    main._run_chat_start(_payload())
+    row = db.get_chat_thread("t1")
+    assert row["status"] == "failed" and "timed out" in row["last_error"]
+    assert db.list_chat_messages("t1")[0]["delivery"] == "failed"
+    assert chat.get_send_stage("m1")["stage"] == "failed"
+    assert main._chat_start_busy is False

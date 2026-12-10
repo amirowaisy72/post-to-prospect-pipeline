@@ -286,6 +286,7 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/chat/draft/discard"),
     ("POST", "/chat/forget"),
     ("POST", "/chat/friend-request"),
+    ("POST", "/chat/inbox-clients"),
     ("GET", "/chat/friend-settings"),
     ("POST", "/chat/friend-settings"),
     ("GET", "/chat/limits"),
@@ -1323,14 +1324,27 @@ def _run_chat_start(payload):
             finally:
                 help_requests.set_current_payload(None)
 
+        # Bounded: a stuck navigation must surface as a timeout
+        # status and retry (self-healing), never sit at
+        # "Sending to Messenger" forever. The retry checks whether
+        # the text already went out before typing anything again.
         BROWSER.run_with_page(
-            account, False, _start, fresh=True, priority=PRIORITY_CHAT
+            account, False, _start, fresh=True, priority=PRIORITY_CHAT,
+            timeout=150,
         )
     except Exception as exc:  # noqa: BLE001 - start failure, not a crash
-        chat.set_send_stage(message_id, "failed", str(exc))
+        detail = str(exc)
+        if isinstance(exc, TimeoutError):
+            detail = "Messenger navigation timed out - page did not load"
+        chat.set_send_stage(message_id, "failed", detail)
         try:
+            if message_id:
+                db.save_chat_message(
+                    message_id, payload.get("threadId") or "", "agent",
+                    payload.get("firstMessage") or "", "failed",
+                )
             db.set_chat_thread(
-                payload.get("threadId"), status="failed", last_error=str(exc)
+                payload.get("threadId"), status="failed", last_error=detail
             )
         except Exception:
             pass
@@ -3362,8 +3376,16 @@ def _ensure_friend_thread():
     def _run(acct, fn):
         return BROWSER.run_with_page(_browser_account(acct), False, fn, priority=PRIORITY_BACKGROUND)
 
+    def _served():
+        if _agents.is_sidecar():
+            return {_agents.own_account_id()}
+        if _agents.multi_agent_active():
+            return {_agents.hub_account_id()}
+        return None
+
     _friend_thread = threading.Thread(
-        target=friend_auto.run_loop, args=(_run, chat.stopped_by_owner, agent_log), daemon=True
+        target=friend_auto.run_loop, args=(_run, chat.stopped_by_owner, agent_log),
+        kwargs={"served": _served}, daemon=True
     )
     _friend_thread.start()
 
@@ -3465,6 +3487,22 @@ def chat_messages_endpoint(threadId: str = "", before: str = "", limit: int = 40
     }
 
 
+@app.post("/chat/inbox-clients")
+async def chat_inbox_clients(request: Request):
+    """Clients added to the Inbox: queue each one's automatic friend
+    request (own account's agent sends it, daily cap + gap apply)."""
+    body = await request.json()
+    items = body.get("items") if isinstance(body, dict) else []
+    acct = str(body.get("accountId") or "") if isinstance(body, dict) else ""
+    clean = []
+    for it in items if isinstance(items, list) else []:
+        if isinstance(it, dict):
+            clean.append({**it, "accountId": str(it.get("accountId") or acct)})
+    registered = friend_auto.register_inbox_clients(clean)
+    _ensure_friend_thread()
+    return {"registered": registered}
+
+
 @app.post("/chat/friend-request")
 async def chat_friend_request(request: Request):
     """The owner pressed "Send Friend Request" in one chat. Body: {threadId}."""
@@ -3546,6 +3584,8 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "linkPending": bool(row.get("link_pending")),
                 "comment": _comment_view(actions.get(row["id"])),
                 "friend": friend_request.status_of(row["id"]),
+                "friendStatus": friend_auto.status_for(row)["state"],
+                "friendDetail": friend_auto.status_for(row)["detail"],
                 "events": [
                     {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
                      "resolved": e["id"] in resolved,

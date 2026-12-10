@@ -51,6 +51,62 @@ def pause(hours: float) -> None:
     db.set_setting("friendAuto.pauseUntil", (_now() + timedelta(hours=hours)).isoformat())
 
 
+def register_inbox_clients(items: list[dict]) -> int:
+    """Every client added to the Inbox is queued for an automatic friend
+    request by itself — no manual click. Idempotent: re-registering the
+    same chat never resets its status or sends twice."""
+    n = 0
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        tid = str(it.get("threadId") or it.get("thread_id") or "").strip()
+        profile = str(it.get("profileUrl") or it.get("profile_url") or "").strip()
+        if not tid or not profile:
+            continue
+        if not db.get_chat_thread(tid):
+            db.upsert_chat_thread(
+                tid,
+                str(it.get("accountId") or it.get("account_id") or ""),
+                profile,
+                str(it.get("profileName") or it.get("profile_name") or ""),
+                str(it.get("sourceType") or it.get("source_type") or "comment"),
+                str(it.get("sourceText") or it.get("source_text") or ""),
+                status="not-started",
+            )
+        db.set_setting(f"friendAuto.inbox:{tid}", "1")
+        n += 1
+    return n
+
+
+def _inbox_clients() -> list[dict]:
+    """Inbox clients waiting for their automatic friend request, oldest first."""
+    return [r for r in db.list_chat_threads()
+            if r.get("profile_url") and db.get_setting(f"friendAuto.inbox:{r['id']}", "")]
+
+
+def status_for(row: dict) -> dict:
+    """Short friend-request position for one Inbox chat."""
+    tid = row["id"]
+    known = friend_request.status_of(tid)
+    if known:
+        label = {"sent": "Friend request sent", "friends": "Already friends",
+                 "blocked": "Friend request blocked", "unavailable": "Friend request unavailable"}.get(known, known)
+        return {"state": known, "detail": label}
+    if db.get_setting(f"friendAuto.trying:{tid}", ""):
+        return {"state": "trying", "detail": "Friend request: trying"}
+    if db.get_setting(f"friendAuto.tried:{tid}", ""):
+        return {"state": "failed", "detail": "Friend request: failed"}
+    if not enabled("send"):
+        return {"state": "off", "detail": "Friend request: auto off"}
+    if paused():
+        return {"state": "waiting", "detail": "Friend request: waiting"}
+    if friend_request.sent_today(row.get("account_id") or "") >= friend_request.DAILY_CAP:
+        return {"state": "capped", "detail": "Friend request: daily limit, queued"}
+    if _person_handled_elsewhere(row):
+        return {"state": "waiting", "detail": "Friend request: handled by another account"}
+    return {"state": "queued", "detail": "Friend request: queued"}
+
+
 def _contacted() -> list[dict]:
     """Chats where we really reached the person (a message or a comment), newest first."""
     commented = {a["thread_id"] for a in db.list_comment_actions() if a.get("commented_at")}
@@ -82,7 +138,7 @@ def _eligible(row: dict) -> bool:
     return friend_request.sent_today(row.get("account_id") or "") < friend_request.DAILY_CAP
 
 
-def next_to_send() -> dict | None:
+def next_to_send(served: set[str] | None = None) -> dict | None:
     # Hunted clients first: their friend request must go before outreach.
     try:
         import outreach_orchestrator
@@ -91,9 +147,11 @@ def next_to_send() -> dict | None:
     except Exception:  # noqa: BLE001 - legacy contacted flow must keep working
         hunted = []
     seen = set()
-    for row in [*hunted, *_contacted()]:
+    for row in [*hunted, *_inbox_clients(), *_contacted()]:
         if row["id"] in seen:
             continue
+        if served is not None and (row.get("account_id") or "") not in served:
+            continue  # another account's agent owns this request
         seen.add(row["id"])
         if _eligible(row):
             return row
@@ -109,8 +167,12 @@ def send_one(worker, page, row: dict, note=None) -> str:
     if friend_request.sent_today(acct) >= friend_request.DAILY_CAP:
         return "capped"  # not tried: tomorrow it may go
     db.set_setting(f"friendAuto.tried:{tid}", "1")  # first: a crash must not repeat it
+    db.set_setting(f"friendAuto.trying:{tid}", "1")
     ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
-    state, detail = friend_request.press_add_friend(worker, page, row["profile_url"], ctx)
+    try:
+        state, detail = friend_request.press_add_friend(worker, page, row["profile_url"], ctx)
+    finally:
+        db.set_setting(f"friendAuto.trying:{tid}", "")
     friend_request.record(tid, acct, state, detail)
     try:
         import outreach_orchestrator
@@ -240,34 +302,38 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
     return accepted
 
 
-def accounts() -> list[str]:
-    accts = {r.get("account_id") or "" for r in _contacted()}
+def accounts(served: set[str] | None = None) -> list[str]:
+    accts = {r.get("account_id") or "" for r in [*_contacted(), *_inbox_clients()]}
     try:
         import outreach_orchestrator
 
         accts |= {r.get("account_id") or "" for r in outreach_orchestrator.pending_friend_clients()}
     except Exception:  # noqa: BLE001
         pass
+    if served is not None:
+        accts &= served
     return sorted(accts)
 
 
-def run_loop(run_on_account, stopped, note, wait=time.sleep) -> None:
-    """Forever. run_on_account(account_id, fn(page)) uses the single browser queue."""
+def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> None:
+    """Forever. run_on_account(account_id, fn(page)) uses the single browser queue.
+    served() -> set of account ids this process owns (None = all, single agent)."""
     from facebook import FacebookWorker
 
-    wait(90)
+    wait(15)
     next_send = next_accept = 0.0
     while True:
         try:
             if not stopped() and not paused():
-                row = next_to_send() if enabled("send") else None
+                own = served() if served else None
+                row = next_to_send(served=own) if enabled("send") else None
                 if row and time.monotonic() >= next_send:
                     run_on_account(row.get("account_id") or "",
                                    lambda page, row=row: send_one(FacebookWorker(), page, row, note))
                     next_send = time.monotonic() + random.uniform(*SEND_GAP)
-                if enabled("accept") and time.monotonic() >= next_accept and accounts():
+                if enabled("accept") and time.monotonic() >= next_accept and accounts(served=own):
                     next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS
-                    for acct in accounts():
+                    for acct in accounts(served=own):
                         run_on_account(acct, lambda page, acct=acct: accept_pass(FacebookWorker(), page, acct, note))
         except Exception as exc:  # noqa: BLE001
             note(f"automatic friend requests failed: {exc}")

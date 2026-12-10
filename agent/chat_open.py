@@ -541,6 +541,8 @@ def open_chat(worker, page, profile_url, ctx, strict=False, known_url="", truste
         loose = None
         buttons = []  # what each "Message button" way found
         for how, url in plan_attempts(known_url, uid, profile_url):
+            if time.time() - t0 > 75:
+                return None, "Messenger navigation timed out - page did not load"
             if _should_stop(ctx):
                 return None, "stopped"
             tried.append(how)
