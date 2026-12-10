@@ -4019,32 +4019,35 @@ def agents_reconcile_endpoint():
 
 @app.post("/agent/agents/{account_id}/restart")
 def agents_restart_endpoint(account_id: str):
-    """Restart one sidecar (stop, then start it again). The hub
-    itself cannot be restarted this way — restarting the hub
-    process would drop the HTTP call."""
+    """Restart one account. Sidecars stop and start again; the hub
+    process itself stays up (restarting it would drop this call)
+    but its stable pause/error is cleared so the button works."""
     not_hub = _require_hub()
     if not_hub is not None:
         return not_hub
-    if (account_id or "").strip() == _agents.hub_account_id():
-        return JSONResponse(
-            status_code=400,
-            content={"detail": "The hub itself cannot be restarted from here — restart run-agent.bat."},
-        )
+    account_id = (account_id or "").strip()
+    stable_mode.clear_pause(account_id)
+    if account_id == _agents.hub_account_id():
+        view = _agents.agents_view()
+        return next((a for a in view.get("agents", [])
+                     if a.get("accountId") == account_id), view)
     return _agents.restart(account_id)
 
 
 @app.post("/agent/agents/{account_id}/stop")
 def agents_stop_endpoint(account_id: str):
-    """Stop one sidecar. It stays 'stopped' until Start all agents
-    (or a restart) brings it back."""
+    """Stop one account. Sidecars stay 'stopped' until Start all
+    agents (or a restart) brings them back; the hub process stays
+    up but its stable pause/error is cleared."""
     not_hub = _require_hub()
     if not_hub is not None:
         return not_hub
-    if (account_id or "").strip() == _agents.hub_account_id():
-        return JSONResponse(
-            status_code=400,
-            content={"detail": "The hub itself cannot be stopped from here."},
-        )
+    account_id = (account_id or "").strip()
+    stable_mode.clear_pause(account_id)
+    if account_id == _agents.hub_account_id():
+        view = _agents.agents_view()
+        return next((a for a in view.get("agents", [])
+                     if a.get("accountId") == account_id), view)
     return _agents.stop(account_id)
 
 

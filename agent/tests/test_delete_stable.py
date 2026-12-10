@@ -629,7 +629,7 @@ class TestStableLoop:
         assert _count("stable_actions", "state='unconfirmed'") == 1
         assert stable_mode.get_config("A")["state"] == "paused"
 
-    def test_generic_failures_pause_after_three(self):
+    def test_generic_failures_retry_after_three_no_day_pause(self):
         _enable_due()
         cfg = stable_mode.get_config("A")
         cfg["fails"] = 2
@@ -639,8 +639,10 @@ class TestStableLoop:
             "A", "post", lambda acc, fn: fn(object()), now=NOW,
             generate=lambda *a, **k: ("", "down"), fetch=lambda t: [],
             worker_factory=lambda: worker)
-        assert out == "paused"
-        assert stable_mode.get_config("A")["state"] == "paused"
+        assert out == "failed"
+        cfg = stable_mode.get_config("A")
+        assert cfg["state"] == "waiting"
+        assert cfg["pausedUntil"] is None
 
 
 class TestStableEndpoints:

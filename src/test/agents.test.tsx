@@ -123,6 +123,12 @@ const agentUpFetch = (agentsView: Record<string, unknown> = {}) =>
     if (String(url).endsWith("/agent/agents/acc-2/stop")) {
       return jsonResponse({ ...AGENTS_VIEW.agents[1], status: "stopped" });
     }
+    if (String(url).endsWith("/agent/agents/acc-1/restart")) {
+      return jsonResponse({ ...AGENTS_VIEW.agents[0], status: "running" });
+    }
+    if (String(url).endsWith("/agent/agents/acc-1/stop")) {
+      return jsonResponse({ ...AGENTS_VIEW.agents[0], status: "running" });
+    }
     return jsonResponse({}, 404);
   });
 
@@ -149,9 +155,9 @@ describe("Agents page", () => {
     expect(await screen.findByText(/8001/)).toBeInTheDocument();
     expect(await screen.findByText(/8002/)).toBeInTheDocument();
     expect(await screen.findByText("scraping posts")).toBeInTheDocument();
-    // Hub row has no Restart/Stop; the sidecar row has both.
-    expect((await screen.findAllByRole("button", { name: "Restart" })).length).toBe(1);
-    expect((await screen.findAllByRole("button", { name: "Stop" })).length).toBe(1);
+    // Every account row has Restart/Stop, hub included.
+    expect((await screen.findAllByRole("button", { name: "Restart" })).length).toBe(2);
+    expect((await screen.findAllByRole("button", { name: "Stop" })).length).toBe(2);
   });
 
   it("says plainly when only one account is linked", async () => {
@@ -174,7 +180,7 @@ describe("Agents page", () => {
     const fetchMock = agentUpFetch();
     vi.stubGlobal("fetch", fetchMock);
     await renderAt("/agents");
-    fireEvent.click(await screen.findByRole("button", { name: /^Restart/ }));
+    fireEvent.click((await screen.findAllByRole("button", { name: /^Restart/ }))[1]!);
 
     await waitFor(() => {
       const restart = fetchMock.mock.calls.find(([url]) =>
@@ -185,6 +191,18 @@ describe("Agents page", () => {
       expect(init?.method).toBe("POST");
     });
     expect(await screen.findByText(/Restarting Second/)).toBeInTheDocument();
+  });
+
+  it("hub row Restart and Stop buttons work", async () => {
+    const fetchMock = agentUpFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    await renderAt("/agents");
+    fireEvent.click((await screen.findAllByRole("button", { name: /^Restart/ }))[0]!);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) =>
+      String(url).endsWith("/agent/agents/acc-1/restart"))).toBe(true));
+    fireEvent.click((await screen.findAllByRole("button", { name: /^Stop/ }))[0]!);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) =>
+      String(url).endsWith("/agent/agents/acc-1/stop"))).toBe(true));
   });
 
   it("starts all agents via reconcile", async () => {

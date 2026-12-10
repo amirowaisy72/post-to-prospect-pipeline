@@ -500,19 +500,11 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
             flag = "manualPost" if kind == "post" else "manualStory"
             cfg[field] = _iso(parsed) if parsed else None
             cfg[flag] = parsed is not None
-        if any(parsed is not None for parsed in manual.values()):
-            # Manual schedule overrides a legacy day pause / error:
-            # Next due must become the new manual time and execute.
-            cfg["pausedUntil"] = None
-            cfg["fails"] = 0
-            _set_last_error(cfg, "", now)
-        elif not was_enabled:
-            cfg["pausedUntil"] = None
-            cfg["fails"] = 0
-            _set_last_error(cfg, "", now)
-        elif is_page_load_error(cfg["lastError"]) or is_transient_bitbrowser_error(cfg["lastError"]) or str(cfg["lastError"]).startswith("Due now — waiting"):
-            cfg["fails"] = 0
-            _set_last_error(cfg, "", now)
+        # Any enabled Save is the owner's recovery action: it
+        # overrides a legacy day pause / error, manual time or not.
+        cfg["pausedUntil"] = None
+        cfg["fails"] = 0
+        _set_last_error(cfg, "", now)
         cfg = schedule_next(cfg, account_id, now, rng)
         cfg["state"] = "scheduled"
     elif not was_enabled or not cfg.get("nextPostAt"):
@@ -530,6 +522,9 @@ def set_enabled(account_id: str, enabled: bool, topic: str,
         _set_last_error(cfg, "", now)
     else:
         cfg["state"] = "scheduled"
+        cfg["pausedUntil"] = None
+        cfg["fails"] = 0
+        _set_last_error(cfg, "", now)
     save_config(account_id, cfg)
     return status_view(account_id, now)
 
@@ -540,6 +535,23 @@ def pause_account(account_id: str, reason: str, hours: float = PAUSE_HOURS,
     cfg["pausedUntil"] = _iso(_now_local(now) + timedelta(hours=hours))
     cfg["state"] = "paused"
     _set_last_error(cfg, reason, now)
+    save_config(account_id, cfg)
+    return cfg
+
+
+def clear_pause(account_id: str,
+                now: datetime | None = None) -> dict:
+    """Owner recovery (Save / Stop / Restart): clear a day pause and
+    its error so stable mode can schedule again. The post may
+    already be on Facebook, so nothing is republished here - the
+    normal daily cap in due_kind still applies."""
+    now = _now_local(now)
+    cfg = get_config(account_id)
+    cfg["pausedUntil"] = None
+    cfg["fails"] = 0
+    _set_last_error(cfg, "", now)
+    if cfg.get("enabled"):
+        cfg["state"] = "scheduled"
     save_config(account_id, cfg)
     return cfg
 
@@ -1244,18 +1256,18 @@ def _failure_outcome(account_id, kind, detail, now, rng, note) -> str:
         return "paused"
     cfg = get_config(account_id)
     cfg["fails"] = int(cfg.get("fails") or 0) + 1
-    _set_last_error(cfg, detail or "publishing failed", now)
+    # No day-pause trap for generic failures (the post may already
+    # be on Facebook): back off longer, retry later today, and let
+    # Save / Stop / Restart clear it at once.
+    delay = BACKOFF_MINUTES if cfg["fails"] < FAILS_BEFORE_PAUSE else 60
     if cfg["fails"] >= FAILS_BEFORE_PAUSE:
         cfg["fails"] = 0
-        save_config(account_id, cfg)
-        pause_account(account_id,
-                      f"Stable mode failed {FAILS_BEFORE_PAUSE} times "
-                      f"({detail}). Paused for a day.", now=now)
-        return "paused"
-    cfg["state"] = "error"
-    # Back off, then try again later today (still one per day: a
-    # failed attempt never reached Facebook).
-    retry = clamp_daytime(now + timedelta(minutes=BACKOFF_MINUTES), rng)
+    retry = clamp_daytime(now + timedelta(minutes=delay), rng)
+    _set_last_error(
+        cfg,
+        f"{detail or 'publishing failed'} Stable mode will retry "
+        f"automatically at {retry:%H:%M}.", now)
+    cfg["state"] = "waiting"
     cfg["nextPostAt" if kind == "post" else "nextStoryAt"] = _iso(retry)
     cfg["manualPost" if kind == "post" else "manualStory"] = False
     save_config(account_id, cfg)
