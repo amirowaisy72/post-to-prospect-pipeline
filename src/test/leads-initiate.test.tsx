@@ -107,6 +107,34 @@ describe("Leads page", () => {
     expect(screen.getByRole("tab", { name: /^Leads \(0\)/, hidden: true })).toBeInTheDocument();
   });
 
+  it("Working as all: Select All moves BT3 leads to Inbox under BT3 even when BT1 is active", async () => {
+    const st = seedState("2020-01-01", [
+      lead(1, { name: "Abhijit Salunkhe", accountId: "acc-3" }),
+      lead(2, { name: "Rk Smart Investor", accountId: "acc-3" }),
+    ]);
+    st.accounts = [
+      { id: "acc-1", name: "BT 1", facebookName: "Jerrell Corkery", status: "active", createdAt: "2026-11-12T00:00:00.000Z", facebookCreatedAt: "2020-01-01" },
+      { id: "acc-3", name: "BT 3", facebookName: "Ananya Sharma", status: "active", createdAt: "2026-11-12T00:00:00.000Z", facebookCreatedAt: "2020-01-01" },
+    ];
+    st.activeAccountId = "acc-1";
+    st.workingAsAll = true;
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(st));
+    await renderLeads();
+    const btn = await screen.findByRole("button", { name: /Select All To Initiate Chat/ });
+    expect(btn).toHaveTextContent("(2)");
+    expect(btn).not.toBeDisabled();
+    fireEvent.click(btn);
+    expect(await screen.findByRole("button", { name: /Send first message/ })).toBeInTheDocument();
+    await waitFor(() => expect(saved().threads).toHaveLength(2));
+    expect(saved().threads.every((t) => t.accountId === "acc-3" && t.status === "not-started")).toBe(true);
+    await waitFor(() => expect(screen.getByRole("tab", { name: /In Inbox \(2\)/, hidden: true })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Send first message/ }));
+    await waitFor(() => expect(batches).toHaveLength(1));
+    const items = batches[0] as { accountId: string }[];
+    expect(items).toHaveLength(2);
+    expect(items.every((i) => i.accountId === "acc-3")).toBe(true);
+  });
+
   it("Send first message hands the openers to the agent in one batch with the caps", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seedState()));
     await renderLeads();

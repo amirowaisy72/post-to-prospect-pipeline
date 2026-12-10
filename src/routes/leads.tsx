@@ -59,7 +59,7 @@ function LeadsPage() {
     return a ? `${a.name} · ${a.facebookName || a.name}` : id;
   };
   const [reach, setReach] = useState<string[] | null>(null);
-  const plan = useMemo(() => planMoveToInbox(state, accountId), [state, accountId]);
+  const plan = useMemo(() => planMoveToInbox(state, workingAsAll ? null : accountId), [state, accountId, workingAsAll]);
   const [priority, setPriority] = useState<"all" | LeadPriority>("all");
   const [tab, setTab] = useState<"open" | "inbox" | "attention">("open");
   const [q, setQ] = useState("");
@@ -95,13 +95,20 @@ function LeadsPage() {
   // Select All: move every open lead to the Inbox as "Not started" (nothing is sent),
   // then ask which way to reach them.
   const initiate = () => {
-    if (plan.eligible.length === 0) return;
     const r = moveLeadsToInbox();
     if (r.error) {
       toast.error(r.error);
       return;
     }
-    if (r.moved === 0) return;
+    if (r.moved === 0) {
+      // Never fail silently: say why nothing moved.
+      toast.error(
+        r.badLink > 0
+          ? t("Skipped: {list}.", { list: t("{n} without a usable profile link", { n: r.badLink }) })
+          : t("No chats started yet"),
+      );
+      return;
+    }
     toast.success(t("{n} lead(s) moved to the Inbox as Not started. Nothing was sent.", { n: r.moved }));
     if (r.badLink) toast(t("Skipped: {list}.", { list: t("{n} without a usable profile link", { n: r.badLink }) }));
     setReach(r.threadIds);
@@ -128,7 +135,7 @@ function LeadsPage() {
           "People you added from AI Analysis. Once a chat starts, the person moves to the Inbox. Each person appears only once across all accounts.",
         )}
         actions={
-          <Button onClick={() => initiate()} disabled={plan.eligible.length === 0}>
+          <Button onClick={() => initiate()} disabled={openLeads.length === 0 && plan.eligible.length === 0}>
             <MessageSquarePlus /> {t("Select All To Initiate Chat")}
             {plan.eligible.length > 0 ? ` (${plan.eligible.length})` : ""}
           </Button>
