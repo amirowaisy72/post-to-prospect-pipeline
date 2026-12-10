@@ -13,6 +13,10 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { EmptyState, PageHeader } from "@/components/page-header";
+import {
+  CentralTopProgressStrip,
+  centralStatusLabel,
+} from "@/components/central-progress-strip";
 import { AddSourceDialog, type AddSourceAgentPayload } from "@/components/sourcing-panel";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter,
@@ -21,6 +25,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -58,7 +63,7 @@ import {
 } from "@/lib/chat-client";
 import { uncheckedCounts } from "@/lib/analysis-client";
 import { isAgentDownError } from "@/lib/agent-error";
-import { getMembersSettings, setMembersCap } from "@/lib/sourcing-client";
+import { getMembersSettings, listAgentSources, setMembersCap, type AgentSource } from "@/lib/sourcing-client";
 import { fmtDate } from "@/lib/format";
 import { translate as tr } from "@/lib/i18n";
 import { useStore } from "@/lib/store";
@@ -68,46 +73,6 @@ export const Route = createFileRoute("/all-accounts")({
 });
 
 type CentralAction = "pause" | "resume" | "stop" | "restart";
-
-function statusLabel(status: CentralDisplayStatus | "not-started"): string {
-  switch (status) {
-    case "not-started":
-      return tr("Not started");
-    case "queued":
-      return tr("Queued");
-    case "starting":
-      return tr("Starting");
-    case "running":
-    case "started":
-      return tr("Running");
-    case "waiting":
-      return tr("Waiting");
-    case "waiting-bitbrowser":
-      return tr("Waiting for BitBrowser");
-    case "waiting-admin":
-      return tr("BitBrowser: run as administrator");
-    case "retrying":
-      return tr("Retrying");
-    case "retrying-bitbrowser":
-      return tr("Retrying BitBrowser connection");
-    case "paused":
-      return tr("Paused");
-    case "stopping":
-      return tr("Stopping");
-    case "stopped":
-      return tr("Stopped");
-    case "done":
-      return tr("Done");
-    case "failed":
-      return tr("Failed");
-    case "skipped":
-      return tr("Skipped");
-    case "interrupted":
-      return tr("Interrupted");
-    default:
-      return String(status).replace(/[-_]+/g, " ");
-  }
-}
 
 function statusVariant(status: CentralDisplayStatus | "not-started") {
   switch (status) {
@@ -165,139 +130,6 @@ function inProgressLabel(kind: CentralKind): string {
   return tr("Hunting in progress");
 }
 
-
-/** The same live strip Data Sourcing shows at its top
- * ("Finding new groups/pages · 0 checked, 0 found · waiting in
- * the queue"), lifted to the top of All accounts for every active
- * central run, with total + per-account progress. */
-function CentralTopProgressStrip({
-  central,
-  nameFor,
-}: {
-  central: CentralView;
-  nameFor: (accountId: string) => string;
-}) {
-  const kinds = (["sourcing", "scraping", "members", "hunting"] as CentralKind[]).filter(
-    (kind) => centralIsActive(central[kind]),
-  );
-  if (kinds.length === 0) return null;
-  const labelFor = (kind: CentralKind) =>
-    kind === "sourcing"
-      ? tr("Finding new groups/pages")
-      : kind === "scraping"
-        ? tr("Scraping posts")
-        : kind === "members"
-          ? tr("Scanning members")
-          : tr("Finding people");
-  const totalFor = (kind: CentralKind, run: CentralRun) => {
-    const accounts = run.accounts ?? [];
-    const progress = run.progress;
-    if (kind === "sourcing") {
-      const checked = progress?.checked ?? accounts.reduce((n, a) => n + (a.checked ?? 0), 0);
-      const found = progress?.found ?? accounts.reduce((n, a) => n + (a.found ?? 0), 0);
-      return `${checked} checked, ${found} found`;
-    }
-    if (kind === "scraping") {
-      const checked =
-        progress?.sourcesChecked ??
-        accounts.reduce((n, a) => n + (a.sourcesChecked ?? a.checked ?? 0), 0);
-      const total =
-        progress?.sourcesTotal ??
-        (accounts.reduce((n, a) => n + (a.sourcesTotal ?? a.target ?? 0), 0) || null);
-      const posts =
-        progress?.postsScraped ??
-        accounts.reduce((n, a) => n + (a.postsScraped ?? a.found ?? 0), 0);
-      return `${checked}/${total ?? "?"} sources checked · ${posts} posts scraped`;
-    }
-    if (kind === "members") {
-      const sourcesChecked =
-        progress?.sourcesChecked ??
-        accounts.reduce((n, a) => n + (a.sourcesChecked ?? 0), 0);
-      const sourcesTotal =
-        progress?.sourcesTotal ??
-        (accounts.reduce((n, a) => n + (a.sourcesTotal ?? 0), 0) || null);
-      const people =
-        progress?.peopleChecked ??
-        accounts.reduce((n, a) => n + (a.peopleChecked ?? a.checked ?? 0), 0);
-      const matches =
-        progress?.matchesFound ??
-        accounts.reduce((n, a) => n + (a.matchesFound ?? a.found ?? 0), 0);
-      return `${sourcesChecked}/${sourcesTotal ?? "?"} groups scanned · ${people} people read · ${matches} matches`;
-    }
-    const checked =
-      progress?.peopleChecked ??
-      accounts.reduce((n, a) => n + (a.peopleChecked ?? a.checked ?? 0), 0);
-    const total =
-      progress?.peopleTotal ??
-      (accounts.reduce((n, a) => n + (a.peopleTotal ?? a.target ?? 0), 0) || null);
-    const matches =
-      progress?.matchesFound ??
-      accounts.reduce((n, a) => n + (a.matchesFound ?? a.found ?? 0), 0);
-    return `${checked}/${total ?? "?"} people checked · ${matches} matches found`;
-  };
-  const accountFor = (kind: CentralKind, a: NonNullable<CentralRun["accounts"]>[number]) =>
-    kind === "sourcing"
-      ? `${a.checked ?? 0} checked, ${a.found ?? 0} found`
-      : kind === "scraping"
-        ? `${a.sourcesChecked ?? a.checked ?? 0}/${a.sourcesTotal ?? a.target ?? "?"} sources checked · ${a.postsScraped ?? a.found ?? 0} posts scraped`
-        : kind === "members"
-          ? `${a.sourcesChecked ?? 0}/${a.sourcesTotal ?? "?"} groups scanned · ${a.peopleChecked ?? a.checked ?? 0} people read · ${a.matchesFound ?? a.found ?? 0} matches`
-          : `${a.peopleChecked ?? a.checked ?? 0}/${a.peopleTotal ?? a.target ?? "?"} people checked · ${a.matchesFound ?? a.found ?? 0} matches found`;
-
-  return (
-    <div className="space-y-2" data-testid="central-top-progress">
-      {kinds.map((kind) => {
-        const run = central[kind]!;
-        const accounts = run.accounts ?? [];
-        const waiting = accounts.some((a) =>
-          ["queued", "waiting", "retrying", "starting"].includes(
-            centralAccountDisplayStatus(a),
-          ),
-        );
-        const anyRunning = accounts.some(
-          (a) => centralAccountDisplayStatus(a) === "running",
-        );
-        const stripClass =
-          kind === "sourcing"
-            ? "border-emerald-500/70 bg-emerald-500/15 text-emerald-950 shadow-sm dark:text-emerald-50"
-            : kind === "scraping"
-              ? "border-sky-500/70 bg-sky-500/15 text-sky-950 shadow-sm dark:text-sky-50"
-              : kind === "members"
-                ? "border-amber-500/70 bg-amber-500/15 text-amber-950 shadow-sm dark:text-amber-50"
-                : "border-violet-500/70 bg-violet-500/15 text-violet-950 shadow-sm dark:text-violet-50";
-        return (
-          <div
-            key={kind}
-            className={`rounded-md border-2 px-3 py-2 text-sm font-medium ${stripClass}`}
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <Loader2 className="size-4 animate-spin" />
-              <span className="font-semibold">{labelFor(kind)}</span>
-              <span className="font-semibold">{totalFor(kind, run)}</span>
-              {waiting && (
-                <span className="text-muted-foreground">
-                  {tr(anyRunning ? "· some waiting in the queue" : "· waiting in the queue")}
-                </span>
-              )}
-            </div>
-            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 pl-6 opacity-90">
-              {accounts.map((a) => (
-                <span key={a.accountId}>
-                  {nameFor(a.accountId)}: {accountFor(kind, a)} ·{" "}
-                  {statusLabel(centralAccountDisplayStatus(a))}
-                  {kind === "scraping" &&
-                    a.phase &&
-                    !["scraping sources", "queued", "running"].includes(a.phase) &&
-                    ` · ${a.phase}`}
-                </span>
-              ))}
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
-}
 
 /** Overall + per-account status of one central run, with the
  * Pause / Resume / Stop / clean-Restart controls for it. Pause and
@@ -393,7 +225,7 @@ function CentralRunPanel({
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">{tr("Overall status")}</span>
-        <Badge variant={statusVariant(display)}>{statusLabel(display)}</Badge>
+        <Badge variant={statusVariant(display)}>{centralStatusLabel(display)}</Badge>
         <span className="text-sm text-muted-foreground">
           {tr("{done} done · {running} running · {waiting} waiting · {queued} queued · {failed} failed", {
             done: counts.done,
@@ -495,7 +327,7 @@ function CentralRunPanel({
             return (
               <li key={a.accountId} className="flex flex-wrap items-center gap-2">
                 <span className="font-medium">{nameFor(a.accountId)}</span>
-                <Badge variant={statusVariant(aDisplay)}>{statusLabel(aDisplay)}</Badge>
+                <Badge variant={statusVariant(aDisplay)}>{centralStatusLabel(aDisplay)}</Badge>
                 {(aDisplay === "queued" || aDisplay.includes("waiting")) && (
                   <span className="text-muted-foreground">
                     #{a.queuePosition ?? i + 1} {tr("in queue")}
@@ -742,6 +574,10 @@ function AllAccounts() {
   const [criteria, setCriteria] = useState("");
   const [quantity, setQuantity] = useState(String(state.settings.leadRules.defaultLeadsCount || 20));
   const [stopAt, setStopAt] = useState("");
+  const [recheck, setRecheck] = useState(false);
+  const [analysisSources, setAnalysisSources] = useState<Record<string, AgentSource[]>>({});
+  const [selectedAnalysisSources, setSelectedAnalysisSources] = useState<Record<string, string[]>>({});
+  const [analysisSourceCounts, setAnalysisSourceCounts] = useState<Record<string, { people: number; unchecked: number }>>({});
 
   const nameFor = (accountId: string) => {
     const a = state.accounts.find((x) => x.id === accountId);
@@ -829,6 +665,30 @@ function AllAccounts() {
   }, [accountIdsKey]);
 
   useEffect(() => {
+    let off = false;
+    const ids = accountIdsKey ? accountIdsKey.split(",") : [];
+    void Promise.all(ids.map(async (accountId) => {
+      const [sourcesResult, countsResult] = await Promise.all([
+        listAgentSources(agentUrlRef.current, accountId),
+        uncheckedCounts(agentUrlRef.current, accountId),
+      ]);
+      const sources = sourcesResult.ok
+        ? sourcesResult.value.sources.filter((x) => x.postCount > 0 || (x.peopleCount ?? 0) > 0)
+        : [];
+      return { accountId, sources, counts: countsResult.ok ? countsResult.value.sources : {} };
+    })).then((rows) => {
+      if (off) return;
+      setAnalysisSources(Object.fromEntries(rows.map((r) => [r.accountId, r.sources])));
+      setSelectedAnalysisSources((prev) => Object.fromEntries(rows.map((r) => [
+        r.accountId,
+        prev[r.accountId] ?? r.sources.map((x) => x.id),
+      ])));
+      setAnalysisSourceCounts(Object.assign({}, ...rows.map((r) => r.counts)));
+    });
+    return () => { off = true; };
+  }, [accountIdsKey]);
+
+  useEffect(() => {
     if (!scanOpen || accountIds.length === 0) return;
     void getMembersSettings(agentUrl, accountIds[0]!).then((r) => {
       if (r.ok) setScanCap(String(r.value.dailyCap));
@@ -846,10 +706,10 @@ function AllAccounts() {
       return false;
     }
     setBusy(kindName);
-    // Data Sourcing buttons are one complete pass: every account
-    // starts at the same time; inside an account its sources are
-    // handled sequentially. Hunting keeps its natural rotation.
-    const once = kindName !== "hunting";
+    // Every Working-as-all button is one complete pass: every
+    // account starts at the same time. AI Analysis applies the
+    // one common query to each account's own selected data.
+    const once = true;
     const r = await centralStart(agentUrl, kindName, {
       ...body,
       accountIds,
@@ -977,7 +837,10 @@ function AllAccounts() {
       criteria: criteria.trim(),
       quantity: Math.max(1, Math.floor(Number(quantity)) || 20),
       ...(Math.floor(Number(stopAt)) >= 1 ? { stopAt: Math.floor(Number(stopAt)) } : {}),
-      rescan: false,
+      rescan: recheck,
+      sourceIdsByAccount: Object.fromEntries(
+        accountIds.map((accountId) => [accountId, selectedAnalysisSources[accountId] ?? []]),
+      ),
     });
   };
 
@@ -1324,35 +1187,82 @@ function AllAccounts() {
       <Card className="shadow-card">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <BrainCircuit /> {tr("Hunting for all accounts")}
+            <BrainCircuit /> {tr("AI Analysis")}
           </CardTitle>
           <CardDescription>
-            {tr("AI Analysis runs one account at a time in a queue, using each account's scraped sources and saved training when available.")}
+            {tr("Pick data, write who you're looking for, and the AI will read every post, comment, and reply to find them. The same common query starts for every account at the same time, on each account's own selected data.")}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="central-criteria">{tr("Who are you looking for?")}</Label>
-            <Textarea id="central-criteria" rows={4} value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={tr("e.g. People who need a software or tool to create YouTube videos faster and may pay for it.")} />
-          </div>
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="central-quantity">{tr("How many people per account?")}</Label>
-              <Input id="central-quantity" type="number" min={1} max={500} value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+          <div className="grid gap-6 lg:grid-cols-3">
+            <div className="space-y-3 lg:col-span-2">
+              <div>
+                <h3 className="text-base font-semibold">{tr("1. Which data?")}</h3>
+                <p className="text-sm text-muted-foreground">{tr("Each account uses only its own groups/pages below.")}</p>
+              </div>
+              {activeAccounts.map((account) => {
+                const sources = analysisSources[account.id] ?? [];
+                const selected = selectedAnalysisSources[account.id] ?? [];
+                return (
+                  <div key={account.id} className="space-y-2 rounded-lg border p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm font-semibold">{nameFor(account.id)}</p>
+                      <p className="text-xs text-muted-foreground">{sources.length} {tr("group/page with collected data")}</p>
+                    </div>
+                    {sources.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">{tr("No scraped posts yet")}</p>
+                    ) : sources.map((source) => {
+                      const on = selected.includes(source.id);
+                      const count = analysisSourceCounts[source.id];
+                      return (
+                        <label key={source.id} className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 ${on ? "border-primary bg-accent/60" : "hover:bg-muted/50"}`}>
+                          <Checkbox checked={on} onCheckedChange={() => setSelectedAnalysisSources((prev) => ({
+                            ...prev,
+                            [account.id]: on ? selected.filter((id) => id !== source.id) : [...selected, source.id],
+                          }))} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-semibold">{source.name}</span>
+                            <span className="block text-xs text-muted-foreground tabular">{source.postCount} {tr("posts scraped")}{(source.peopleCount ?? 0) > 0 ? ` · ${source.peopleCount} ${tr("people read")}` : ""}</span>
+                            {count && <span className="mt-1.5 flex flex-wrap gap-1.5"><Badge variant="outline">{count.people} {tr("unique people")}</Badge><Badge variant="success">{count.people - count.unchecked} {tr("checked")}</Badge><Badge variant="warning">{count.unchecked} {tr("new (no analysis yet)")}</Badge></span>}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="central-stop-at">{tr("Stop after how many matches? (optional)")}</Label>
-              <Input id="central-stop-at" type="number" min={1} value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder={tr("empty = all data")} />
+            <div className="h-fit space-y-4">
+              <div>
+                <h3 className="text-base font-semibold">{tr("2. What are you looking for?")}</h3>
+                <p className="text-sm text-muted-foreground">{tr("In your own words, e.g. “People looking for software to create YouTube videos”.")}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="central-criteria">{tr("Who are you looking for?")}</Label>
+                <Textarea id="central-criteria" rows={5} value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={tr("e.g. People who need a software or tool to create YouTube videos faster and may pay for it.")} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="central-quantity">{tr("How many people per account?")}</Label>
+                <Input id="central-quantity" type="number" min={1} max={500} value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+                <p className="text-xs text-muted-foreground">{tr("All data is checked; the best of these go to Leads.")}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="central-stop-at">{tr("Stop after how many matches? (optional)")}</Label>
+                <Input id="central-stop-at" type="number" min={1} value={stopAt} onChange={(e) => setStopAt(e.target.value)} placeholder={tr("empty = all data")} />
+                <p className="text-xs text-muted-foreground">{tr("Once this many matches are found, the analysis stops and completes on its own.")}</p>
+              </div>
+              <label className="flex cursor-pointer items-start gap-3 rounded-lg border bg-muted/40 p-3 text-sm">
+                <Checkbox checked={recheck} onCheckedChange={(v) => setRecheck(v === true)} />
+                <span><span className="block font-semibold">{tr("Recheck people already checked for this query")}</span><span className="mt-0.5 block text-xs text-muted-foreground">{tr("Use this when a run says everyone was already checked and 0 were checked by AI.")}</span></span>
+              </label>
+              <div className="rounded-lg border bg-muted/40 p-3 text-sm">
+                <p className="text-xs text-muted-foreground">{tr("AI model (from Configurations)")}</p>
+                <p className="mt-0.5 font-semibold">{state.settings.provider === "ollama" ? "Ollama" : "Gemini"} · <span className="font-mono">{state.settings.model || "—"}</span></p>
+              </div>
+              {startButton("hunting", tr("Start a new analysis for all accounts"), startHunting)}
             </div>
           </div>
-          {startButton("hunting", tr("Start hunting for all accounts"), startHunting)}
-          <CentralRunPanel
-            kind="hunting"
-            run={central.hunting}
-            nameFor={nameFor}
-            controlBusy={controlBusy}
-            onControl={(k, a) => void control(k, a)}
-          />
+          <CentralRunPanel kind="hunting" run={central.hunting} nameFor={nameFor} controlBusy={controlBusy} onControl={(k, a) => void control(k, a)} />
         </CardContent>
       </Card>
     </div>

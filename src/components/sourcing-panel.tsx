@@ -6,7 +6,8 @@ import { toast } from "sonner";
 import { SourceAnalysisSheet } from "@/components/source-analysis-sheet";
 import { SourceStatusBadge } from "@/components/badges";
 import { EmptyState } from "@/components/page-header";
-import { JobBanner, useLiveJob } from "@/components/sourcing-shared";
+import { CentralTopProgressStrip } from "@/components/central-progress-strip";
+import { JobBanner, useCentralProgress, useLiveJob } from "@/components/sourcing-shared";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -48,6 +49,11 @@ export function SourcesPanel() {
   const accountId = state.activeAccountId;
   const agentUrl = state.settings.agentUrl;
   const { job, doneTick, online, refresh, finished, clearFinished } = useLiveJob();
+  const central = useCentralProgress();
+  const nameFor = (accountId: string) => {
+    const a = state.accounts.find((x) => x.id === accountId);
+    return a ? `${a.name}${a.facebookName ? ` · ${a.facebookName}` : ""}` : accountId;
+  };
   const [sources, setSources] = useState<AgentSource[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
@@ -128,7 +134,13 @@ export function SourcesPanel() {
             {tr("The agent is not running — start run-agent.bat.")}
           </div>
         )}
-        <JobBanner job={job} />
+        {central ? (
+          <div className="mx-6 mb-4">
+            <CentralTopProgressStrip central={central} nameFor={nameFor} />
+          </div>
+        ) : (
+          <JobBanner job={job} />
+        )}
         {!job && finished && (
           <RejectedList
             job={finished}

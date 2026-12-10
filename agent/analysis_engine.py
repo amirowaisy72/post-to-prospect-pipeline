@@ -1305,19 +1305,22 @@ def start_run(db, params: dict):
     if _stop_at >= 1:
         params = {**params, "quantity": _stop_at, "early": True}
     with _LOCK:
-        if _ACTIVE:
+        criteria = (params.get("criteria") or "").strip()
+        account = params.get("accountId") or ""
+        # Working as all: one common query runs simultaneously on
+        # each account's own data. Preserve the individual rule of
+        # one live analysis per account, not one for all accounts.
+        if any(st.get("accountId") == account for st in _ACTIVE.values()):
             return (
                 None,
-                "An analysis is already running - stop it first, then run this one",
+                "An analysis is already running for this account - stop it first, then run this one",
             )
-        criteria = (params.get("criteria") or "").strip()
         sources = sorted({s for s in (params.get("sourceIds") or []) if s})
         if not criteria:
             return None, "Criteria is required"
         if not sources:
             return None, "Choose at least one source"
         ch = crit_hash(criteria)
-        account = params.get("accountId") or ""
         quantity = max(1, int(params.get("quantity") or 20))
         progress = json.dumps(
             {
@@ -1370,6 +1373,7 @@ def start_run(db, params: dict):
                     ),
                 )
         _ACTIVE[run_id] = {
+            "accountId": account,
             "stop": False,
             "quantity": quantity,
             "early": bool(params.get("early")),

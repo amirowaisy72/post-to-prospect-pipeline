@@ -4,6 +4,11 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { isJobLive, listJobs, stopJob, type AgentJob } from "@/lib/sourcing-client";
+import {
+  centralGet,
+  centralIsActive,
+  type CentralView,
+} from "@/lib/chat-client";
 import { useStore } from "@/lib/store";
 import { translate as tr } from "@/lib/i18n";
 
@@ -71,6 +76,47 @@ export function useLiveJob(): {
   };
 }
 
+
+/** Polls the central (Working as all) runs so Data Sourcing can
+ * show the exact same total + per-account strip as All accounts
+ * instead of one unlabeled single-job figure. Returns null when
+ * not in Working as all or no central run is active. */
+export function useCentralProgress(): CentralView | null {
+  const { state } = useStore();
+  const agentUrl = state.settings.agentUrl;
+  const workingAsAll = state.workingAsAll === true;
+  const [central, setCentral] = useState<CentralView | null>(null);
+
+  useEffect(() => {
+    if (!workingAsAll) {
+      setCentral(null);
+      return;
+    }
+    let off = false;
+    const poll = async () => {
+      const r = await centralGet(agentUrl);
+      if (off) return;
+      if (r.ok) {
+        const view = r.value;
+        const active = (["sourcing", "scraping", "members", "hunting"] as const).some(
+          (kind) => centralIsActive(view[kind]),
+        );
+        setCentral(active ? view : null);
+      }
+      // A dropped poll keeps the last central figures; the strip
+      // must not flicker back to the single-job banner.
+    };
+    void poll();
+    const t = window.setInterval(() => void poll(), 2500);
+    return () => {
+      off = true;
+      window.clearInterval(t);
+    };
+  }, [agentUrl, workingAsAll]);
+
+  return central;
+}
+
 const KIND_LABEL: Record<string, string> = {
   collect: "Finding new groups/pages",
   scrape: "Scraping posts",
@@ -97,6 +143,12 @@ export function jobProgress(job: AgentJob): string {
  * guidance instead of sitting silently in "Stopping…". */
 export function JobBanner({ job }: { job: AgentJob | null }) {
   const { state } = useStore();
+  const scopeAccount = job?.accountId
+    ? state.accounts.find((a) => a.id === job.accountId)
+    : undefined;
+  const scopeLabel = scopeAccount
+    ? `${scopeAccount.name}${scopeAccount.facebookName ? ` · ${scopeAccount.facebookName}` : ""}`
+    : null;
   const [busy, setBusy] = useState(false);
   if (!job) return null;
   const stopping = job.status === "stop-requested" || busy;
@@ -114,6 +166,9 @@ export function JobBanner({ job }: { job: AgentJob | null }) {
       <div className="flex items-center gap-2">
         <Loader2 className="size-4 animate-spin text-primary" />
         <span className="font-medium">{KIND_LABEL[job.kind] ?? "The agent is working"}</span>
+        {scopeLabel && (
+          <span className="text-muted-foreground">{tr("for")} {scopeLabel}</span>
+        )}
         <span className="text-muted-foreground">
           {jobProgress(job)}
         </span>
