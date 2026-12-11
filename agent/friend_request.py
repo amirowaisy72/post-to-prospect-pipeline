@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 
 import chat_open
 import db
+import shots
 
 DAILY_CAP = 20
 
@@ -505,7 +506,7 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         return "failed", "The friend request did not work. Open the profile and check."
 
 
-def record(thread_id: str, account_id: str, state: str, detail: str) -> None:
+def record(thread_id: str, account_id: str, state: str, detail: str, shot: str = "") -> None:
     if state == "sent":
         db.set_setting(_day_key(account_id), str(sent_today(account_id) + 1))
     if state in ("sent", "already", "friends", "blocked", "unavailable", "follow"):
@@ -518,4 +519,26 @@ def record(thread_id: str, account_id: str, state: str, detail: str) -> None:
         "state": state, "detail": (detail or "")[:300], "account_id": account_id or "",
         "at": datetime.now(timezone.utc).isoformat(),
     }))
-    db.add_chat_event(thread_id, "friend" if state not in ("failed", "blocked", "unavailable") else "error", detail[:300])
+    db.add_chat_event(thread_id, "friend" if state not in ("failed", "blocked", "unavailable") else "error", detail[:300], shot=shot)
+
+
+_PROOF_LABELS = {
+    "sent": "friend-sent", "already": "friend-sent", "friends": "friend-friends",
+    "follow": "friend-follow", "blocked": "friend-blocked",
+    "unavailable": "friend-unavailable", "failed": "friend-failed",
+}
+
+
+def record_with_proof(page, thread_id: str, account_id: str, state: str, detail: str) -> None:
+    """Record a friend outcome with a screenshot of the profile as it
+    stood — the timeline line is proof, not a claim: sent, rejected
+    (failed), follow, friends, blocked, unavailable. ``page`` may be
+    None (a mocked browser call): then no shot is stored, but the
+    status is still recorded."""
+    shot = ""
+    try:
+        if page is not None:
+            shot = shots.save(page, thread_id, _PROOF_LABELS.get(state, "friend"))
+    except Exception:  # noqa: BLE001 - a failed screenshot must never lose the status
+        shot = ""
+    record(thread_id, account_id, state, detail, shot=shot)

@@ -2760,9 +2760,12 @@ class FacebookWorker:
                 if not real:
                     # The message WENT OUT; a brand-new chat only shows up in
                     # the Messenger list after a while. Report success and let
-                    # the agent recover the link later (never re-send).
+                    # the agent recover the link later (never re-send) — but
+                    # mark it unverified so the watcher confirms or
+                    # downgrades it once the link is recovered.
                     if ctx is not None:
                         ctx["link_pending"] = True
+                        ctx["unverified"] = True
                     return True, "sent (chat link not visible yet - will be recovered later)"
                 thread_url = real
                 if ctx is not None:
@@ -2795,16 +2798,21 @@ class FacebookWorker:
                     return True, "sent and confirmed after reload"
             except Exception:
                 pass
-            # The send itself happened. A new chat often does not show it for a while:
-            # it is Sent, only not verified yet - and it is NEVER sent again by itself.
+            # Enter was pressed and the box emptied, but the reload
+            # cannot find the message: it is NOT sent. Say so plainly
+            # — the retry (with checkSent) re-reads the thread first,
+            # so nothing is ever typed twice. ctx["unverified"] stays
+            # set so the watcher can still confirm or downgrade it.
             if ctx is not None:
                 ctx["unverified"] = True
-            return True, "sent (not verified yet)"
+            return False, "sent but not confirmed after reload - could not verify the message in Messenger"
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"send message failed ({thread_url}): {exc}")
             if (ctx or {}).get("enter_pressed"):
+                # Enter was pressed but something broke before the
+                # reload could confirm it: same as unverified above.
                 ctx["unverified"] = True
-                return True, "sent (not verified yet)"
+                return False, "sent but not confirmed after reload - could not verify the message in Messenger"
             return False, str(exc)
 
     def _still_in_box(self, box, text) -> bool:
@@ -3160,7 +3168,8 @@ class FacebookWorker:
       return {
         shown: norm(outside(body)).indexOf(probe) !== -1,
         inBox: !!box && norm(box.textContent).indexOf(probe) !== -1,
-        pending: /pending (admin )?approval|submitted for approval|waiting for (admin )?approval|comment is pending/i.test(body.innerText || ''),
+        pending: /\bpending\b|submitted for approval|waiting for (admin )?approval/i.test(body.innerText || ''),
+        pendingNotice: /your comment is pending|pending (admin )?approval|submitted for approval|waiting for (admin )?approval/i.test(body.innerText || ''),
       };
     }"""
 
@@ -3344,10 +3353,12 @@ class FacebookWorker:
             snap("comment-unconfirmed")
             if got.get("inBox"):
                 return False, "the comment was typed but Facebook did not send it"
-            if got.get("pending"):
-                # Held for approval, never published: NOT sent. The caller
-                # keeps it pending and re-checks; it must not be marked
-                # posted and must not be posted a second time.
+            if got.get("pending") and (got.get("shown") or got.get("pendingNotice")):
+                # Our text is on the page with a Pending marker, or
+                # Facebook shows a submission notice ("Your comment is
+                # pending approval"): held for approval, never
+                # published. Without either, the pending words may
+                # belong to something else entirely.
                 return False, PENDING_COMMENT
             return False, "sent but not confirmed - open it on Facebook and check before retrying"
         except Exception as exc:  # noqa: BLE001

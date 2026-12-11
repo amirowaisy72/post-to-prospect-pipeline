@@ -99,11 +99,14 @@ def test_messenger_start_friend_first_then_ai_comment_no_duplicate():
     assert rec["pending_payload"]["firstMessage"].startswith("Hi Ali")
     assert chat.start_queue_size() == 0
     assert db.get_comment_action("t1") is None
-    # Same person from another account: duplicate, never contacted.
+    # Same person from another account: duplicate review, never
+    # contacted twice — reported for review, not rejected.
     r2 = client.post("/chat/start-batch", json={"items": [
         _messenger_body(threadId="t2", accountId="acc-b", messageId="m2")]})
     assert r2.json()["queued"] == 0
-    assert "duplicate" in r2.json()["rejected"][0]["reason"]
+    assert r2.json()["rejected"] == []
+    dup = r2.json()["duplicateReview"]
+    assert len(dup) == 1 and dup[0]["threadId"] == "t2" and dup[0]["duplicateOf"] == "t1"
     # Friend cap: intended contact stays durably queued, no dispatch.
     oo.record_friend_result("t1", "capped", "cap", "acc-a")
     assert main._outreach_pump_once(generate=_ai("comment"))["dispatched"] == 0

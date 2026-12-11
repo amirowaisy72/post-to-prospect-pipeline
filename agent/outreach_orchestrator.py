@@ -681,6 +681,162 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     return {**base, "strategy": route, "action": route, "reason": route_why}
 
 
+def _point_reached(rec: dict) -> str:
+    """Plain words for how far this client's first approach got
+    (the "point reached" a duplicate review shows)."""
+    friend = (rec.get("friend_status") or "").strip().lower()
+    friend_part = {
+        "friends": "Already friends",
+        "sent": "Friend request sent",
+        "pending": "Friend request sent",
+        "already": "Friend request sent",
+        "follow": "Follow button (no friend request can be sent)",
+        "capped": "Friend request capped for today",
+        "failed": "Friend request failed",
+    }.get(friend, "Friend request not sent yet")
+    strategy = rec.get("strategy") or ""
+    contact = rec.get("contact_state") or ""
+    if contact == "sent":
+        contact_part = f"{strategy or 'first'} contact sent" if strategy else "first contact sent"
+    elif contact == "started":
+        contact_part = f"{strategy or 'first'} contact started, not delivered yet" if strategy else "first contact started, not delivered yet"
+    elif contact == "failed":
+        err = (rec.get("last_contact_error") or "").strip()
+        contact_part = f"{strategy or 'first'} contact failed" + (f" ({err})" if err else "")
+    elif strategy:
+        contact_part = f"{strategy} contact chosen, not started yet"
+    else:
+        contact_part = "contact not started yet"
+    return f"{friend_part} · {contact_part}"
+
+
+def _owner_delivered(rec: dict) -> bool:
+    """True when this record's first approach really landed — a
+    Messenger message with delivery 'sent' (and not unverified),
+    or a comment action in a posted state. Only then is a
+    duplicate takeover refused: sending again would double-contact
+    the person."""
+    if rec.get("contact_state") == "sent":
+        return True
+    tid = rec.get("thread_id") or ""
+    strategy = rec.get("strategy") or ""
+    if strategy == "comment":
+        action = db.get_comment_action(tid)
+        return bool(action and action.get("state") in
+                    ("posted", "followed-up", "replied", "they-messaged", "no-response"))
+    sent = [m for m in db.list_chat_messages(tid)
+            if m.get("role") == "agent" and m.get("delivery") == "sent"]
+    if not sent:
+        return False
+    thread = db.get_chat_thread(tid) or {}
+    if thread.get("unverified"):
+        sent = sent[:-1]  # the latest sent row is the unverified one
+    return bool(sent)
+
+
+def duplicate_review(thread_id: str) -> dict:
+    """The duplicate review for one thread: which account already
+    tried this person and the point it reached. A thread that is
+    not a duplicate reports ``duplicate: False`` — the caller never
+    has to guess from a bare "duplicate" rejection."""
+    rec = _load(thread_id)
+    if not rec:
+        return {"duplicate": False, "threadId": thread_id, "reason": "client is not registered"}
+    owner_id = rec.get("duplicate_of") or ""
+    owner = _load(owner_id) if owner_id else None
+    if rec.get("stage") != "duplicate" or not owner:
+        return {"duplicate": False, "threadId": thread_id,
+                "stage": rec.get("stage") or "",
+                "reviewed": rec.get("duplicate_reviewed") or ""}
+    last_event = ""
+    try:
+        events = db.list_chat_events(owner_id)
+        if events:
+            last_event = str(events[-1].get("text") or "")
+    except Exception:  # noqa: BLE001 - the review never breaks on a timeline read
+        pass
+    return {
+        "duplicate": True,
+        "threadId": thread_id,
+        "duplicateOf": owner_id,
+        "accountId": owner.get("account_id") or "",
+        "profileName": owner.get("profile_name") or "",
+        "stage": owner.get("stage") or "",
+        "friendStatus": owner.get("friend_status") or "",
+        "strategy": owner.get("strategy") or "",
+        "contactState": owner.get("contact_state") or "",
+        "pointReached": f"Account {owner.get('account_id') or '?'} already tried this person — {_point_reached(owner)}",
+        "lastEvent": last_event,
+        "reviewed": rec.get("duplicate_reviewed") or "",
+    }
+
+
+def resolve_duplicate(thread_id: str, decision: str) -> dict:
+    """Act on a duplicate review. ``decision`` is "continue" (this
+    account takes over: the claim moves here, the first account
+    becomes the duplicate, and this thread's queued contact can
+    dispatch) or "keep-original" (the duplicate is closed: its
+    queued payload is dropped so the pump never dispatches it).
+
+    Never stuck: either decision records ``duplicate_reviewed`` on
+    the record, so the thread stops awaiting review. Never a double
+    contact: when the first account already delivered, "continue"
+    refuses the takeover and reports ``alreadyContacted`` instead —
+    the duplicate is closed with that reason and nothing is sent
+    a second time."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return {"ok": False, "reason": "client is not registered"}
+        if rec.get("stage") != "duplicate":
+            return {"ok": False, "reason": "this client is not a duplicate",
+                    "review": duplicate_review(thread_id)}
+        decision = (decision or "").strip().lower()
+        if decision not in ("continue", "keep-original"):
+            return {"ok": False, "reason": "decision must be 'continue' or 'keep-original'"}
+        owner_id = rec.get("duplicate_of") or ""
+        owner = _load(owner_id) if owner_id else None
+        if decision == "keep-original":
+            rec["duplicate_reviewed"] = "keep-original"
+            rec["pending_payload"] = {}
+            _save(rec)
+            _event(thread_id, "info",
+                   "Duplicate reviewed — keeping the first account's attempt, this one is closed")
+            return {"ok": True, "keptOriginal": True, "review": duplicate_review(thread_id)}
+        if owner and _owner_delivered(owner):
+            rec["duplicate_reviewed"] = "already-contacted"
+            _save(rec)
+            point = _point_reached(owner)
+            _event(thread_id, "info",
+                   f"Duplicate reviewed — already contacted by account {owner.get('account_id') or '?'} ({point}), nothing sent twice")
+            return {"ok": False, "alreadyContacted": True,
+                    "reason": f"Already contacted by account {owner.get('account_id') or '?'} — {point}",
+                    "review": duplicate_review(thread_id)}
+        # Take over: the claim moves to this thread, the first
+        # account's record becomes the duplicate (so it can never
+        # contact the same person too).
+        pkey = rec.get("person_key") or ""
+        if pkey:
+            db.set_setting(f"outreach_person:{pkey}", thread_id)
+        if owner:
+            owner["stage"] = "duplicate"
+            owner["duplicate_of"] = thread_id
+            owner["duplicate_reviewed"] = ""
+            _save(owner)
+            _event(owner_id, "info",
+                   f"Duplicate reviewed — account {rec.get('account_id') or '?'} takes over this person")
+        friend = (rec.get("friend_status") or "").strip().lower()
+        rec["stage"] = "friend_done" if (friend in FRIEND_OK or friend == "follow"
+                                         or rec.get("friend_bypassed")) else "friend_pending"
+        rec["duplicate_of"] = ""
+        rec["duplicate_reviewed"] = "continue"
+        _save(rec)
+        _event(thread_id, "info",
+               f"Duplicate reviewed — this account takes over from account {owner.get('account_id') or '?'}"
+               if owner else "Duplicate reviewed — this account takes over")
+        return {"ok": True, "record": rec, "review": duplicate_review(thread_id)}
+
+
 def mark_contact_delivered(thread_id: str) -> dict | None:
     """The first approach really landed (a Messenger message with
     delivery 'sent', or a comment action 'posted'): only now is the

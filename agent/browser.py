@@ -566,6 +566,7 @@ class BrowserManager:
                 user_data_dir=str(pdir),
                 headless=not headed,
                 viewport={"width": 1280, "height": 800},
+                timeout=60000,
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--no-first-run",
@@ -633,7 +634,7 @@ class BrowserManager:
             )
         playwright = self._get_playwright()
         try:
-            bb_browser = playwright.chromium.connect_over_cdp(ws)
+            bb_browser = playwright.chromium.connect_over_cdp(ws, timeout=30000)
         except Exception as exc:
             raise RuntimeError(
                 "Could not connect to the BitBrowser profile: "
@@ -908,11 +909,13 @@ class BrowserManager:
         session = self._sessions.get(account_name)
         return bool(session.get("headed")) if session else False
 
-    def relaunch(self, account_name: str) -> bool:
+    def relaunch(self, account_name: str, timeout: float = 30) -> bool:
         """Close the account's browser and launch it fresh (headless).
 
-        Returns True when the new browser connection is alive. This
-        restarts the BROWSER only — the agent process keeps running.
+        Returns True when the new browser connection is alive, False
+        when the relaunch does not finish within ``timeout`` seconds
+        (a wedged browser thread must never freeze the caller
+        forever — the start-queue loop calls this on an empty page).
         A launch failure (e.g. profile in use) raises instead of
         returning a dead browser.
         """
@@ -927,9 +930,13 @@ class BrowserManager:
         # Closing the session mid-scrape would kill the scrape's page: queue it
         # with the background work (it runs between two jobs, never at a safe point).
         future = self._executor.submit(_relaunch, PRIORITY_BACKGROUND)
-        return bool(future.result())
+        try:
+            return bool(future.result(timeout=timeout))
+        except TimeoutError:
+            _log(f"Browser relaunch for {account_name} timed out after {timeout}s - the browser thread is wedged")
+            return False
 
-    def close(self, account_name: str) -> None:
+    def close(self, account_name: str, timeout: float = 30) -> None:
         """Close one account's browser context (its window + session)."""
         if self._closed:
             return
@@ -938,7 +945,11 @@ class BrowserManager:
             self._close_session_locked(account_name)
 
         future = self._executor.submit(_close, PRIORITY_BACKGROUND)
-        future.result()
+        try:
+            future.result(timeout=timeout)
+        except Exception:
+            # Closing must never hang the caller on a wedged thread.
+            pass
 
     def shutdown(self) -> None:
         """Close every account context, stop Playwright, stop the thread."""

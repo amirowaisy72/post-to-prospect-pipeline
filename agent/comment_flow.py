@@ -29,6 +29,7 @@ import db
 import local_llm
 import safety
 import selfheal
+import shots
 
 DEFAULT_COMMENT_CAP = 15
 COMMENT_DELAY = (30, 90)
@@ -310,6 +311,16 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
             comment_url = ""
         if comment_links.is_profile_url(post_url):
             post_url = ""
+        if (not comment_url or not comment_links.has_comment_id(comment_url)) and post_url:
+            # Only a post URL was stored (the source was synced, so
+            # the comment id is in the database): resolve the exact
+            # comment permalink, so "Check it on Facebook" opens the
+            # comment itself, never the post (Atharv).
+            found = comment_links.find(
+                db, it.get("profileUrl") or "", it.get("profileName") or "",
+                post_url, "", (it.get("sourceText") or "",))
+            if found:
+                comment_url = found
         if not (comment_url or post_url):
             rejected.append({"threadId": tid, "reason": "no comment or post link - re-sync the source"})
             continue
@@ -551,7 +562,9 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                                      last_error="")
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
             label = "Commented on their post" if a.get("source_type") == "post" else "Replied to their comment"
-            db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}")
+            # Proof: the comment as Facebook shows it at this moment.
+            shot = shots.save(page, a["thread_id"], "comment-sent")
+            db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}", shot=shot)
             posted += 1
         elif _is_pending(detail):
             # Pending is a wait, not a failure and not a send: the comment
@@ -562,8 +575,10 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             db.upsert_comment_action(a["thread_id"], state="pending", posted_text=text,
                                      commented_at=_iso(), last_error=detail)
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
+            shot = shots.save(page, a["thread_id"], "comment-pending")
             db.add_chat_event(a["thread_id"], "comment",
-                              f"Comment is pending approval on Facebook {_now().strftime('%H:%M')} - will show as sent once Facebook publishes it")
+                              f"Comment is pending approval on Facebook {_now().strftime('%H:%M')} - will show as sent once Facebook publishes it",
+                              shot=shot)
         else:
             attempts = int(a.get("attempts") or 0) + 1
             # Continuous auto-retry (1.8.26): a transient failure is
@@ -577,16 +592,19 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                     a["thread_id"], attempts=attempts, last_error=detail,
                     state="failed",
                 )
+                shot = shots.save(page, a["thread_id"], "comment-rejected")
                 db.add_chat_event(a["thread_id"], "error",
-                                  f"Comment not posted ({DECLINED})")
+                                  f"Comment not posted ({DECLINED})", shot=shot)
             else:
                 _set_retry_in(a["thread_id"], _backoff_for_attempt(attempts))
                 db.upsert_comment_action(
                     a["thread_id"], attempts=attempts, last_error=detail,
                     state="approved",
                 )
+                shot = shots.save(page, a["thread_id"], "comment-failed")
                 db.add_chat_event(a["thread_id"], "retry",
-                                  f"Comment not posted ({selfheal.plain_error(detail)}) - trying again automatically")
+                                  f"Comment not posted ({selfheal.plain_error(detail)}) - trying again automatically",
+                                  shot=shot)
     return posted
 
 
@@ -687,12 +705,14 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 act = {}
             if act.get("declined"):
                 db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
-                db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})")
+                shot = shots.save(page, tid, "comment-rejected")
+                db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
             elif act.get("ours_found") and not act.get("ours_pending"):
                 db.upsert_comment_action(tid, state="posted", last_error="",
                                          commented_at=_iso(now),
                                          followup_at=_iso(now + timedelta(hours=FOLLOWUP_AFTER_HOURS)))
-                db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}")
+                shot = shots.save(page, tid, "comment-sent")
+                db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}", shot=shot)
             continue
         db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing")
         # (a)(b) replies and reactions under the comment
@@ -702,7 +722,8 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             act = {}
         if act.get("declined"):
             db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
-            db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})")
+            shot = shots.save(page, tid, "comment-rejected")
+            db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
             continue
         replies = act.get("replies") or []
         if len(replies) > int(a.get("seen_replies") or 0):
@@ -742,7 +763,8 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                                                  a.get("profile_name") or "", a.get("source_type") == "post", ctx)
                 if ok:
                     db.upsert_comment_action(tid, state="followed-up", posted_text=a.get("posted_text") or text)
-                    db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}")
+                    shot = shots.save(page, tid, "comment-sent")
+                    db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}", shot=shot)
                     summary["followups"] += 1
         elif silent and a["state"] == "followed-up" and age_h >= NO_RESPONSE_AFTER_HOURS:
             db.upsert_comment_action(tid, state="no-response")

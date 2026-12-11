@@ -222,17 +222,25 @@ def _worker(monkeypatch):
     return w
 
 
-def test_not_found_after_reload_is_sent_not_verified(monkeypatch):
+def test_not_found_after_reload_is_not_sent_but_marked_unverified(monkeypatch):
+    """The reload cannot find the message: it is NOT sent (the old
+    build reported True / "sent (not verified yet)" and the contact
+    was marked delivered, so nothing ever retried it — AWAIS /
+    Nhlaka). The retry re-reads the thread first (checkSent), so
+    nothing is ever typed twice; ctx["unverified"] stays set so the
+    watcher can still confirm or downgrade it."""
     w, page, ctx = _worker(monkeypatch), SendPage(), {}
-    assert w.send_thread_message(page, THREAD, TEXT, ctx) == (True, "sent (not verified yet)")
+    assert w.send_thread_message(page, THREAD, TEXT, ctx) == (
+        False, "sent but not confirmed after reload - could not verify the message in Messenger")
     assert ctx["unverified"] is True and page.pressed == 1
 
 
-def test_a_crash_after_enter_still_counts_as_sent(monkeypatch):
+def test_a_crash_after_enter_is_not_sent_but_marked_unverified(monkeypatch):
     w, page, ctx = _worker(monkeypatch), SendPage(explode_after_enter=True), {}
     monkeypatch.setattr(w, "message_limit_reached", lambda p: (_ for _ in ()).throw(RuntimeError("gone")))
     ok, detail = w.send_thread_message(page, THREAD, TEXT, ctx)
-    assert ok and "not verified" in detail
+    assert not ok and "could not verify" in detail
+    assert ctx["unverified"] is True
 
 
 def test_text_left_in_the_box_means_not_sent(monkeypatch):
