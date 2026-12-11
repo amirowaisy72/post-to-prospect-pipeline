@@ -813,11 +813,15 @@ class TestChatEndpoints:
         assert msg["delivery"] == "failed"
 
     def test_start_409_while_another_start_runs(self, monkeypatch):
+        # 1.8.26: a busy agent no longer answers 409 "agent busy" —
+        # the send is queued automatically and goes out by itself.
         client, main = self._client()
         _seed_thread()  # legacy already-active chat (direct send path)
         monkeypatch.setattr(main, "_chat_start_busy", True)
+        monkeypatch.setattr(main, "_chat_start_busy_since", __import__("time").monotonic())
         r = client.post("/chat/start", json=self._start_body())
-        assert r.status_code == 409
+        assert r.status_code == 202
+        assert r.json().get("status") == "queued"
 
     def test_watch_validation(self):
         client, _main = self._client()

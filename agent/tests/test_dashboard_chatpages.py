@@ -130,3 +130,22 @@ def test_a_posted_comment_counts_as_started_and_funnel_never_inverts():
     db.upsert_comment_action("c1", account_id="a", state="posted")
     st = dashboard_api.compute_stats(db, "a")
     assert st["inInbox"] == 1 and st["chatting"] == 1
+
+
+def test_inbox_counts_only_visible_chats_not_duplicates_or_ghosts():
+    """Live fault: Dashboard Inbox showed 7 while the Inbox
+    sidebar/list showed 4. Duplicates (same profile link twice)
+    count once; link-less rows with nothing in them count not at
+    all; a link-less row with a real message still counts."""
+    db.upsert_chat_thread("t1", "a", "https://www.facebook.com/ann", "Ann", "comment", "x", status="active")
+    db.upsert_chat_thread("t2", "b", "https://www.facebook.com/ann/", "Ann", "comment", "x", status="active")
+    db.upsert_chat_thread("t6", "a", "https://www.facebook.com/ann", "Ann", "comment", "x", status="active")
+    db.upsert_chat_thread("t3", "a", "", "Ghost", "comment", "x", status="starting")
+    db.upsert_chat_thread("t4", "a", "", "Real", "comment", "x", status="active")
+    db.save_chat_message("m4", "t4", "candidate", "hello", "received")
+    db.upsert_chat_thread("t5", "a", "https://www.facebook.com/bob", "Bob", "comment", "x", status="active")
+    st = dashboard_api.compute_stats(db, "")
+    assert st["inInbox"] == 4, st  # Ann in a + Ann in b + Real + Bob; Ghost excluded, Ann twice in a once
+    assert st["activeChats"] == 4
+    per = {p["accountId"]: p for p in st["perAccount"]}
+    assert per["a"]["inInbox"] == 3 and per["b"]["inInbox"] == 1

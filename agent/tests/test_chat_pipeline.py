@@ -273,7 +273,10 @@ def test_stop_prevents_sending():
     assert page.sent_texts == []
 
 
-def test_failed_send_waits_then_gives_up_after_three_tries(monkeypatch):
+def test_failed_send_keeps_retrying_instead_of_giving_up(monkeypatch):
+    # 1.8.26 continuous auto-retry: a failed reply is never dropped
+    # after 3 tries — it is kept and deferred with backoff, so the
+    # agent keeps trying until it goes through.
     _thread("t1", THREAD_URL, "A")
     _ready("t1", "Reply A.", "2026-11-24T10:00:00.000000")
     page = _page([(THREAD_URL, "A", "x")], False)
@@ -285,14 +288,13 @@ def test_failed_send_waits_then_gives_up_after_three_tries(monkeypatch):
     assert s["errors"] and db.get_reply("t1")["retry_after"]  # backs off
     s2 = _pass(page)  # still inside the wait: not tried again
     assert not s2["errors"]
-    for _ in range(2):  # time passes: tried again, then given up
+    for _ in range(3):  # time passes: tried again and again, never dropped
         row = db.get_reply("t1")
-        if row is None:
-            break
+        assert row is not None, "a failed reply must be kept, not deleted"
         db.defer_reply("t1", "2000-01-01T00:00:00.000000")
         _pass(page)
-    assert db.get_reply("t1") is None
-    assert "reply not sent" in (db.get_chat_thread("t1")["last_error"] or "")
+    row = db.get_reply("t1")
+    assert row is not None and row["retry_after"]
 
 
 # ----------------------------------------------------------------------

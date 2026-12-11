@@ -204,16 +204,34 @@ class TestQueueLoop:
     def test_a_normal_failure_does_not_end_the_batch(self, monkeypatch):
         import selfheal
 
-        monkeypatch.setattr(selfheal, "OTHER_RETRY_SECONDS", 0)  # retry at once in the test
-        main, calls, _ = self._main(
-            monkeypatch, outcome={"thread-1": "message box not found"})
+        # 1.8.26: continuous auto-retry — thread-1 fails twice, then
+        # succeeds on its own retry; thread-2 is never blocked, and
+        # nothing ends up a terminal "failed" Problem.
+        monkeypatch.setattr(selfheal, "BACKOFF_SECONDS", (0, 0, 0))
+        monkeypatch.setattr(selfheal, "OTHER_RETRY_SECONDS", 0)
+        monkeypatch.setattr(selfheal, "CONTINUOUS_RETRY_CAP_SECONDS", 0)
+        main, calls, _ = self._main(monkeypatch)
+        orig_run = main._run_chat_start
+
+        tries = {"n": 0}
+
+        def flaky_run(payload):
+            if payload["threadId"] == "thread-1" and tries["n"] < 2:
+                tries["n"] += 1
+                calls.append(payload["threadId"])
+                db.set_chat_thread("thread-1", status="failed",
+                                   last_error="message box not found")
+                main._chat_start_busy = False
+                main._chat_start_thread_id = ""
+            else:
+                orig_run(payload)
+
+        monkeypatch.setattr(main, "_run_chat_start", flaky_run)
         chat.enqueue_starts(_payloads(2))
         main._start_queue_loop()
-        # thread-2 is NOT blocked by thread-1's trouble; thread-1 is retried (self-healing)
-        # and finally left Failed after the maximum number of tries
         assert calls[:2] == ["thread-1", "thread-2"]
-        assert calls.count("thread-1") == selfheal.MAX_ATTEMPTS
-        assert db.get_chat_thread("thread-1")["status"] == "failed"
+        assert calls.count("thread-1") == 3  # two failures, third try sent
+        assert db.get_chat_thread("thread-1")["status"] == "active"
 
     def test_stop_before_start_sends_nothing(self, monkeypatch):
         main, calls, _ = self._main(monkeypatch)

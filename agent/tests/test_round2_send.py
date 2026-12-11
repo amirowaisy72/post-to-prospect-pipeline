@@ -167,18 +167,20 @@ def test_empty_page_relaunches_with_growing_backoff():
         assert step["action"] == "retry" and step.get("relaunch")
         waits.append(step["wait"])
     assert waits == sorted(waits) and waits[0] < waits[-1]
-    # Round 3: three tries in total, then the chat is a Problem
-    assert selfheal.next_step("page did not load (state: empty)", 3)["action"] == "fail"
+    # 1.8.26: continuous auto-retry — it keeps trying by itself
+    # with capped backoff, never a terminal Problem after 3 tries.
+    step = selfheal.next_step("page did not load (state: empty)", 3)
+    assert step["action"] == "retry" and step.get("check_sent")
 
 
 def test_cannot_confirm_is_a_problem_after_the_ladder_and_unknown_stays_queued():
     s = selfheal.next_step("cannot confirm the open chat", 1)
-    assert s["action"] == "fail" and s["kind"] == selfheal.CANNOT_CONFIRM  # the ladder already tried 3 ways
+    assert s["action"] == "retry" and s["kind"] == selfheal.CANNOT_CONFIRM  # re-tried with check-first, never typed twice
     s = selfheal.next_step("this person cannot be messaged (privacy)", 1)
     assert s["action"] == "fail" and s["kind"] == selfheal.UNAVAILABLE
     s = selfheal.next_step("weird failure", 1)
     assert s["action"] == "retry" and s["check_sent"]  # looks for the text first
-    assert selfheal.next_step("weird failure", selfheal.MAX_ATTEMPTS)["action"] == "fail"
+    assert selfheal.next_step("weird failure", selfheal.MAX_ATTEMPTS)["action"] == "retry"
 
 
 def test_human_and_rate_limit_do_not_retry_blindly():

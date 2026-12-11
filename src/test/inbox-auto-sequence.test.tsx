@@ -127,7 +127,7 @@ describe("Inbox auto sequence (1.8.25)", () => {
     expect(screen.getAllByRole("button", { name: "Auto mode" }).length).toBeGreaterThan(0);
   });
 
-  it("a stuck first message (pending-messenger) offers Retry next to Cancel", async () => {
+  it("a stuck first message (pending-messenger) auto-retries — no manual Retry button", async () => {
     const stuck = seedState();
     stuck.threads = [{ ...stuck.threads[0]!, status: "active" }];
     stuck.chatMessages = [
@@ -141,19 +141,108 @@ describe("Inbox auto sequence (1.8.25)", () => {
       },
     ];
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
-    const fetchMock = agentFetch();
+    vi.stubGlobal("fetch", agentFetch());
+    await renderAt("/inbox");
+    fireEvent.click(await screen.findByText("Zainab"));
+    expect(await screen.findByText(/Auto retrying — the agent keeps trying until this is sent/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
+
+  it("hides Recheck friend once the live status is Friend request sent", async () => {
+    // Live fault: the header badge said "Friend request sent"
+    // (live agent status) while "Recheck friend" still showed next
+    // to it, because the button only checked the stored thread
+    // field — which never becomes "sent". Only the sent badge shows.
+    const stuck = seedState();
+    stuck.threads = [{ ...stuck.threads[0]!, status: "active" }];
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes("/health")) {
+        return jsonResponse({ chat: { watching: true, threads: 0 } });
+      }
+      if (String(url).includes("/chat/threads")) {
+        return jsonResponse({
+          watching: true,
+          threads: [{
+            threadId: "thread-1", accountId: "acc-1",
+            profileUrl: "https://www.facebook.com/zainab.ansari",
+            profileName: "Zainab", status: "active", channel: "messenger",
+            friend: "sent", friendStatus: "sent",
+            friendDetail: "Friend request sent",
+            comment: null, review: null, messages: [], events: [],
+          }],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
     vi.stubGlobal("fetch", fetchMock);
     await renderAt("/inbox");
     fireEvent.click(await screen.findByText("Zainab"));
-    const retry = await screen.findByRole("button", { name: "Retry" });
-    expect(retry).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
-    fireEvent.click(retry);
-    await waitFor(() => {
-      const start = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/chat/start"));
-      expect(start).toBeDefined();
+    // Compact badge shows the short label; the full detail is only
+    // the hover tooltip.
+    await waitFor(() => expect(screen.getAllByText("Friend: sent").length).toBeGreaterThan(0), { timeout: 15000 });
+    expect(document.querySelector('[title="Friend request sent"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Recheck friend" })).toBeNull();
+  }, 20000);
+
+  it("collapses per-minute watch checks to one Last checked line", async () => {
+    // Live fault: a comment chat showed a "Checked Inbox, Requests
+    // and Spam: nothing" row for every minute the watcher ran.
+    // Only the latest check shows, as one quiet line; real events
+    // (a reply) still show.
+    const stuck = seedState();
+    stuck.threads = [{ ...stuck.threads[0]!, status: "active" }];
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
+    const events = [
+      { id: "e1", kind: "check", text: "Checked Inbox, Requests and Spam: nothing", createdAt: "2026-12-11T10:00:00.000Z", count: 1 },
+      { id: "e2", kind: "check", text: "Checked Inbox, Requests and Spam: nothing", createdAt: "2026-12-11T10:01:00.000Z", count: 1 },
+      { id: "e3", kind: "check", text: "Checked Inbox, Requests and Spam: nothing", createdAt: "2026-12-11T10:02:00.000Z", count: 1 },
+      { id: "e4", kind: "reply", text: "Reply received from Zainab: hello", createdAt: "2026-12-11T10:03:00.000Z", count: 1 },
+    ];
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes("/health")) {
+        return jsonResponse({ chat: { watching: true, threads: 0 } });
+      }
+      if (String(url).includes("/chat/threads")) {
+        return jsonResponse({
+          watching: true,
+          threads: [{
+            threadId: "thread-1", accountId: "acc-1",
+            profileUrl: "https://www.facebook.com/zainab.ansari",
+            profileName: "Zainab", status: "active", channel: "comment",
+            friend: "", friendStatus: "queued", friendDetail: "Friend request: queued",
+            comment: null, review: null, messages: [], events,
+          }],
+        });
+      }
+      return jsonResponse({}, 404);
     });
-  });
+    vi.stubGlobal("fetch", fetchMock);
+    await renderAt("/inbox");
+    fireEvent.click(await screen.findByText("Zainab"));
+    await waitFor(() => expect(screen.getByText(/Reply received from Zainab/)).toBeInTheDocument(), { timeout: 15000 });
+    expect(screen.getAllByText(/Last checked Inbox, Requests and Spam/).length).toBe(1);
+    expect(screen.queryByText(/Checked Inbox, Requests and Spam: nothing/)).toBeNull();
+  }, 20000);
+
+  it("a chat whose thread lost its profile link still links via its lead", async () => {
+    // Live fault: some chats showed no clickable Facebook profile
+    // link. The header name links to the lead's profile (matched by
+    // name in the same account) and the list row has a profile icon.
+    const stuck = seedState();
+    stuck.threads = [{ ...stuck.threads[0]!, status: "active", profileUrl: "" }];
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
+    vi.stubGlobal("fetch", agentFetch());
+    await renderAt("/inbox");
+    fireEvent.click(await screen.findByText("Zainab"));
+    const links = await screen.findAllByRole("link", { name: /Zainab/ });
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) {
+      expect(link.getAttribute("href")).toBe("https://www.facebook.com/zainab.ansari");
+    }
+    expect(screen.getByRole("link", { name: /Open Facebook profile of Zainab/ })).toBeInTheDocument();
+  }, 20000);
 
   it("Recheck friend re-reads the profile and reports a late-confirmed send", async () => {
     const fetchMock = vi.fn(async (url: string) => {

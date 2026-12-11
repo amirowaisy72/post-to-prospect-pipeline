@@ -82,7 +82,24 @@ def human_kind(detail: str) -> str:
 BACKOFF_SECONDS = (20, 60, 180)
 # An unknown failure keeps the item queued and tries again later.
 OTHER_RETRY_SECONDS = 600
-MAX_ATTEMPTS = 3  # Round 3: at most 3 tries in total, then the chat is a Problem
+# Continuous auto-retry (1.8.26): a retryable failure is retried
+# forever with backoff capped at 30 minutes — the agent keeps
+# trying by itself until the task completes, so no manual Retry
+# button is ever needed. Only a real terminal outcome (owner
+# stopped, person cannot be messaged) ends a send; human-only
+# problems wait for the owner and resume automatically.
+MAX_ATTEMPTS = 3  # first 3 tries use the short backoff above
+CONTINUOUS_RETRY_CAP_SECONDS = 1800
+
+
+def continuous_backoff(attempt: int) -> int:
+    """Backoff before retry number ``attempt`` (1-based): grows
+    20s → 60s → 180s → 600s, then caps at 30 minutes."""
+    if attempt <= len(BACKOFF_SECONDS):
+        return BACKOFF_SECONDS[attempt - 1]
+    if attempt == len(BACKOFF_SECONDS) + 1:
+        return OTHER_RETRY_SECONDS
+    return CONTINUOUS_RETRY_CAP_SECONDS
 
 
 def backoff_for(attempt: int) -> int:
@@ -99,25 +116,20 @@ def next_step(detail: str, attempt: int) -> dict:
         return {"action": "human", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
     if kind == RATE_LIMIT:
         return {"action": "pause", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
-    if kind == MAYBE_SENT:
-        # NEVER resent by itself: only the owner's explicit click can send again.
-        return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
-    if kind in (CAP, STOPPED, UNAVAILABLE):
+    if kind == CAP:
+        # Daily cap: the send queue marks it failed for today; the
+        # stuck-send sweep in main.py revives it on a new UTC day.
         return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": False}
-    if kind == CANNOT_CONFIRM:
-        # The ladder in chat_open already tried 3 different ways once each.
-        return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": True}
-    if attempt >= MAX_ATTEMPTS:
-        return {"action": "fail", "kind": kind, "wait": 0, "strict": True, "check_sent": True}
-    if kind == EMPTY_PAGE:
-        return {
-            "action": "retry", "kind": kind, "wait": backoff_for(attempt),
-            "strict": False, "check_sent": False, "relaunch": True,
-        }
-    # OTHER: look for the text before anything is re-sent.
+    if kind in (STOPPED, UNAVAILABLE):
+        return {"action": "fail", "kind": kind, "wait": 0, "strict": False, "check_sent": False}
+    # Everything retryable retries forever with capped backoff.
+    # MAYBE_SENT / CANNOT_CONFIRM: check first (check_sent) so a
+    # retry never types a message that already went out; the
+    # opener ladder is re-run with the strict way each time.
     return {
-        "action": "retry", "kind": kind, "wait": OTHER_RETRY_SECONDS if kind == OTHER else backoff_for(attempt),
+        "action": "retry", "kind": kind, "wait": continuous_backoff(attempt),
         "strict": True, "check_sent": True,
+        "relaunch": kind == EMPTY_PAGE,
     }
 
 

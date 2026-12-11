@@ -836,9 +836,13 @@ def upsert_chat_thread(
             "created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
-            "account_id=excluded.account_id, "
-            "profile_url=excluded.profile_url, "
-            "profile_name=excluded.profile_name, "
+            # Never wipe a stored profile link / name / account with an
+            # empty re-upsert: a later call that does not carry the
+            # profile URL (watch rows, re-registrations) left chats
+            # with no clickable Facebook link at all.
+            "account_id=COALESCE(NULLIF(excluded.account_id, ''), chat_threads.account_id), "
+            "profile_url=COALESCE(NULLIF(excluded.profile_url, ''), chat_threads.profile_url), "
+            "profile_name=COALESCE(NULLIF(excluded.profile_name, ''), chat_threads.profile_name), "
             "source_type=excluded.source_type, "
             "source_text=excluded.source_text, status=excluded.status, "
             "messenger_thread_url=COALESCE(excluded.messenger_thread_url, "
@@ -984,9 +988,14 @@ def add_chat_event(thread_id, kind, text, created_at=None, shot=""):
                 if r["kind"] == "sent":
                     break
                 if r["kind"] == kind and _issue_of(r["text"]) == _issue_of(text):
+                    # Routine watch checks ("Checked Inbox, Requests and
+                    # Spam: nothing") run every minute: one row per chat,
+                    # refreshed in place — never a new row per pass, and
+                    # no meaningless "(tried N times)" counter.
+                    new_count = 1 if kind == "check" else r["count"] + 1
                     conn.execute(
                         "UPDATE chat_events SET count=?, text=?, created_at=?, shot=CASE WHEN ?='' THEN shot ELSE ? END WHERE id=?",
-                        (r["count"] + 1, text or "", created_at, shot or "", shot or "", r["id"]),
+                        (new_count, text or "", created_at, shot or "", shot or "", r["id"]),
                     )
                     return
         conn.execute(
@@ -1004,7 +1013,7 @@ def drop_unsent_agent_messages(thread_id):
         )
 
 
-_ONE_LINE_KINDS = ("retry", "problem", "limit", "error")
+_ONE_LINE_KINDS = ("retry", "problem", "limit", "error", "check")
 
 
 def _issue_of(text) -> str:
@@ -1027,7 +1036,7 @@ def merge_repeated_events():
             key = (r["thread_id"], r["kind"], _issue_of(r["text"]))
             old = keep.get(key)
             if old:
-                r["count"] = old["count"] + r["count"]
+                r["count"] = 1 if r["kind"] == "check" else old["count"] + r["count"]
                 conn.execute("DELETE FROM chat_events WHERE id=?", (old["id"],))
                 conn.execute("UPDATE chat_events SET count=? WHERE id=?", (r["count"], r["id"]))
             keep[key] = r

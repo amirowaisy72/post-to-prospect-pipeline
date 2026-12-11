@@ -43,7 +43,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/page-header";
 import { tAgent, useLang, useT } from "@/lib/i18n";
-import { dailyChatLimit, leadForThread, outreachSettings, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
+import { dailyChatLimit, leadForThread, outreachSettings, profileUrlForThread, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
 
@@ -358,6 +358,41 @@ function InboxPage() {
     if (th.friend === "sent") return t("Friend request sent");
     return t("Friend request: queued");
   };
+  // Compact friend status for list/header badges: one short label
+  // ("Friend: sent"), button-sized — the full detail lives only in
+  // the hover tooltip, so long failure text never stretches the row.
+  const friendShortOf = (th: ChatThread) => {
+    const live = liveInfo[th.id];
+    const state = live?.friendStatus || th.friend || "queued";
+    const short: Record<string, string> = {
+      sent: t("Friend: sent"),
+      friends: t("Friend: friends"),
+      trying: t("Friend: trying"),
+      failed: t("Friend: failed"),
+      queued: t("Friend: queued"),
+      waiting: t("Friend: waiting"),
+      capped: t("Friend: daily limit"),
+      off: t("Friend: off"),
+      blocked: t("Friend: blocked"),
+      unavailable: t("Friend: unavailable"),
+    };
+    return short[state] ?? t("Friend: queued");
+  };
+  // The badge above reads the LIVE agent status, so the Recheck
+  // button must use the same source: the stored thread field is
+  // stale/empty even after the request went out, which left the
+  // button sitting next to a "Friend request sent" badge.
+  const friendSent = (th: ChatThread) => {
+    const live = liveInfo[th.id];
+    return (
+      th.friend === "sent" ||
+      th.friend === "friends" ||
+      live?.friend === "sent" ||
+      live?.friend === "friends" ||
+      live?.friendStatus === "sent" ||
+      live?.friendStatus === "friends"
+    );
+  };
   const selCommentUrl = selected?.commentUrl || selLead?.commentUrl || "";
   const selPostUrl = selLead?.sourcePostUrl || selected?.sourceUrl || "";
   // The comment flow needs the group to be Joined: ask the agent when a Not started chat is open.
@@ -662,9 +697,15 @@ function InboxPage() {
     | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean } }
     | { kind: "comment"; at: string };
   const posted = selLive?.comment?.postedText ? selLive.comment : null;
+  // Routine watch checks ("Checked Inbox, Requests and Spam:
+  // nothing") run every minute: show only the latest one, as one
+  // quiet "last checked" line — never a row per check.
+  const liveEvents = selLive?.events ?? [];
+  const lastCheckIdx = liveEvents.map((e) => e.kind).lastIndexOf("check");
+  const shownEvents = liveEvents.filter((e, i) => e.kind !== "check" || i === lastCheckIdx);
   const timeline: TimelineRow[] = [
     ...shownMessages.map((m): TimelineRow => ({ kind: "msg", at: m.createdAt, m })),
-    ...(selLive?.events ?? []).map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
+    ...shownEvents.map((e): TimelineRow => ({ kind: "event", at: e.createdAt, e })),
     ...(posted ? [{ kind: "comment" as const, at: posted.commentedAt ?? selected?.createdAt ?? "" }] : []),
   ].sort((a, b) => a.at.localeCompare(b.at));
 
@@ -887,9 +928,9 @@ function InboxPage() {
                             )}
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
-                            <Badge variant="outline" className="gap-1" title={t("Sent automatically — no click needed")}>
+                            <Badge variant="outline" className="gap-1" title={t(friendStatusOf(th))}>
                               <UserPlus className="size-3" />
-                              {t(friendStatusOf(th))}
+                              {friendShortOf(th)}
                             </Badge>
                             {needsApproval(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
                             {commentStatusOf(th) && (
@@ -907,6 +948,19 @@ function InboxPage() {
                           </span>
                         </span>
                       </button>
+                      {profileUrlForThread(state, th) && (
+                        <a
+                          href={profileUrlForThread(state, th)}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          title={t("Open Facebook profile")}
+                          aria-label={`${t("Open Facebook profile of")} ${th.profileName}`}
+                          className="m-1 grid size-7 shrink-0 place-items-center self-center rounded-md text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground focus:opacity-100 group-hover:opacity-100"
+                        >
+                          <ExternalLink className="size-3.5" />
+                        </a>
+                      )}
                       <Button
                         variant={armed ? "destructive" : "ghost"}
                         size="icon"
@@ -957,14 +1011,20 @@ function InboxPage() {
                 </Button>
                 <Avatar name={selected.profileName} size="lg" />
                 <div className="min-w-0 flex-1">
-                  <a
-                    href={selected.profileUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex max-w-full items-center gap-1 truncate text-sm font-semibold hover:text-primary"
-                  >
-                    <span className="truncate">{selected.profileName}</span> <ExternalLink className="size-3 shrink-0" />
-                  </a>
+                  {profileUrlForThread(state, selected) ? (
+                    <a
+                      href={profileUrlForThread(state, selected)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex max-w-full items-center gap-1 truncate text-sm font-semibold hover:text-primary"
+                    >
+                      <span className="truncate">{selected.profileName}</span> <ExternalLink className="size-3 shrink-0" />
+                    </a>
+                  ) : (
+                    <span className="inline-flex max-w-full items-center gap-1 truncate text-sm font-semibold">
+                      <span className="truncate">{selected.profileName}</span>
+                    </span>
+                  )}
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Badge variant={statusVariant(selected.status)}>{doneLabel(selected)}</Badge>
                     {channelBadge(selected)}
@@ -979,11 +1039,11 @@ function InboxPage() {
                     {commentStatusOf(selected)!.label}
                   </Badge>
                 )}
-                <Badge variant="outline" className="shrink-0 gap-1" title={t("Sent automatically — no click needed")}>
+                <Badge variant="outline" className="shrink-0 gap-1" title={t(friendStatusOf(selected))}>
                   <UserPlus className="size-3" />
-                  <span>{t(friendStatusOf(selected))}</span>
+                  <span>{friendShortOf(selected)}</span>
                 </Badge>
-                {selected.friend !== "sent" && selected.friend !== "friends" && (
+                {!friendSent(selected) && (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1284,8 +1344,16 @@ function InboxPage() {
                           </div>
                         )}
                         <p className={`py-0.5 text-center text-[11px] text-muted-foreground ${row.e.resolved ? "opacity-50" : ""}`}>
-                          · {tAgent(row.e.text)} · {timeOf(row.at)}
-                          {row.e.resolved ? ` · ${t("resolved")}` : ""}
+                          {row.e.kind === "check" ? (
+                            <>
+                              · {t("Last checked Inbox, Requests and Spam")} · {timeOf(row.at)} — {t("nothing new")}
+                            </>
+                          ) : (
+                            <>
+                              · {tAgent(row.e.text)} · {timeOf(row.at)}
+                              {row.e.resolved ? ` · ${t("resolved")}` : ""}
+                            </>
+                          )}
                         </p>
                         {row.e.shot && (
                           <div className="flex justify-center py-1">
@@ -1336,10 +1404,10 @@ function InboxPage() {
                             </span>
                           </p>
                           {mine && m.delivery === "pending-messenger" && (
-                            <div className="flex justify-end gap-2">
-                              <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
-                                <Send /> {sending ? t("Sending…") : t("Retry")}
-                              </Button>
+                            <div className="flex flex-col items-end gap-1">
+                              <p className="text-[11px] text-muted-foreground">
+                                {t("Auto retrying — the agent keeps trying until this is sent. No need to press anything.")}
+                              </p>
                               <Button variant="outline" size="sm" onClick={() => void cancelQueued(selected.id)}>
                                 {t("Cancel")}
                               </Button>

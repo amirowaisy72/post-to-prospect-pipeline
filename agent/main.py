@@ -1028,6 +1028,51 @@ def _valid_facebook_url(url) -> bool:
 # ----------------------------------------------------------------------
 _chat_start_busy = False
 _chat_start_thread_id = ""
+# When the start lock was taken (monotonic clock). A real first
+# message finishes in ~10-30s and the browser call is bounded at
+# 150s, so a lock older than 10 minutes is stale — the start thread
+# died or is wedged in the browser queue — and must not block
+# retries forever while the header says idle. (1.8.26 live fault:
+# Retry answered "agent busy" for hours though nothing was running.)
+_CHAT_START_BUSY_STALE_SECONDS = 600.0
+_chat_start_busy_since: float | None = None
+
+
+def _mark_chat_start_busy(thread_id: str) -> None:
+    global _chat_start_busy, _chat_start_thread_id, _chat_start_busy_since
+    _chat_start_busy = True
+    _chat_start_thread_id = thread_id
+    _chat_start_busy_since = time.monotonic()
+
+
+def _clear_chat_start_busy() -> None:
+    global _chat_start_busy, _chat_start_thread_id, _chat_start_busy_since
+    _chat_start_busy = False
+    _chat_start_thread_id = ""
+    _chat_start_busy_since = None
+
+
+def _chat_start_busy_live() -> bool:
+    """True only while a start is genuinely in flight."""
+    if not _chat_start_busy:
+        return False
+    since = _chat_start_busy_since
+    if since is not None and time.monotonic() - since > _CHAT_START_BUSY_STALE_SECONDS:
+        return False
+    return True
+
+
+def _clear_stale_chat_start_busy() -> bool:
+    """Drop a stale start lock so a wedged send can be retried.
+    Returns True when a stale lock was cleared."""
+    global _chat_start_busy, _chat_start_thread_id, _chat_start_busy_since
+    if _chat_start_busy and not _chat_start_busy_live():
+        agent_log("stale chat-start lock cleared (older than 10 minutes) - a wedged send can retry now")
+        _clear_chat_start_busy()
+        return True
+    return False
+
+
 _watch_thread = None
 
 
@@ -1227,20 +1272,21 @@ def _start_queue_loop():
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
         # The browser is shared: wait until no other chat start has it.
+        # A stale lock (older than 10 minutes) is cleared first, so a
+        # wedged start never blocks the queue forever.
         got = False
         while not chat.stop_requested() and not chat.thread_forgotten(thread_id):
+            _clear_stale_chat_start_busy()
             with _lock:
                 if not _chat_start_busy:
-                    _chat_start_busy = True
-                    _chat_start_thread_id = thread_id
+                    _mark_chat_start_busy(thread_id)
                     got = True
             if got:
                 break
             threading.Event().wait(2.0)
         if chat.cancelled(thread_id):  # cancelled while waiting for its turn
             if got:
-                _chat_start_busy = False
-                _chat_start_thread_id = ""
+                _clear_chat_start_busy()
             continue
         if not got:
             if not chat.thread_forgotten(thread_id):
@@ -1356,8 +1402,7 @@ def _run_chat_start(payload):
         except Exception:
             pass
     finally:
-        _chat_start_busy = False
-        _chat_start_thread_id = ""
+        _clear_chat_start_busy()
     if payload.get("assisted"):
         try:
             BROWSER.relaunch(_browser_account(payload.get("accountId") or ""))
@@ -2464,22 +2509,24 @@ def _whatsapp_report_async(thread_id: str, force: bool = False,
 
 
 def _requeue_stuck_sends() -> int:
-    """A first message stuck at 'Sending to Messenger' with no
-    queue entry and no live send stage is dead, not busy: put it
-    back in the start queue (checkSent first, so nothing is ever
-    typed twice). Returns how many were re-queued."""
-    import re as _re
-
+    """A first message stuck at 'Sending to Messenger' — or failed
+    and left there — is dead, not busy: put it back in the start
+    queue by itself (checkSent first, so nothing is ever typed
+    twice). Covers the live fault: a message stuck since 01:25 with
+    only a manual Retry button, and a thread marked "failed" after
+    3 tries that nothing ever picked up again. A daily-cap failure
+    is revived only on a new UTC day. Returns how many re-queued."""
+    _clear_stale_chat_start_busy()
     now = datetime.now(timezone.utc)
     fixed = 0
     for row in db.list_chat_threads():
         tid = row["id"]
-        if row.get("status") not in ("starting", "active"):
+        if row.get("status") not in ("starting", "active", "failed"):
             continue
         if not _serves_account(row.get("account_id") or ""):
             continue
         msgs = [m for m in db.list_chat_messages(tid)
-                if m.get("role") == "agent" and m.get("delivery") == "pending-messenger"]
+                if m.get("role") == "agent" and m.get("delivery") in ("pending-messenger", "failed")]
         if not msgs:
             continue
         newest = max(m.get("created_at") or "" for m in msgs)
@@ -2487,19 +2534,33 @@ def _requeue_stuck_sends() -> int:
             age = (now - datetime.fromisoformat(newest.replace("Z", "+00:00"))).total_seconds()
         except ValueError:
             continue
-        if age < 600:  # under 10 minutes: still a normal send
+        if age < 300:  # under 5 minutes: still a normal send
             continue
-        if any(r["thread_id"] == tid for r in db.queue_list()):
-            continue
+        last_error = row.get("last_error") or ""
+        if "daily limit" in last_error.lower():
+            # Cap: try again only on a new UTC day, once per day.
+            today = now.date().isoformat()
+            tried_day = db.get_setting(f"autoRetry.capDay:{tid}", "")
+            if tried_day == today:
+                continue
+            db.set_setting(f"autoRetry.capDay:{tid}", today)
+        queued = [r for r in db.queue_list() if r["thread_id"] == tid]
+        if queued:
+            # A queue entry whose due time passed long ago is stale
+            # (the queue thread died with it): drop it and requeue.
+            # A fresh entry is a live retry — leave it alone.
+            if any((r.get("due_at") or 0) > time.time() - 1800 for r in queued):
+                continue
+            chat.queue_done(tid)
         stage = chat.get_send_stage(msgs[-1].get("id") or "")
         if stage and stage.get("stage") in ("queued", "opening browser", "checking session", "opening chat", "typing message", "verifying sent"):
             # A live stage younger than the message is a send in
-            # progress; a stage older than 10 minutes is stale too.
+            # progress; a stage older than 5 minutes is stale too.
             try:
                 stage_age = (now - datetime.fromisoformat((stage.get("since") or "").replace("Z", "+00:00"))).total_seconds()
             except ValueError:
                 stage_age = 0
-            if stage_age < 600:
+            if stage_age < 300:
                 continue
         payload = _payload_for_thread(tid, {})
         if not payload:
@@ -2507,7 +2568,13 @@ def _requeue_stuck_sends() -> int:
         payload["checkSent"] = True
         payload["attempt"] = int(payload.get("attempt") or 0) + 1
         db.set_chat_thread(tid, status="starting", last_error="", problem="")
-        db.add_chat_event(tid, "retry", "First message was stuck sending for over 10 minutes - queued again automatically (checked first, nothing sent twice)")
+        newest_msg = max(msgs, key=lambda m: m.get("created_at") or "")
+        if newest_msg.get("delivery") == "failed":
+            db.save_chat_message(newest_msg.get("id") or "", tid, "agent",
+                                 newest_msg.get("text") or "", "pending-messenger")
+        chat.set_send_stage(newest_msg.get("id") or "", "queued",
+                            f"auto retry {payload['attempt']} — trying again by itself")
+        db.add_chat_event(tid, "retry", "First message was stuck / failed - queued again automatically (checked first, nothing sent twice)")
         if chat.enqueue_starts([payload]):
             fixed += 1
     if fixed:
@@ -2526,6 +2593,13 @@ def _outreach_pump_once(generate=None) -> dict:
         summary["stuckRequeued"] = _requeue_stuck_sends()
     except Exception as exc:  # noqa: BLE001 - a stuck sweep must never stop outreach
         agent_log(f"stuck-send sweep failed: {exc}")
+    try:
+        # Self-review (Priya Sharma): a client whose friend request
+        # failed gets its retry / fallback decided by the agent
+        # itself — never left with no message, no comment, no retry.
+        summary["stuckReviewed"] = len(outreach_orchestrator.review_stuck_clients())
+    except Exception as exc:  # noqa: BLE001 - a stuck review must never stop outreach
+        agent_log(f"stuck-client review failed: {exc}")
     if outreach_orchestrator.pending_friend_clients():
         _ensure_friend_thread()
         summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
@@ -2688,12 +2762,21 @@ async def chat_start_endpoint(request: Request):
             "stage": rec.get("stage") or "friend_pending",
             "strategy": rec.get("strategy") or None})
     with _lock:
-        if _chat_start_busy:
+        _clear_stale_chat_start_busy()
+        if _chat_start_busy_live():
+            # Never answer "agent busy" as an error: queue this send
+            # automatically — the queue runs it by itself as soon as
+            # the current start finishes (checkSent first, so nothing
+            # is typed twice).
+            queued = chat.enqueue_starts([dict(payload, checkSent=True, attempt=int(payload.get("attempt") or 0) + 1)])
+            _ensure_start_queue_thread()
             return JSONResponse(
-                status_code=409, content={"detail": "a chat start is already running"}
-            )
-        _chat_start_busy = True
-        _chat_start_thread_id = thread_id
+                status_code=202, content={
+                    "threadId": thread_id, "status": "queued",
+                    "detail": "The agent is sending another message right now — "
+                              "yours is queued and will go out by itself.",
+                })
+        _mark_chat_start_busy(thread_id)
     thread = threading.Thread(target=_run_chat_start, args=(payload,), daemon=True)
     thread.start()
     return JSONResponse(
@@ -3365,6 +3448,12 @@ def _comment_pass_once() -> dict:
     import comment_flow
 
     summary = {"monitored": 0, "posted": 0}
+    # Comments left "failed" by an earlier version are picked up
+    # again by themselves (continuous auto-retry, 1.8.26).
+    try:
+        summary["revived"] = comment_flow.revive_failed_actions()
+    except Exception:
+        pass
     served = None
     if _agents.is_sidecar():
         served = _agents.own_account_id()
@@ -3477,7 +3566,7 @@ def _stable_busy_reason() -> str:
     with _sync_all_lock:
         if _sync_all.get("running"):
             return "Sync All is running"
-    if _chat_start_busy or chat.start_queue_size() > 0:
+    if _chat_start_busy_live() or chat.start_queue_size() > 0:
         return "chat work is queued"
     try:
         if db.list_ready_replies():
@@ -3693,7 +3782,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 "events": [
                     {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
                      "resolved": e["id"] in resolved,
-                     "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 else "")}
+                     "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 and e.get("kind") != "check" else "")}
                     for e in events
                 ][-60:],
                 # Round 5: a reply waiting for you, why the chat ended, and the audit flag
@@ -3841,11 +3930,12 @@ async def chat_forget_endpoint(request: Request):
     # thread a bounded moment to stop before the rows go.
     chat.mark_thread_forgotten(thread_id)
     send_stopped = True
-    if _chat_start_busy and _chat_start_thread_id == thread_id:
+    _clear_stale_chat_start_busy()
+    if _chat_start_busy_live() and _chat_start_thread_id == thread_id:
         deadline = time.time() + 10
-        while _chat_start_busy and time.time() < deadline:
+        while _chat_start_busy_live() and time.time() < deadline:
             time.sleep(0.2)
-        send_stopped = not _chat_start_busy
+        send_stopped = not _chat_start_busy_live()
     forgotten = chat.forget_thread(thread_id)
     return {"forgotten": forgotten, "sendStopped": send_stopped}
 
@@ -3905,7 +3995,7 @@ def agent_status_endpoint(accountId: str = ""):
         "bitbrowserProfile": _bb.profile_id_for(account_id),
         "watching": chat.is_watching(),
         "watchedThreads": chat.watched_count(),
-        "chatStartBusy": _chat_start_busy,
+        "chatStartBusy": _chat_start_busy_live(),
         "lastSessionCheck": _LAST_SESSION_CHECK or None,
         "sendsToday": chat.count_sent_today(account_id),
         "sendsTodayDate": today,
@@ -5745,7 +5835,7 @@ def _delete_account_conflict(account_id: str) -> str:
                 for s in _sync_all.get("sources") or []):
             return ("Sync All is running for this account. Stop it "
                     "first, then delete the account.")
-    if _chat_start_busy and _chat_start_thread_id:
+    if _chat_start_busy_live() and _chat_start_thread_id:
         row = db.get_chat_thread(_chat_start_thread_id) or {}
         if (row.get("account_id") or "") == account_id:
             return ("A chat message for this account is being sent "
@@ -5965,13 +6055,15 @@ def _resume_after_help() -> str:
     if not payload:
         return "OK — the agent will continue on the next check."
     with _lock:
-        if _chat_start_busy:
-            return (
-                "The agent is busy right now — press 'Send to Messenger now' in Inbox "
-                "again in a little while."
-            )
-        _chat_start_busy = True
-        _chat_start_thread_id = payload.get("threadId") or ""
+        _clear_stale_chat_start_busy()
+        if _chat_start_busy_live():
+            # Queue it instead of asking the owner to press again.
+            chat.schedule_retry(dict(payload, checkSent=True,
+                                     attempt=int(payload.get("attempt") or 0) + 1), 60)
+            _ensure_start_queue_thread()
+            return ("The agent is sending another message right now — "
+                    "yours is queued and will go out by itself.")
+        _mark_chat_start_busy(payload.get("threadId") or "")
     threading.Thread(target=_run_chat_start, args=(payload,), daemon=True).start()
     return "Thank you — the agent has started sending that message again."
 
@@ -6254,6 +6346,10 @@ def _local_activity(include_central_accounts: bool = False) -> dict:
     db_act = _db_activity(account_id) if account_id else None
     if db_act:
         return {**base, **db_act}
+    if _chat_start_busy_live():
+        # A first message is genuinely in flight: the header must
+        # say busy too — never "idle" while /chat/start says busy.
+        return {**base, "state": "busy", "detail": "sending first message"}
     if not _agents.is_sidecar():
         for kind, run in central.view().items():
             if not run.get("live"):
