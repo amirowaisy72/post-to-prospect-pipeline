@@ -1201,6 +1201,23 @@ export function leadForThread(state: AppState, thread: ChatThread): Lead | undef
   return state.leads.find((l) => l.accountId === thread.accountId && sameUrl(l.profileUrl, thread.profileUrl));
 }
 
+/** Clickable Facebook profile link for a chat. The thread's own
+ * link first; a thread that lost its link (an empty re-upsert wiped
+ * it) falls back to its lead — matched by link, else by name in the
+ * same account — so every chat has a clickable profile link. */
+export function profileUrlForThread(state: AppState, thread: ChatThread): string {
+  if (thread.profileUrl) return thread.profileUrl;
+  const byLink = leadForThread(state, thread);
+  if (byLink?.profileUrl) return byLink.profileUrl;
+  const name = thread.profileName.trim().toLowerCase();
+  if (!name) return "";
+  return (
+    state.leads.find(
+      (l) => l.accountId === thread.accountId && l.name.trim().toLowerCase() === name,
+    )?.profileUrl ?? ""
+  );
+}
+
 /** "Not started" -> started by the chosen way. Adds the first message (Messenger)
  * or just flips the status (comment flow: the agent writes the comment). */
 export function startNotStartedChats(
@@ -2094,6 +2111,9 @@ export function sendStatusCaption(m: ChatMessage, nowMs: number): string {
         ? `Failed — ${m.sendStageDetail}`
         : "Failed to send to Messenger";
     case "pending-messenger": {
+      if (m.sendStageDetail && /retry/i.test(m.sendStageDetail)) {
+        return `Auto retrying — ${m.sendStageDetail}`;
+      }
       if (m.sendStage) {
         const age = formatStageAge(m.sendStageSince, nowMs);
         return age

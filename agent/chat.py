@@ -1692,22 +1692,15 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
 
 
 def _send_failed(thread_id, item, detail, note):
-    """A send failed: try again later (not at once - hammering a chat
-    that will not open is unsafe); after a few tries give up on this
-    message so the queue moves on."""
+    """A reply send failed: keep it and try again later with capped
+    backoff (1.8.26) — never give up and delete it after 3 tries.
+    The watcher picks it up again by itself; nothing needs a click."""
     attempts = int(item.get("attempts") or 0) + 1
-    if attempts >= SEND_MAX_ATTEMPTS:
-        note(f"chat: giving up on this reply after {attempts} tries ({detail})")
-        db.set_chat_thread(
-            thread_id,
-            last_seen_text=item.get("last_text") or "",
-            last_error=f"reply not sent: {detail}",
-        )
-        db.delete_reply(thread_id)
-        return
-    retry = (datetime.now(timezone.utc) + timedelta(seconds=SEND_RETRY_SECONDS)).strftime(
+    wait = min(300 * attempts, 1800)  # 5m, 10m, 15m … capped at 30m
+    retry = (datetime.now(timezone.utc) + timedelta(seconds=wait)).strftime(
         "%Y-%m-%dT%H:%M:%S.%f"
     )
+    note(f"chat: reply failed, trying again automatically in {wait // 60} min ({detail})")
     db.defer_reply(thread_id, retry)
 
 

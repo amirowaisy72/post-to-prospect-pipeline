@@ -228,13 +228,70 @@ def record_friend_result(thread_id: str, state: str, detail: str = "", account_i
         elif state in FRIEND_OK:
             if rec.get("stage") in ("friend_pending", "friend_failed", "friend_capped"):
                 rec["stage"] = "friend_done"
+            rec["friend_failures"] = 0
         elif state in FRIEND_SKIP:
             rec["stage"] = state
         elif state == "capped":
             rec["stage"] = "friend_capped"
         elif state == "failed":
             rec["stage"] = "friend_failed"
+            # Consecutive failed presses: the self-review (below)
+            # retries a few times, then falls back to comment /
+            # Messenger instead of stalling forever.
+            rec["friend_failures"] = int(rec.get("friend_failures") or 0) + 1
+            from datetime import datetime as _dt
+
+            rec["friend_failed_at"] = _dt.now(timezone.utc).isoformat()
         return _save(rec)
+
+
+def review_stuck_clients(now=None) -> list[dict]:
+    """Self-review: a hunted client whose friend request failed must
+    never sit with no first message, no comment and no retry (the
+    Priya Sharma fault: "did not find the Add friend button", then
+    nothing happened). Decided by the agent itself, per client:
+
+    - fewer than 3 failed presses: back to friend_pending, so the
+      friend loop re-reads the profile and tries again by itself
+      (progressive backoff lives in friend_auto);
+    - 3+ failed presses: the Add friend button is not coming back,
+      so the friend step is bypassed and the client's situation
+      decides the approach — comment engagement when a comment/post
+      target exists, else a direct first Messenger message.
+
+    Blocked / unavailable / opted-out / duplicate clients are never
+    bypassed. Returns the decisions taken (for the pump log/tests).
+    """
+    decisions = []
+    for rec in list_records():
+        if rec.get("stage") != "friend_failed":
+            continue
+        if rec.get("opt_out") or rec.get("duplicate_of"):
+            continue
+        if rec.get("contact_state") in ("started", "sent"):
+            continue
+        tid = rec.get("thread_id") or ""
+        failures = int(rec.get("friend_failures") or 0)
+        if failures < _FRIEND_FAILURES_BEFORE_FALLBACK:
+            rec["stage"] = "friend_pending"
+            _save(rec)
+            _event(tid, "info",
+                   f"Friend request failed {failures} time(s) - the agent tries again by itself")
+            decisions.append({"thread_id": tid, "decision": "retry_friend",
+                              "reason": f"{failures} failed press(es); retrying automatically"})
+            continue
+        rec["friend_bypassed"] = True
+        rec["stage"] = "friend_done"
+        _save(rec)
+        route, why = route_for(rec)
+        _event(tid, "info",
+               f"Add friend never appeared after {failures} tries - approaching by {route or 'waiting'} instead: {why}")
+        decisions.append({"thread_id": tid, "decision": f"fallback_{route or 'wait'}",
+                          "reason": why})
+    return decisions
+
+
+_FRIEND_FAILURES_BEFORE_FALLBACK = 3
 
 
 def pending_friend_clients() -> list[dict]:
@@ -244,7 +301,10 @@ def pending_friend_clients() -> list[dict]:
     out = []
     for row in db.list_chat_threads():
         rec = _load(row["id"])
-        if not rec or rec.get("stage") not in ("friend_pending", "friend_capped"):
+        # friend_failed is in here too: a failed press is retried by
+        # the friend loop (progressive backoff), and the self-review
+        # moves it on — excluding it stalled Priya Sharma forever.
+        if not rec or rec.get("stage") not in ("friend_pending", "friend_failed", "friend_capped"):
             continue
         if rec.get("opt_out") or rec.get("duplicate_of"):
             continue
@@ -299,7 +359,7 @@ def pending_dispatch_clients() -> list[dict]:
         if rec.get("contact_state") in ("started", "sent"):
             continue
         friend = rec.get("friend_status") or friend_request.status_of(rec["thread_id"])
-        if friend not in FRIEND_OK:
+        if friend not in FRIEND_OK and not rec.get("friend_bypassed"):
             continue
         if route_for({**rec, "friend_status": friend})[0] not in STRATEGIES:
             continue  # e.g. pending with no comment target: wait for acceptance
@@ -348,6 +408,19 @@ def route_for(rec: dict) -> tuple[str, str]:
     when there is no comment/post target to engage under."""
     friend = (rec.get("friend_status") or "").strip().lower()
     feasible = _feasible(rec)
+    if rec.get("friend_bypassed"):
+        # Self-review fallback (Priya Sharma): the Add friend button
+        # never appeared after repeated tries, so the friend step is
+        # skipped and the client's situation decides the approach —
+        # comment engagement when a target exists, else Messenger.
+        if "comment" in feasible:
+            return "comment", (f"Friend request could not be sent (no Add friend button), "
+                               f"so comment engagement toward Messenger fits: {_situation(rec)}.")
+        if "messenger" in feasible:
+            return "messenger", (f"Friend request could not be sent (no Add friend button) "
+                                 f"and there is no comment target, so a direct first Messenger "
+                                 f"message fits: {_situation(rec)}.")
+        return "wait", "Friend request could not be sent and there is no comment target or profile link."
     if friend in FRIEND_ACCEPTED:
         if "messenger" in feasible:
             return "messenger", (f"Friend request accepted, so a situational first "
@@ -428,11 +501,14 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     if thread.get("status") in ("done", "completed"):
         return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
     friend = rec.get("friend_status") or friend_request.status_of(thread_id)
-    if friend not in FRIEND_OK:
+    if friend not in FRIEND_OK and not rec.get("friend_bypassed"):
         if friend_request.sent_today(rec.get("account_id") or "") >= friend_request.DAILY_CAP:
             return {**base, "action": "wait", "reason": "daily friend-request cap reached for this account"}
         if rec.get("stage") == "friend_failed":
-            return {**base, "action": "wait", "reason": "friend request failed; not retried automatically"}
+            # Not terminal: the self-review retries the request by
+            # itself, then falls back to comment/Messenger.
+            return {**base, "action": "friend_request",
+                    "reason": f"friend request failed {int(rec.get('friend_failures') or 0)} time(s) - trying again automatically"}
         return {**base, "action": "friend_request", "reason": "friend request goes before any outreach"}
     if rec.get("contact_state") in ("started", "sent"):
         return {**base, "action": "wait", "reason": f"{rec.get('strategy')} contact already {rec['contact_state']}"}
@@ -467,6 +543,11 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             rec = record_friend_result(thread_id, known, "", rec.get("account_id") or "") or rec
     if rec and rec.get("friend_status") in FRIEND_OK \
             and rec.get("contact_state") not in ("started", "sent"):
+        choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
+    if rec and rec.get("friend_bypassed") \
+            and rec.get("contact_state") not in ("started", "sent"):
+        # Self-review fallback: no friend state to wait for, so the
+        # strategy is chosen from the client's situation directly.
         choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
     step = plan(thread_id, messenger_cap_remaining=messenger_cap_remaining)
     if step["action"] not in STRATEGIES:

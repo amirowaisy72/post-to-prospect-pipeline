@@ -124,10 +124,10 @@ describe("Inbox Working as all", () => {
     expect(registrations.some((r) => r.accountId === "acc-1")).toBe(true);
     expect(registrations.some((r) => r.accountId === "acc-2")).toBe(true);
     // Friend status is visible at the top of the chat list row, before opening.
-    expect((await screen.findAllByText(/Friend request: queued/i)).length).toBeGreaterThan(0);
-    expect(screen.getByText(/Friend request sent/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/Friend: queued/i)).length).toBeGreaterThan(0);
+    expect(screen.getByText(/Friend: sent/i)).toBeInTheDocument();
     fireEvent.click(screen.getByText("Replying Raj"));
-    expect((await screen.findAllByText(/Friend request: queued/i)).length).toBeGreaterThan(1);
+    expect((await screen.findAllByText(/Friend: queued/i)).length).toBeGreaterThan(1);
     expect(screen.queryByRole("button", { name: /Send Friend Request/ })).not.toBeInTheDocument();
   });
 

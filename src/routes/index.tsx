@@ -75,14 +75,25 @@ function Dashboard() {
   const leadsAdded = state.leads.length;
   const s = stats;
 
+  // Inbox counts come from the same chats the sidebar and the
+  // Inbox list show — the app store, not the agent's raw row count
+  // (which also held duplicates and link-less ghost rows, so the
+  // Dashboard said 7 while the sidebar said 4). Same source means
+  // the numbers match exactly, by construction.
+  const inboxThreads = state.workingAsAll
+    ? state.threads
+    : state.threads.filter((t) => t.accountId === state.activeAccountId);
+  const inboxCount = inboxThreads.length;
+  const activeCount = inboxThreads.filter((t) => t.status !== "done" && t.status !== "completed").length;
+
   const cards = [
     { label: "Sources", value: s?.sources, icon: Database, to: "/data-sourcing" },
     { label: "Posts", value: s?.posts, icon: FileText, to: "/data-sourcing" },
     { label: "People analysed", value: s?.analysed, icon: BrainCircuit, to: "/analysis" },
     { label: "Matches found", value: s?.matches, icon: Sparkles, to: "/analysis" },
     { label: "Leads", value: leadsAdded, icon: UserSearch, to: "/leads" }, // total added — not only still-open ones, so the card never shows 0 once leads moved to the Inbox
-    { label: "In Inbox", value: s?.inInbox, icon: InboxIcon, to: "/inbox" },
-    { label: "Active chats", value: s?.activeChats, icon: MessagesSquare, to: "/inbox" },
+    { label: "In Inbox", value: inboxCount, icon: InboxIcon, to: "/inbox" },
+    { label: "Active chats", value: activeCount, icon: MessagesSquare, to: "/inbox" },
     { label: "Replies received", value: s?.repliesReceived, icon: MessageSquare, to: "/inbox" },
     { label: "Completed", value: s?.completed, icon: CheckCircle2, to: "/inbox" },
   ] as const;
@@ -93,7 +104,7 @@ function Dashboard() {
     analysed: s?.analysed,
     matched: s?.matches,
     added: leadsAdded,
-    inInbox: s?.inInbox,
+    inInbox: inboxCount,
     replied: s?.replied,
     completed: s?.completed,
   });
@@ -112,13 +123,14 @@ function Dashboard() {
   const accountRows = state.accounts.map((a) => {
     const row = s?.perAccount.find((p) => p.accountId === a.id);
     const leads = state.leads.filter((l) => l.accountId === a.id);
+    const threads = state.threads.filter((t) => t.accountId === a.id);
     return {
       a,
       sources: row?.sources ?? 0,
       posts: row?.posts ?? 0,
       leads: leads.filter((l) => isOpenLead(state, l)).length,
-      inInbox: row?.inInbox ?? 0,
-      active: row?.active ?? 0,
+      inInbox: threads.length,
+      active: threads.filter((t) => t.status !== "done" && t.status !== "completed").length,
       replied: row?.replied ?? 0,
       completed: row?.completed ?? 0,
     };

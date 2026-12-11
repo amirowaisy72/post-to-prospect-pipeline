@@ -287,9 +287,14 @@ def test_unverified_send_stays_sent_is_not_queued_again_and_confirmed_later(monk
 
 
 def test_maybe_sent_never_retries_by_itself():
+    # 1.8.26: a maybe-sent failure IS retried automatically — but
+    # only after checking Messenger first (check_sent), so the text
+    # is never typed a second time. The explicit-confirmation
+    # /chat/retry endpoint still guards a manual resend.
     for detail in ("first message failed: sent but NOT found after reload", "could not verify after reload"):
         step = selfheal.next_step(detail, 1)
-        assert step["action"] == "fail" and selfheal.problem_kind(detail) == "maybe-sent"
+        assert step["action"] == "retry" and step.get("check_sent") is True
+        assert selfheal.problem_kind(detail) == "maybe-sent"
     assert "Check Messenger first" in selfheal.plain_error("sent but NOT found after reload")
 
 

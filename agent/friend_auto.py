@@ -140,14 +140,17 @@ def _eligible(row: dict) -> bool:
     if friend_request.status_of(tid):
         return False  # already sent / pending / friends / blocked / unavailable
     if db.get_setting(f"friendAuto.tried:{tid}", ""):
-        # A failed try is not a permanent ban: after 6 hours it may
-        # be tried again (a transient load failure must not block
-        # all outreach for this client forever).
+        # A failed try is not a permanent ban: it is tried again by
+        # itself, with a growing wait (1h, then 3h, then 6h) so a
+        # profile that will not load is not hammered — but a client
+        # is never left with no retry at all (Priya Sharma fault).
         try:
             failed_at = float(db.get_setting(f"friendAuto.failedAt:{tid}", "0") or 0)
+            fails = int(db.get_setting(f"friendAuto.failedCount:{tid}", "0") or 0)
         except ValueError:
-            failed_at = 0.0
-        if failed_at and time.time() - failed_at < 6 * 3600:
+            failed_at, fails = 0.0, 0
+        wait_s = (3600, 3 * 3600, 6 * 3600)[min(max(fails - 1, 0), 2)] if fails else 0
+        if failed_at and time.time() - failed_at < wait_s:
             return False
         db.set_setting(f"friendAuto.tried:{tid}", "")
     if _person_handled_elsewhere(row):
@@ -195,6 +198,8 @@ def recheck_one(worker, page, row: dict, note=None) -> str:
 
 def next_to_send(served: set[str] | None = None) -> dict | None:
     # Hunted clients first: their friend request must go before outreach.
+    if paused():
+        return None  # a block pauses everything, not just the loop
     try:
         import outreach_orchestrator
 
@@ -237,12 +242,15 @@ def send_one(worker, page, row: dict, note=None) -> str:
         pass
     note(f"auto friend request {row.get('profile_name') or ''}: {state} - {detail}")
     if state == "blocked" or (state == "failed" and "block" in detail.lower()):
+        db.set_setting(f"friendAuto.failedAt:{tid}", str(time.time()))
         pause(24)
         db.set_setting("friendAuto.fails", "0")
     elif state == "unavailable":
         db.set_setting("friendAuto.fails", "0")  # their profile, not our failure
     elif state == "failed":
         db.set_setting(f"friendAuto.failedAt:{tid}", str(time.time()))
+        per_client = int(db.get_setting(f"friendAuto.failedCount:{tid}", "0") or 0) + 1
+        db.set_setting(f"friendAuto.failedCount:{tid}", str(per_client))
         fails = int(db.get_setting("friendAuto.fails", "0") or 0) + 1
         if fails >= FAILS_BEFORE_PAUSE:
             pause(6)

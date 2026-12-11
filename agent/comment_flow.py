@@ -70,6 +70,60 @@ def _iso(dt=None) -> str:
     return (dt or _now()).isoformat()
 
 
+# ---- continuous auto-retry (1.8.26) ------------------------------------
+# A failed comment never goes terminal "failed": it stays approved
+# (or queued, for a draft failure) and retries by itself with
+# backoff capped at 30 minutes until it is posted — no manual Retry.
+# The next try time lives in a setting so it survives a restart.
+RETRY_BACKOFF_CAP_SECONDS = 1800
+
+
+def _retry_key(thread_id: str) -> str:
+    return f"commentRetryAt:{thread_id}"
+
+
+def retry_at(thread_id: str) -> float:
+    try:
+        return float(db.get_setting(_retry_key(thread_id), "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def _set_retry_in(thread_id: str, seconds: float) -> None:
+    db.set_setting(_retry_key(thread_id), str(time.time() + max(0.0, seconds)))
+
+
+def _clear_retry(thread_id: str) -> None:
+    db.set_setting(_retry_key(thread_id), "0")
+
+
+def _backoff_for_attempt(attempts: int) -> float:
+    """20s → 60s → 180s → 600s, then 30 minutes, capped."""
+    return float(min(selfheal.continuous_backoff(max(1, attempts)), RETRY_BACKOFF_CAP_SECONDS))
+
+
+def revive_failed_actions() -> int:
+    """Comments left "failed" by an earlier version (3 tries used up)
+    are picked up again automatically: back to approved with the
+    saved draft (or queued for a fresh draft when there is none),
+    retrying in a minute. A comment Facebook DECLINED is never
+    revived: re-posting after an explicit decline risks the account.
+    """
+    n = 0
+    for a in db.list_comment_actions(("failed",)):
+        tid = a["thread_id"]
+        if (a.get("last_error") or "").startswith(DECLINED):
+            continue
+        if not (a.get("draft") or ""):
+            db.upsert_comment_action(tid, state="queued", draft="", attempts=0, last_error="")
+        else:
+            db.upsert_comment_action(tid, state="approved", last_error="")
+        _set_retry_in(tid, 60)
+        db.add_chat_event(tid, "retry", "Comment failed earlier - trying again automatically")
+        n += 1
+    return n
+
+
 def _words(text: str) -> set:
     return set(re.findall(r"[a-z一-鿿]{3,}", (text or "").lower()))
 
@@ -325,13 +379,20 @@ def draft_pass(note=None, generate=None, limit: int = 3, account_id=None) -> int
     for a in db.list_comment_actions(("queued",)):
         if account_id is not None and (a.get("account_id") or "") != account_id:
             continue
+        if retry_at(a["thread_id"]) > time.time():
+            continue  # backoff window: tries again by itself later
         if n >= limit:
             break
         text, err = draft_comment(a, generate=generate)
         if not text:
             attempts = int(a.get("attempts") or 0) + 1
+            # Continuous auto-retry: stays queued, tries again after
+            # backoff — never terminal "failed".
+            _set_retry_in(a["thread_id"], _backoff_for_attempt(attempts))
             db.upsert_comment_action(a["thread_id"], attempts=attempts, last_error=err,
-                                     state="failed" if attempts >= MAX_ATTEMPTS else "queued")
+                                     state="queued")
+            db.add_chat_event(a["thread_id"], "retry",
+                              f"Comment draft failed ({err}) - trying again automatically")
             note(f"comment: draft failed for {a['profile_name']}: {err}")
             continue
         state = "review" if a.get("review") else "approved"
@@ -378,6 +439,8 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
     for a in db.list_comment_actions(("approved",)):
         if account_id is not None and (a.get("account_id") or "") != account_id:
             continue
+        if retry_at(a["thread_id"]) > time.time():
+            continue  # backoff window: tries again by itself later
         gate = _outreach_gate(a["thread_id"])
         if gate:
             note(f"comment held for {a.get('profile_name') or a['thread_id']}: {gate}")
@@ -407,6 +470,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                 page, target, text, a.get("profile_name") or "", a.get("source_type") == "post", ctx
             )
         if ok:
+            _clear_retry(a["thread_id"])
             db.upsert_comment_action(a["thread_id"], state="posted", posted_text=text, commented_at=_iso(),
                                      followup_at=_iso(_now() + timedelta(hours=FOLLOWUP_AFTER_HOURS)),
                                      last_error="")
@@ -418,16 +482,27 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             posted += 1
         else:
             attempts = int(a.get("attempts") or 0) + 1
-            step = selfheal.next_step(detail, attempts)
-            # It may already be on Facebook: never send it again by itself.
-            retry = (step["action"] == "retry" and attempts < MAX_ATTEMPTS and not detail.startswith(UNCONFIRMED)
-                     and detail != DECLINED)
-            db.upsert_comment_action(
-                a["thread_id"], attempts=attempts, last_error=detail,
-                state="approved" if retry else "failed",
-            )
-            db.add_chat_event(a["thread_id"], "retry" if retry else "error",
-                              f"Comment not posted ({selfheal.plain_error(detail)})" + (" - will retry" if retry else ""))
+            # Continuous auto-retry (1.8.26): a transient failure is
+            # never terminal "failed" — it is retried after backoff.
+            # EXCEPTION: Facebook declined the text itself. Re-posting
+            # after an explicit decline risks the account, so a
+            # decline stays terminal "failed" (the owner sees the
+            # feedback on Facebook and decides).
+            if detail == DECLINED:
+                db.upsert_comment_action(
+                    a["thread_id"], attempts=attempts, last_error=detail,
+                    state="failed",
+                )
+                db.add_chat_event(a["thread_id"], "error",
+                                  f"Comment not posted ({DECLINED})")
+            else:
+                _set_retry_in(a["thread_id"], _backoff_for_attempt(attempts))
+                db.upsert_comment_action(
+                    a["thread_id"], attempts=attempts, last_error=detail,
+                    state="approved",
+                )
+                db.add_chat_event(a["thread_id"], "retry",
+                                  f"Comment not posted ({selfheal.plain_error(detail)}) - trying again automatically")
     return posted
 
 

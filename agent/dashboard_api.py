@@ -29,6 +29,41 @@ def _one(conn, sql, args=()):
     return int(row[0] or 0) if row else 0
 
 
+def _visible_threads(conn, account_id: str = "") -> list[dict]:
+    """Threads the Inbox actually shows, oldest first: one row per
+    person per account (the app never lists the same profile link
+    twice under one account; the same person under two accounts is
+    two chats), and no link-less ghost rows with no messages and no
+    comment action. Deleted threads are already gone from the
+    table. The Dashboard Inbox card counted every row (7) while the
+    Inbox list showed 4 — this is the count that must match the
+    sidebar exactly."""
+    acc = (account_id or "").strip()
+    sql = ("SELECT id, account_id, profile_url, status, created_at FROM chat_threads "
+           + ("WHERE account_id = ? " if acc else "") + "ORDER BY created_at")
+    args: tuple = (acc,) if acc else ()
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for r in conn.execute(sql, args).fetchall():
+        url = (r["profile_url"] or "").strip().lower().rstrip("/")
+        url = url.replace("://www.facebook.com", "://facebook.com")
+        if url:
+            key = ((r["account_id"] or ""), url)
+            if key in seen:
+                continue  # duplicate person in this account: already counted
+            seen.add(key)
+        else:
+            try:
+                has_msg = _one(conn, "SELECT COUNT(*) FROM chat_messages WHERE thread_id = ?", (r["id"],))
+                has_action = _one(conn, "SELECT COUNT(*) FROM comment_actions WHERE thread_id = ?", (r["id"],))
+            except Exception:  # noqa: BLE001 - tables not created yet
+                has_msg, has_action = 0, 0
+            if not has_msg and not has_action:
+                continue  # ghost row: never visible in the Inbox
+        out.append(dict(r))
+    return out
+
+
 def _match_people(conn, account_id: str) -> set:
     """Distinct people any analysis run matched (by profile link)."""
     sql = "SELECT matches FROM analysis_runs"
@@ -173,7 +208,11 @@ def compute_stats(db, account_id: str = "") -> dict:
 
         t_where = "WHERE t.account_id = ?" if acc else ""
         t_args: tuple = (acc,) if acc else ()
-        threads_total = _one(conn, f"SELECT COUNT(*) FROM chat_threads t {t_where}", t_args)
+        # Inbox counts use only visible threads (one per person, no
+        # ghosts) so the Dashboard matches the sidebar exactly.
+        visible = _visible_threads(conn, acc)
+        visible_ids = {r["id"] for r in visible}
+        threads_total = len(visible)
         by_status = {
             row[0]: int(row[1])
             for row in conn.execute(
@@ -196,34 +235,23 @@ def compute_stats(db, account_id: str = "") -> dict:
             "AND c.state IN ('posted','followed-up','replied','they-messaged','no-response')))"
             + (" AND t.account_id = ?" if acc else "")
         )
-        started = {r[0] for r in conn.execute(started_sql, t_args).fetchall()}
+        started = {r[0] for r in conn.execute(started_sql, t_args).fetchall()} & visible_ids
         replied_ids = {
             r[0]
             for r in conn.execute(
                 "SELECT DISTINCT m.thread_id " + join + "WHERE m.role = 'candidate' " + and_acc, t_args
             ).fetchall()
-        }
+        } & visible_ids
         completed_ids = {
             r[0]
             for r in conn.execute(
                 f"SELECT t.id FROM chat_threads t WHERE t.status = 'completed' {and_acc}", t_args
             ).fetchall()
-        }
-        # Inbox / Active count every chat thread (any status except
-        # done/completed for Active), not only started ones.
+        } & visible_ids
+        # Inbox / Active count every visible chat thread (any status
+        # except done/completed for Active), not only started ones.
         in_inbox = threads_total
-        if acc:
-            active_all = _one(
-                conn,
-                "SELECT COUNT(*) FROM chat_threads t WHERE t.account_id = ? "
-                "AND t.status NOT IN ('done','completed')",
-                (acc,),
-            )
-        else:
-            active_all = _one(
-                conn,
-                "SELECT COUNT(*) FROM chat_threads t WHERE t.status NOT IN ('done','completed')",
-            )
+        active_all = len([r for r in visible if r["status"] not in ("done", "completed")])
         chatting = len(started)
         replied = len(replied_ids)
         replies_received = _one(
@@ -260,15 +288,14 @@ def compute_stats(db, account_id: str = "") -> dict:
             ).fetchall()
         }
         for aid in sorted(ids):
+            aid_visible = _visible_threads(conn, aid)
             per_account.append(
                 {
                     "accountId": aid,
                     "sources": _one(conn, "SELECT COUNT(*) FROM sources WHERE joined_by_account_id = ?", (aid,)),
                     "posts": _one(conn, "SELECT COUNT(*) FROM posts WHERE account_id = ?", (aid,)),
-                    "inInbox": _one(conn, "SELECT COUNT(*) FROM chat_threads WHERE account_id = ?", (aid,)),
-                    "active": _one(
-                        conn, "SELECT COUNT(*) FROM chat_threads WHERE account_id = ? AND status NOT IN ('done','completed')", (aid,)
-                    ),
+                    "inInbox": len(aid_visible),
+                    "active": len([r for r in aid_visible if r["status"] not in ("done", "completed")]),
                     "replied": _one(
                         conn,
                         "SELECT COUNT(DISTINCT m.thread_id) FROM chat_messages m JOIN chat_threads t ON t.id = m.thread_id "
