@@ -1264,6 +1264,13 @@ def _stage(ctx: dict | None, stage: str, detail: str = "") -> None:
 
 DECLINED_COMMENT = "Facebook declined the comment - open it on Facebook and press See feedback"
 
+# A comment Facebook is holding for approval is NOT published yet: it
+# shows "Pending" to its author but nobody else can see it. It must
+# never be reported as posted/sent — only a comment Facebook has
+# actually published counts. (Atharv: the app said "Comment sent"
+# while Facebook showed Pending.)
+PENDING_COMMENT = "comment is pending - waiting for group admin approval"
+
 
 class _StableBlocked(Exception):
     """Internal control flow for a detected Facebook block marker."""
@@ -2872,7 +2879,7 @@ class FacebookWorker:
       const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
       const ours = norm(arg.ours).slice(-40);
       const arts = Array.from(document.querySelectorAll('div[role="article"]'));
-      let target = null, oursFound = false, replies = [], reactions = 0, bodyHit = false;
+      let target = null, oursFound = false, oursPending = false, replies = [], reactions = 0, bodyHit = false;
       for (const a of arts) {
         const label = (a.getAttribute('aria-label') || '').toLowerCase();
         const text = (a.innerText || '').replace(/\s+/g, ' ').toLowerCase();
@@ -2880,6 +2887,9 @@ class FacebookWorker:
         const author = by ? by[1] : '';
         if (ours && by && norm(text).indexOf(ours) !== -1 && !(name && author.indexOf(name) === 0)) {
           oursFound = true;
+          // Facebook shows a held comment to its author with a Pending
+          // marker in the same article: found but NOT published.
+          if (/\bpending\b|waiting for approval|submitted for approval/i.test(text)) oursPending = true;
           const m = text.match(/(\d+)\s*(reaction|like)/);
           if (m) reactions = parseInt(m[1], 10);
         }
@@ -2898,13 +2908,15 @@ class FacebookWorker:
           }
         }
       }
-      return {found: !!target, oursFound: oursFound, replies: replies, reactions: reactions};
+      return {found: !!target, oursFound: oursFound, oursPending: oursPending, replies: replies, reactions: reactions};
     }"""
 
     def read_comment_activity(self, page, url: str, our_text: str, ctx) -> dict:
         """Open the comment/post link and report: our comment present?, replies
-        under their comment, reactions on ours. Best effort; never raises."""
-        out = {"ours_found": False, "replies": [], "reactions": 0, "found": False}
+        under their comment, reactions on ours. Best effort; never raises.
+        ``ours_pending`` means our text is on the page but Facebook is
+        holding it for approval — found, NOT published."""
+        out = {"ours_found": False, "ours_pending": False, "replies": [], "reactions": 0, "found": False}
         try:
             if not url or not self._load(page, url, ctx, "comment_activity"):
                 return out
@@ -2917,6 +2929,7 @@ class FacebookWorker:
             got = page.evaluate(self._COMMENT_ARTICLES_JS, {"name": (ctx or {}).get("profile_name") or "", "ours": our_text or ""}) or {}
             out["declined"] = self.comment_declined(page, our_text)
             out["ours_found"] = bool(got.get("oursFound"))
+            out["ours_pending"] = bool(got.get("oursPending"))
             out["replies"] = got.get("replies") or []
             out["reactions"] = int(got.get("reactions") or 0)
             out["found"] = bool(got.get("found"))
@@ -3231,6 +3244,18 @@ class FacebookWorker:
         page.wait_for_timeout(700)
         page.evaluate(self._FOLLOW_CURSOR_JS)
 
+    def _ours_pending(self, page, text: str, ctx, name: str = "") -> bool:
+        """True when our comment's own article carries a Pending marker
+        (article-scoped, so a pending notice elsewhere on the page does
+        not condemn it). Best effort; never raises."""
+        try:
+            got = page.evaluate(self._COMMENT_ARTICLES_JS,
+                                {"name": (ctx or {}).get("profile_name") or name or "",
+                                 "ours": text or ""}) or {}
+            return bool(got.get("oursPending"))
+        except Exception:
+            return False
+
     def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
         """Reply under the lead's comment (or comment on their post, mentioning
         them). Types like a person, then verifies the comment is on the page
@@ -3301,6 +3326,13 @@ class FacebookWorker:
                     if self.comment_declined(page, text):
                         snap("comment-declined")
                         return False, DECLINED_COMMENT
+                    # The text showing is NOT proof it published: Facebook
+                    # shows a held comment to its author with a Pending
+                    # marker. Only a comment with no pending marker anywhere
+                    # near it (page notice or its own article) counts.
+                    if state().get("pending") or self._ours_pending(page, text, ctx, name):
+                        snap("comment-pending")
+                        return False, PENDING_COMMENT
                     return True, "comment posted"
                 if i == 6 and got.get("inBox"):
                     try:  # Enter was swallowed: press the box's own send button once
@@ -3313,7 +3345,10 @@ class FacebookWorker:
             if got.get("inBox"):
                 return False, "the comment was typed but Facebook did not send it"
             if got.get("pending"):
-                return True, "comment sent - waiting for the group admin to approve it"
+                # Held for approval, never published: NOT sent. The caller
+                # keeps it pending and re-checks; it must not be marked
+                # posted and must not be posted a second time.
+                return False, PENDING_COMMENT
             return False, "sent but not confirmed - open it on Facebook and check before retrying"
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"post comment failed: {exc}")

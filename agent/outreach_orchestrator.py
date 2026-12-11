@@ -334,8 +334,18 @@ def review_stuck_clients(now=None) -> list[dict]:
         if failures < _FRIEND_FAILURES_BEFORE_FALLBACK:
             rec["stage"] = "friend_pending"
             _save(rec)
-            _event(tid, "info",
-                   f"Friend request failed {failures} time(s) - the agent tries again by itself")
+            # One timeline row per failure count, never one per pump
+            # pass: the pump runs every 15s, and the old "info" line
+            # ("Friend request failed 2 time(s) - the agent tries
+            # again by itself") repeated every minute while nothing
+            # retried — the friend loop was in backoff. "retry" is a
+            # one-line kind (db.add_chat_event collapses repeats),
+            # and it is only written when the count changed.
+            if int(rec.get("friend_retry_noticed") or 0) != failures:
+                rec["friend_retry_noticed"] = failures
+                _save(rec)
+                _event(tid, "retry",
+                       f"Friend request failed {failures} time(s) - the agent tries again by itself")
             decisions.append({"thread_id": tid, "decision": "retry_friend",
                               "reason": f"{failures} failed press(es); retrying automatically"})
             continue
@@ -373,9 +383,13 @@ def _friend_waiting_expired(rec: dict) -> bool:
     outcome recorded. A recorded "capped" on its own still waits
     while the client is fresh — the cap lifts tomorrow and the
     30-minute rule covers it if the request still has not gone
-    out — so a just-added client keeps going friend-first."""
+    out — so a just-added client keeps going friend-first. A FAILED
+    press counts as stuck waiting too once its window is over: the
+    friend loop keeps retrying it in parallel, but an approved
+    comment must not sit "sending" for hours behind a request that
+    will not press (Priya Sharma -> stuck comment cascade)."""
     friend = (rec.get("friend_status") or "").strip().lower()
-    if friend in FRIEND_OK or friend in FRIEND_SKIP or friend in ("failed", "follow"):
+    if friend in FRIEND_OK or friend in FRIEND_SKIP or friend in ("follow",):
         return False
     try:
         import friend_auto  # lazy: friend_auto imports this module lazily too
@@ -463,8 +477,15 @@ def pending_dispatch_clients() -> list[dict]:
         if friend not in FRIEND_OK and not rec.get("friend_bypassed") \
                 and not _friend_waiting_expired({**rec, "friend_status": friend}):
             continue
-        if route_for({**rec, "friend_status": friend})[0] not in STRATEGIES:
+        route = route_for({**rec, "friend_status": friend})[0]
+        if route not in STRATEGIES and rec.get("contact_state") != "failed":
             continue  # e.g. pending with no comment target: wait for acceptance
+        # A failed dispatch stays in the set even while its route
+        # reads "wait": the situation may have changed since (a link
+        # arrived, the request was accepted, the cap lifted) and
+        # dispatch re-chooses by itself — excluding it stalled the
+        # approach forever with the strategy still showing "comment"
+        # (Abhijit). Dispatch itself only acts when plan() says so.
         out.append(rec)
     return out
 
@@ -678,12 +699,61 @@ def mark_contact_delivered(thread_id: str) -> dict | None:
         return _save(rec)
 
 
+def rebuild_payload(rec: dict) -> dict:
+    """The intended contact, rebuilt from the record itself when the
+    queued payload was lost — e.g. an earlier version marked the
+    contact 'sent' the moment it was queued (payload cleared) and a
+    later reset put the contact back with nothing to dispatch, so a
+    chosen approach never executed (Abhijit: friend sent, strategy
+    comment, nothing ever ran). The record already holds every field
+    the enqueue/start callbacks need."""
+    return {
+        "accountId": rec.get("account_id") or "",
+        "threadId": rec.get("thread_id") or "",
+        "profileUrl": rec.get("profile_url") or "",
+        "profileName": rec.get("profile_name") or "",
+        "commentUrl": rec.get("comment_url") or "",
+        "postUrl": rec.get("post_url") or "",
+        "sourceType": rec.get("source_type") or "comment",
+        "sourceText": rec.get("source_text") or "",
+        "topic": rec.get("topic") or "",
+        "endGoal": rec.get("end_goal") or "",
+        "intendedRoute": rec.get("intended_route") or rec.get("strategy") or "",
+    }
+
+
+def repair_lost_payload(thread_id: str) -> dict | None:
+    """A contact whose queued payload was lost (the old
+    queue-marked-sent fault cleared it) can never be dispatched
+    again: rebuild it from the record and put the contact back to
+    retryable, so a chosen approach actually runs (Abhijit). Only
+    for contacts with a chosen strategy and no payload; never
+    touches a contact that already started/sent for real."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec or rec.get("pending_payload"):
+            return rec
+        if rec.get("strategy") not in STRATEGIES:
+            return rec
+        if rec.get("contact_state") in ("started", "sent"):
+            return rec
+        rec["pending_payload"] = rebuild_payload(rec)
+        rec["contact_state"] = ""
+        if rec.get("stage") in ("contact_failed",):
+            rec["stage"] = "friend_done"
+        rec["next_attempt_at"] = ""
+        return _save(rec)
+
+
 def reset_contact_for_retry(thread_id: str) -> dict | None:
     """A contact marked 'started'/'sent' by an earlier version (or
     by a queue-only dispatch) whose approach never actually landed:
     put it back to friend_done with its payload intact, so the pump
     dispatches it again by itself. Never touches a contact that
-    already started/sent for real — the caller checks delivery first."""
+    already started/sent for real — the caller checks delivery first.
+    A payload lost by the old queue-marked-sent fault is rebuilt
+    from the record, or the reset would leave a client that can
+    never be dispatched again."""
     with _LOCK:
         rec = _load(thread_id)
         if not rec:
@@ -693,6 +763,8 @@ def reset_contact_for_retry(thread_id: str) -> dict | None:
         rec["contact_state"] = ""
         rec["stage"] = "friend_done"
         rec["next_attempt_at"] = ""
+        if not rec.get("pending_payload"):
+            rec["pending_payload"] = rebuild_payload(rec)
         return _save(rec)
 
 
@@ -794,7 +866,13 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             delay = min(3600, 300 * (2 ** min(3, rec["contact_attempts"] - 1)))
             rec["next_attempt_at"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
         _save(rec)
-    _event(thread_id, "info", f"{step['action']} contact {'sent' if actually_sent else 'queued' if ok else 'failed'}: {step.get('rationale') or ''}")
+    # A failed dispatch must say WHY it failed: the old line logged
+    # the route rationale ("comment engagement fits...") instead of
+    # the failure, so a chosen approach that never executed left no
+    # usable reason anywhere the owner looks.
+    _event(thread_id, "info" if ok or actually_sent else "problem",
+           f"{step['action']} contact {'sent' if actually_sent else 'queued' if ok else 'failed'}: "
+           f"{rec.get('last_contact_error') or step.get('rationale') or ''}")
     return {**step, "ok": ok, "result": result}
 
 

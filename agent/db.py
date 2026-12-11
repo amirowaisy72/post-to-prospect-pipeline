@@ -963,6 +963,17 @@ def save_chat_message(
     return message_id
 
 
+def mark_message_delivery(message_id: str, delivery: str) -> None:
+    """Force a delivery change, including sent -> failed. Only for a
+    send that was never verified in Messenger (see
+    chat._downgrade_unverified): the send reported "sent (not
+    verified yet)" and every re-check failed to find the text, so
+    the message is not sent. Normal sends never use this — a
+    verified "sent" is never rewritten."""
+    with _connect() as conn:
+        conn.execute("UPDATE chat_messages SET delivery=? WHERE id=?", (delivery, message_id))
+
+
 def list_chat_messages(thread_id):
     """Messages of one thread, oldest first."""
     with _connect() as conn:

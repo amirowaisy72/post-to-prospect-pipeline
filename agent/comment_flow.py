@@ -195,14 +195,33 @@ def build_comment_prompt(
         lines.append("Never write any link, phone number, WhatsApp or other contact detail in the comment.")
     if (end_goal or "").strip():
         lines.append(f"Goal: {end_goal.strip()[:300]}")
-    if isinstance(is_post_author, str) and is_post_author.strip().lower() in ("reaction", "liker", "reactor"):
+    kind = is_post_author.strip().lower() if isinstance(is_post_author, str) else ("post" if is_post_author else "comment")
+    if kind in ("reaction", "liker", "reactor"):
         lines.append(
             f"{profile_name} reacted to (liked) a post about: “{(their_text or '').strip()[:400]}”. "
             "They wrote nothing themselves: never claim they wrote or asked anything. "
             "Comment helpfully on that post's topic and invite them to message me in Inbox if it interests them."
         )
+    elif kind == "member":
+        # A member-scan match: their public profile matched the
+        # search, they wrote nothing here. The old prompt quoted the
+        # scan reason as "their comment", so the posted comment
+        # echoed "Member scan match: ..." back at them (Priya
+        # Sharma). Never quote the scan note as their words; it is
+        # only background on what their profile shows.
+        scan_note = re.sub(r"^\s*member scan match\s*:?\s*", "", (their_text or "").strip(), flags=re.I)
+        lines.append(
+            f"{profile_name}'s public profile matched the search — they wrote nothing here, "
+            "so never claim they wrote or asked anything, and never quote the scan note as their words."
+        )
+        if scan_note:
+            lines.append(f"What their profile shows (a matcher note, not their words): “{scan_note[:400]}”.")
+        lines.append(
+            "Comment helpfully on what their profile shows about the topic and invite them to "
+            "message me in Inbox if it interests them."
+        )
     else:
-        who = "their own post" if is_post_author else "their comment"
+        who = "their own post" if kind == "post" else "their comment"
         lines.append(f"{profile_name} wrote ({who}): “{(their_text or '').strip()[:400]}”")
     if previous:
         lines.append("Earlier comments (do NOT repeat their wording):")
@@ -244,7 +263,10 @@ def draft_comment(action: dict, followup: bool = False, model="", ollama_url="",
     generate = generate or local_llm.generate
     previous = _previous_texts(action["thread_id"])
     _st = (action.get("source_type") or "comment").strip().lower()
-    is_author = _st if _st in ("reaction", "liker", "reactor") else _st == "post"
+    # The source kind, not a bool: "member" must reach the prompt as
+    # "member" (their profile matched — they wrote nothing), or the
+    # scan reason gets quoted as their own comment.
+    is_author = _st
     last_reason = ""
     for i in range(len(_ANGLES)):
         prompt = build_comment_prompt(
@@ -275,7 +297,20 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         tid = (it.get("threadId") or "").strip()
         if not tid:
             continue
-        if not (it.get("commentUrl") or it.get("postUrl")):
+        # A profile URL is not a comment/post target: it would be
+        # stored as the link and "Check it on Facebook" would open
+        # the person's profile instead of the exact comment or post
+        # (Priya Sharma). Drop it; with nothing left the item is
+        # rejected for a re-sync instead of queuing a dead link.
+        import comment_links
+
+        comment_url = it.get("commentUrl") or ""
+        post_url = it.get("postUrl") or ""
+        if comment_links.is_profile_url(comment_url):
+            comment_url = ""
+        if comment_links.is_profile_url(post_url):
+            post_url = ""
+        if not (comment_url or post_url):
             rejected.append({"threadId": tid, "reason": "no comment or post link - re-sync the source"})
             continue
         import audit
@@ -314,8 +349,8 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         db.set_chat_thread(tid, channel="comment", topic=(it.get("topic") or "").strip(),
                            end_goal=(it.get("endGoal") or "").strip())
         db.upsert_comment_action(
-            tid, account_id=it.get("accountId") or "", comment_url=it.get("commentUrl") or "",
-            post_url=it.get("postUrl") or "", profile_url=it.get("profileUrl") or "",
+            tid, account_id=it.get("accountId") or "", comment_url=comment_url,
+            post_url=post_url, profile_url=it.get("profileUrl") or "",
             profile_name=it.get("profileName") or "", their_text=it.get("sourceText") or "",
             source_type=it.get("sourceType") or "comment", topic=(it.get("topic") or "").strip(),
             end_goal=(it.get("endGoal") or "").strip(), state="queued", review=1 if review else 0,
@@ -343,6 +378,7 @@ def approve(thread_id: str, text: str | None = None) -> tuple[bool, str]:
         return False, reason
     # An explicit approve (also the owner's "Retry" on a failed comment) starts a fresh set of tries.
     db.upsert_comment_action(thread_id, draft=final, state="approved", attempts=0, last_error="")
+    db.set_setting(f"commentHeld:{thread_id}", "")
     db.add_chat_event(thread_id, "comment", "Comment approved - will be posted")
     return True, ""
 
@@ -405,6 +441,19 @@ def draft_pass(note=None, generate=None, limit: int = 3, account_id=None) -> int
 
 DECLINED = "Facebook declined the comment - open it on Facebook and press See feedback"
 
+# Facebook is holding the comment for approval: it shows "Pending" to
+# its author but nobody else can see it. It is NOT sent/posted, and it
+# must NOT be posted a second time — it waits in state "pending" until
+# a re-check finds it published (then "posted") or declined ("failed").
+# Same text as facebook.PENDING_COMMENT.
+PENDING = "comment is pending - waiting for group admin approval"
+
+
+def _is_pending(detail: str) -> bool:
+    """A pending outcome, from this code or the worker's own wording."""
+    d = (detail or "").lower()
+    return d == PENDING.lower() or ("pending" in d and "approv" in d) or "waiting for the group admin" in d
+
 
 def _outreach_gate(thread_id: str) -> str:
     """'' when this comment may post; else why it must wait/never post.
@@ -432,6 +481,27 @@ def _outreach_gate(thread_id: str) -> str:
     return step.get("reason") or step["action"]
 
 
+def _note_hold(action: dict, gate: str, note=None) -> None:
+    """A held approved comment says WHY it waits, once per reason.
+    The old code only wrote to the agent log, so the owner saw
+    "Comment sending" forever with no reason at all. "retry" is a
+    one-line kind (one row, refreshed in place, never a row per pass).
+    The reason is also kept on the action so the pump's stuck-comment
+    escalation can name it."""
+    tid = action["thread_id"]
+    reason = f"waiting: {gate}"
+    try:
+        if db.get_setting(f"commentHeld:{tid}", "") == reason:
+            return
+        db.set_setting(f"commentHeld:{tid}", reason)
+    except Exception:  # noqa: BLE001 - the event is a nicety, never a blocker
+        pass
+    db.upsert_comment_action(tid, last_error=reason)
+    db.add_chat_event(tid, "retry", f"Comment approved but held - {gate}")
+    if note:
+        note(f"comment held for {action.get('profile_name') or tid}: {gate}")
+
+
 def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=None) -> int:
     """Post approved comments ONE at a time with a human pause."""
     note = note or (lambda m: None)
@@ -443,7 +513,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             continue  # backoff window: tries again by itself later
         gate = _outreach_gate(a["thread_id"])
         if gate:
-            note(f"comment held for {a.get('profile_name') or a['thread_id']}: {gate}")
+            _note_hold(a, gate, note)
             continue
         acct = a.get("account_id") or ""
         if comments_today(acct) >= comment_cap():
@@ -463,6 +533,10 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             found = None
         if found and found.get("declined"):
             ok, detail = False, DECLINED
+        elif found and found.get("ours_pending"):
+            # Our text is on the page but Facebook is holding it for
+            # approval: do NOT post it again, do NOT call it posted.
+            ok, detail = False, PENDING
         elif found and found.get("ours_found"):
             ok, detail = True, "already there"
         else:
@@ -471,15 +545,25 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             )
         if ok:
             _clear_retry(a["thread_id"])
+            db.set_setting(f"commentHeld:{a['thread_id']}", "")
             db.upsert_comment_action(a["thread_id"], state="posted", posted_text=text, commented_at=_iso(),
                                      followup_at=_iso(_now() + timedelta(hours=FOLLOWUP_AFTER_HOURS)),
                                      last_error="")
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
             label = "Commented on their post" if a.get("source_type") == "post" else "Replied to their comment"
-            if "admin" in detail:
-                label += " (waiting for group admin approval)"
             db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}")
             posted += 1
+        elif _is_pending(detail):
+            # Pending is a wait, not a failure and not a send: the comment
+            # sits in state "pending" (post_pass never lists it, so it is
+            # never posted twice) until monitor_pass re-checks it.
+            _clear_retry(a["thread_id"])
+            db.set_setting(f"commentHeld:{a['thread_id']}", "")
+            db.upsert_comment_action(a["thread_id"], state="pending", posted_text=text,
+                                     commented_at=_iso(), last_error=detail)
+            db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
+            db.add_chat_event(a["thread_id"], "comment",
+                              f"Comment is pending approval on Facebook {_now().strftime('%H:%M')} - will show as sent once Facebook publishes it")
         else:
             attempts = int(a.get("attempts") or 0) + 1
             # Continuous auto-retry (1.8.26): a transient failure is
@@ -538,7 +622,10 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
     note = note or (lambda m: None)
     now = now or _now()
     summary = {"checked": 0, "replies": 0, "messaged": 0, "followups": 0, "no_response": 0}
-    active = [a for a in db.list_comment_actions(ACTIVE_STATES)
+    # "pending" actions ride along: a comment Facebook is holding for
+    # approval is re-checked here until it is published ("posted") or
+    # declined ("failed") — it is never re-posted and never called sent.
+    active = [a for a in db.list_comment_actions(ACTIVE_STATES + ("pending",))
               if account_id is None or (a.get("account_id") or "") == account_id]
     batch = active[:50] if priority else [a for a in active if due_for_check(a, now)][:MONITOR_BATCH]
     if not batch:
@@ -586,6 +673,26 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             where = {"inbox": "Inbox", "message_requests": "Message Requests", "spam": "Spam"}[hit["folder"]]
             db.add_chat_event(tid, "reply", f"They messaged first ({where}) - normal chat started")
             summary["messaged"] += 1
+            continue
+        if a["state"] == "pending":
+            # Re-check a comment Facebook is holding: published yet?
+            # Published (found, no pending marker) -> "posted" at last;
+            # declined -> "failed"; still held -> stays "pending".
+            # A read that finds nothing proves nothing (page may not
+            # have loaded), so it never flips the state by itself.
+            try:
+                act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"),
+                                                   a.get("posted_text") or a.get("draft") or "", ctx) or {}
+            except Exception:
+                act = {}
+            if act.get("declined"):
+                db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
+                db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})")
+            elif act.get("ours_found") and not act.get("ours_pending"):
+                db.upsert_comment_action(tid, state="posted", last_error="",
+                                         commented_at=_iso(now),
+                                         followup_at=_iso(now + timedelta(hours=FOLLOWUP_AFTER_HOURS)))
+                db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}")
             continue
         db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing")
         # (a)(b) replies and reactions under the comment

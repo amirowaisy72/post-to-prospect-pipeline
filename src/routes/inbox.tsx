@@ -347,6 +347,10 @@ function InboxPage() {
         return { label: t("Comment: failed"), variant: "danger" };
       case "review":
         return { label: t("Comment: waiting approval"), variant: "warning" };
+      case "pending":
+        // Facebook is holding the comment for approval: it shows
+        // "Pending" there, so it is not "sent" yet.
+        return { label: t("Comment: pending approval"), variant: "warning" };
       default:
         return { label: t("Comment: sending"), variant: "info" };
     }
@@ -1280,6 +1284,18 @@ function InboxPage() {
                   <div className="mx-auto max-w-xl rounded-xl border border-success/40 bg-success/10 p-3 text-sm" role="status">
                     <p className="font-semibold">{t("Comment sent — waiting for them to message you.")}</p>
                     {selLive.comment.postedText && <p className="mt-1 whitespace-pre-wrap break-words">{selLive.comment.postedText}</p>}
+                  </div>
+                )}
+                {selLive?.comment?.state === "pending" && (
+                  <div className="mx-auto max-w-xl space-y-1 rounded-xl border border-dashed border-amber-500/60 bg-amber-500/10 p-3 text-sm" role="status">
+                    <p className="font-semibold">{t("Comment pending — Facebook is holding it for approval, so it is not sent yet. The agent checks again and marks it sent once Facebook publishes it.")}</p>
+                    <p className="whitespace-pre-wrap break-words">{selLive.comment.draft || selLive.comment.postedText}</p>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button size="sm" onClick={() => void approveComment(selected.id, undefined)}>
+                        <Check /> {t("Retry posting")}
+                      </Button>
+                      <FbLink url={selLive.comment.commentUrl} fallbackUrl={selLive.comment.postUrl} stop={false} />
+                    </div>
                   </div>
                 )}
                 {selLive?.comment?.state === "approved" && (
