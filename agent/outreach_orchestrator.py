@@ -293,6 +293,48 @@ def review_stuck_clients(now=None) -> list[dict]:
 
 _FRIEND_FAILURES_BEFORE_FALLBACK = 3
 
+# A friend request that has not gone out at all gets this long before
+# the auto sequence stops waiting on it (live fault 11 Dec 2026, Rk
+# Smart Investor: "waiting" for hours while the friend loop was
+# paused after earlier failed presses, so no comment and no first
+# message ever went out). A fresh client still goes friend-first.
+_FRIEND_WAITING_MAX_MINUTES = 30
+
+
+def _friend_waiting_expired(rec: dict) -> bool:
+    """True when the friend step is stuck waiting with no outcome
+    yet — so the approach must proceed by the client's situation
+    instead of waiting forever. NOT true for a fresh client (the
+    friend request still has its window), for a failed press (the
+    self-review retries / falls back on its own count), or for
+    blocked / unavailable profiles (never bypassed).
+
+    Expired when either of these holds: the friend loop is globally
+    paused, or 30+ minutes passed since registration with no friend
+    outcome recorded. A recorded "capped" on its own still waits
+    while the client is fresh — the cap lifts tomorrow and the
+    30-minute rule covers it if the request still has not gone
+    out — so a just-added client keeps going friend-first."""
+    friend = (rec.get("friend_status") or "").strip().lower()
+    if friend in FRIEND_OK or friend in FRIEND_SKIP or friend == "failed":
+        return False
+    try:
+        import friend_auto  # lazy: friend_auto imports this module lazily too
+
+        if friend_auto.paused():
+            return True
+    except Exception:  # noqa: BLE001 - a pause read must never block outreach
+        pass
+    try:
+        created = datetime.fromisoformat(str(rec.get("created_at") or ""))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - created).total_seconds() >= _FRIEND_WAITING_MAX_MINUTES * 60:
+            return True
+    except ValueError:
+        pass
+    return False
+
 
 def pending_friend_clients() -> list[dict]:
     """Registered clients still waiting for their friend request, shaped
@@ -359,7 +401,8 @@ def pending_dispatch_clients() -> list[dict]:
         if rec.get("contact_state") in ("started", "sent"):
             continue
         friend = rec.get("friend_status") or friend_request.status_of(rec["thread_id"])
-        if friend not in FRIEND_OK and not rec.get("friend_bypassed"):
+        if friend not in FRIEND_OK and not rec.get("friend_bypassed") \
+                and not _friend_waiting_expired({**rec, "friend_status": friend}):
             continue
         if route_for({**rec, "friend_status": friend})[0] not in STRATEGIES:
             continue  # e.g. pending with no comment target: wait for acceptance
@@ -421,6 +464,23 @@ def route_for(rec: dict) -> tuple[str, str]:
                                  f"and there is no comment target, so a direct first Messenger "
                                  f"message fits: {_situation(rec)}.")
         return "wait", "Friend request could not be sent and there is no comment target or profile link."
+    if _friend_waiting_expired(rec):
+        # Live fault 11 Dec 2026 (Rk Smart Investor): the friend
+        # request sat at "waiting" (loop paused / capped / send gap)
+        # and the auto sequence never approached the client at all.
+        # Friend-first already had its window; now the client's
+        # situation decides the approach and it is sent anyway —
+        # comment engagement when a target exists (no direct
+        # Messenger first while unaccepted), else Messenger.
+        if "comment" in feasible:
+            return "comment", (f"Friend request is still waiting to go out (paused, capped or "
+                               f"not sent yet), so comment engagement toward Messenger fits now: "
+                               f"{_situation(rec)}.")
+        if "messenger" in feasible:
+            return "messenger", (f"Friend request is still waiting to go out and there is no "
+                                 f"comment target, so a direct first Messenger message fits now: "
+                                 f"{_situation(rec)}.")
+        return "wait", "Friend request is still waiting and there is no comment target or profile link."
     if friend in FRIEND_ACCEPTED:
         if "messenger" in feasible:
             return "messenger", (f"Friend request accepted, so a situational first "
@@ -501,7 +561,8 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     if thread.get("status") in ("done", "completed"):
         return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
     friend = rec.get("friend_status") or friend_request.status_of(thread_id)
-    if friend not in FRIEND_OK and not rec.get("friend_bypassed"):
+    if friend not in FRIEND_OK and not rec.get("friend_bypassed") \
+            and not _friend_waiting_expired({**rec, "friend_status": friend}):
         if friend_request.sent_today(rec.get("account_id") or "") >= friend_request.DAILY_CAP:
             return {**base, "action": "wait", "reason": "daily friend-request cap reached for this account"}
         if rec.get("stage") == "friend_failed":
@@ -548,6 +609,12 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             and rec.get("contact_state") not in ("started", "sent"):
         # Self-review fallback: no friend state to wait for, so the
         # strategy is chosen from the client's situation directly.
+        choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
+    if rec and _friend_waiting_expired(rec) \
+            and rec.get("contact_state") not in ("started", "sent"):
+        # Friend step stuck waiting (paused / capped / 30+ min with
+        # no outcome): the strategy is chosen from the client's
+        # situation directly, so plan() below can dispatch it.
         choose_strategy(thread_id, generate=generate, model=model, ollama_url=ollama_url)
     step = plan(thread_id, messenger_cap_remaining=messenger_cap_remaining)
     if step["action"] not in STRATEGIES:
