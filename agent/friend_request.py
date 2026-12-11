@@ -93,6 +93,69 @@ def page_state(page) -> str:
         return ""
 
 
+# Geometry-free confirmation: after a click Facebook sometimes
+# re-renders the header (tabs move, the h1 is gone), so the
+# geometry-scoped _look can miss the very button that proves the
+# request went out. Any visible button that IS "Cancel request" /
+# "Request sent" / "Friend request sent" anywhere on the profile
+# page means sent — those labels do not appear on a profile that
+# has no pending request from this account.
+_SENT_ANYWHERE_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  const sent = ['cancel request', 'request sent', 'friend request sent'];
+  for (const b of document.querySelectorAll('[role="button"], button')) {
+    if (!seen(b)) continue;
+    const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+    if (labels.some(l => sent.includes(l))) return 'sent';
+  }
+  return '';
+}"""
+
+
+def _sent_anywhere(page) -> bool:
+    try:
+        return page.evaluate(_SENT_ANYWHERE_JS) == "sent"
+    except Exception:
+        return False
+
+
+def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
+    """Re-read a profile WITHOUT clicking: what does Facebook show
+    right now? (state, detail): sent | already | friends | add |
+    failed. A manual send (or a click Facebook confirmed late)
+    shows up here as sent instead of a stale 'failed'."""
+    try:
+        url = chat_open.real_profile_url(profile_url) or profile_url
+        if not worker._goto(page, url, ctx, "friend_recheck"):
+            return "failed", "The profile page did not load."
+        if worker._check_block(page, ctx):
+            return "failed", "Facebook shows a security check or a block."
+        shown = page_state(page)
+        if shown == "unavailable":
+            return "failed", "This profile is unavailable on Facebook."
+        if shown == "blocked":
+            return "failed", "Facebook says friend requests are blocked right now."
+        found = ""
+        for _ in range(20):
+            found = _look(page)
+            if found:
+                break
+            page.wait_for_timeout(500)
+        kinds = set(found.split("+")) if found else set()
+        if "sent" in kinds or _sent_anywhere(page):
+            return "sent", "Friend request sent (Facebook shows Cancel request)."
+        if "friends" in kinds and "add" not in kinds:
+            return "friends", "You are already friends."
+        if kinds == {"following"}:
+            return "sent", "Friend request sent (Facebook shows Following)."
+        if "add" in kinds:
+            return "add", "No friend request sent yet - the Add friend button is still there."
+        return "failed", "The agent could not read the friend status on this profile."
+    except Exception as exc:  # noqa: BLE001
+        return "failed", f"The friend status check did not work: {exc}"[:300]
+
+
 def _day_key(account_id: str) -> str:
     return f"friendCount:{account_id}:{datetime.now(timezone.utc).date().isoformat()}"
 
@@ -181,6 +244,19 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             # (not there before the click) confirms it too.
             if "sent" in now or "friends" in now or ("following" in now and "following" not in kinds):
                 return "sent", "Friend request sent."
+            if _sent_anywhere(page):
+                return "sent", "Friend request sent."
+        # Facebook sometimes swaps the button only after a reload (or
+        # the header re-render moves it out of the geometry window):
+        # one reload + a geometry-free re-read before calling it failed.
+        try:
+            if worker._goto(page, url, ctx, "friend_request"):
+                page.wait_for_timeout(1500)
+                again = set(_look(page).split("+"))
+                if "sent" in again or "friends" in again or _sent_anywhere(page):
+                    return "sent", "Friend request sent."
+        except Exception:
+            pass
         if worker._check_block(page, ctx) or page_state(page) == "blocked":
             return "blocked", "Facebook blocked the request."
         _snap(page, "friend-unconfirmed", ctx)

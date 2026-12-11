@@ -694,6 +694,58 @@ class BrowserManager:
                 "Messenger navigation timed out - page did not load"
             ) from None
 
+    def _get_watch_page(self, account_name: str) -> Any:
+        """The Messenger watcher's OWN tab: a second page in the same
+        context, kept open across passes. The watcher auto-refreshes
+        Messenger in this tab (every pass) and never shares the tab
+        a chat send or a scrape is using — a send can no longer
+        steal the watcher's page, and the watcher can no longer
+        steal a send's. The tab is closed with the session."""
+        session = self._sessions.get(account_name)
+        if session is None:
+            self._get_page(account_name, False)
+            session = self._sessions.get(account_name)
+        page = session.get("watch_page") if session else None
+        if page is None or not self._browser_is_alive(page):
+            context = session.get("context") if session else None
+            if context is None:
+                return self._get_page(account_name, False)
+            page = context.new_page()
+            session["watch_page"] = page
+        return self._bound_page_timeouts(page)
+
+    def run_on_watch_page(self, account_name: str,
+                          fn: Callable[[Any], Any],
+                          priority: int = PRIORITY_NORMAL,
+                          timeout: float | None = None) -> Any:
+        """Run ``fn(page)`` on the account's dedicated Messenger
+        watch tab (see _get_watch_page). Serialised on the same
+        single browser thread as every other job."""
+        if self._closed:
+            raise RuntimeError("BrowserManager is shut down")
+        if not self._executor.on_worker_thread():
+            while PAUSE_CHECK() and not self._closed:
+                threading.Event().wait(1.0)
+
+        def _run() -> Any:
+            page = self._get_watch_page(account_name)
+            try:
+                return fn(page)
+            finally:
+                self._save_cookies_throttled(account_name)
+
+        if self._executor.on_worker_thread():
+            return _run()
+        future = self._executor.submit(_run, priority)
+        if timeout is None:
+            return future.result()
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            raise TimeoutError(
+                "Messenger watch timed out - page did not load"
+            ) from None
+
     def open_for_signin(self, account_name: str, login_url: str) -> None:
         """Open a VISIBLE window for the account and go to the login URL.
 
@@ -806,6 +858,14 @@ def run_with_page(account_name: str, headed: bool,
     """Run ``fn(page)`` on the browser thread; see BrowserManager."""
     return BROWSER.run_with_page(
         account_name, headed, fn, fresh=fresh, priority=priority, timeout=timeout)
+
+
+def run_on_watch_page(account_name: str, fn: Callable[[Any], Any],
+                      priority: int = PRIORITY_NORMAL,
+                      timeout: float | None = None) -> Any:
+    """Run ``fn(page)`` on the account's dedicated Messenger watch tab."""
+    return BROWSER.run_on_watch_page(
+        account_name, fn, priority=priority, timeout=timeout)
 
 
 def open_for_signin(account_name: str, login_url: str) -> None:

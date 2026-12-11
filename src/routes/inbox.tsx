@@ -26,7 +26,7 @@ import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
 import { FbLink } from "@/components/fb-link";
-import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, shotUrl } from "@/lib/chat-client";
+import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, followUpSweep, friendRecheck, shotUrl } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -378,6 +378,48 @@ function InboxPage() {
   // ---- Round 3: Problem chat helpers (Retry / comment way / browser help / screenshot viewer)
   const [shotOpen, setShotOpen] = useState<string | null>(null);
   const [problemBusy, setProblemBusy] = useState("");
+  const [followUpBusy, setFollowUpBusy] = useState(false);
+  const [recheckBusy, setRecheckBusy] = useState(false);
+  // Recheck friend: re-read the profile on Facebook (no click).
+  // A request sent by hand, or confirmed late, shows as sent;
+  // a still-unsent client is tried again by the auto sequence.
+  const recheckFriend = async () => {
+    if (!selected) return;
+    setRecheckBusy(true);
+    const r = await friendRecheck(state.settings.agentUrl, selected.id);
+    setRecheckBusy(false);
+    if (!r.ok) {
+      toast.error(r.error);
+      return;
+    }
+    await refreshChatLive();
+    if (r.value.state === "sent" || r.value.state === "friends") {
+      toast.success(t("Friend request confirmed: {detail}", { detail: r.value.detail }));
+    } else if (r.value.state === "add") {
+      toast(t("No friend request sent yet — the agent will try again."));
+    } else {
+      toast.error(t("Friend recheck: {detail}", { detail: r.value.detail }));
+    }
+  };
+  // Inbox "Follow up": the agent overviews all chats and follows
+  // up where a client has gone quiet (last word ours, 24h+ silent,
+  // no follow-up in the last 48h) — one soft message per client.
+  const runFollowUp = async () => {
+    setFollowUpBusy(true);
+    const r = await followUpSweep(state.settings.agentUrl, workingAsAll ? "" : accountId);
+    setFollowUpBusy(false);
+    if (!r.ok) {
+      toast.error(r.error);
+      return;
+    }
+    const v = r.value;
+    if (v.queued === 0) {
+      toast(t("No chat needs a follow-up right now — everyone is either replied to, too recent, or already followed up."));
+      return;
+    }
+    toast.success(t("Follow-up queued for {n} client(s) — soft and natural, one per client.", { n: v.queued }));
+    for (const d of v.done) toast(t("Follow-up for {name}: {text}", { name: d.name, text: d.text }));
+  };
   const caps = () => ({
     dailyCap: (() => {
       const a = state.accounts.find((x) => x.id === selected?.accountId) ?? account;
@@ -649,6 +691,17 @@ function InboxPage() {
               : t("In-app only — Messenger delivery is not connected.")}
         </span>
         <div className="ml-auto flex items-center gap-2">
+          {agentOnline && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={followUpBusy}
+              onClick={() => void runFollowUp()}
+              title={t("The agent looks over all chats and follows up where a client has gone quiet — one soft message per client, only where it is due.")}
+            >
+              <Send /> {followUpBusy ? t("Following up…") : t("Follow up")}
+            </Button>
+          )}
           {agentOnline && (
             <Button
               variant="outline"
@@ -930,6 +983,18 @@ function InboxPage() {
                   <UserPlus className="size-3" />
                   <span>{t(friendStatusOf(selected))}</span>
                 </Badge>
+                {selected.friend !== "sent" && selected.friend !== "friends" && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="shrink-0"
+                    disabled={recheckBusy}
+                    onClick={() => void recheckFriend()}
+                    title={t("Re-read this profile on Facebook (no click): if the request was sent after all, it shows as sent; if not, it is tried again.")}
+                  >
+                    {recheckBusy ? t("Rechecking…") : t("Recheck friend")}
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   size="icon"
@@ -1058,7 +1123,7 @@ function InboxPage() {
                 {selected.status === "not-started" && (
                   <div className="mx-auto max-w-xl space-y-3 rounded-xl border bg-card p-4 text-sm">
                     <p className="font-semibold">{t("Not started — nothing has been sent to this person.")}</p>
-                    <p className="text-xs text-muted-foreground">{t("Pick how to reach them:")}</p>
+                    <p className="text-xs text-muted-foreground">{t("The auto sequence is already running for this client — friend request first, then the agent decides Messenger or comment and sends by itself. No choice needed. The buttons below are only if you want to override it:")}</p>
                     {holdOf(selected) && (
                       <p className="rounded-md border border-warning/40 bg-warning/10 p-2 text-xs" role="alert">
                         <strong>{t("Needs your review")}</strong> — {tAgent(holdOf(selected))}
@@ -1271,7 +1336,10 @@ function InboxPage() {
                             </span>
                           </p>
                           {mine && m.delivery === "pending-messenger" && (
-                            <div className="flex justify-end">
+                            <div className="flex justify-end gap-2">
+                              <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
+                                <Send /> {sending ? t("Sending…") : t("Retry")}
+                              </Button>
                               <Button variant="outline" size="sm" onClick={() => void cancelQueued(selected.id)}>
                                 {t("Cancel")}
                               </Button>
@@ -1310,7 +1378,7 @@ function InboxPage() {
               {/* Composer, pinned at the bottom */}
               {selected.status === "not-started" ? (
                 <div className="shrink-0 border-t bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">
-                  {t("Not started — pick a way above first. Nothing is sent automatically.")}
+                  {t("Not started — the auto sequence is already running for this client. Nothing to pick here.")}
                 </div>
               ) : selected.status === "active" && channelOf(selected) === "comment" ? (
                 <div className="shrink-0 border-t bg-muted/40 px-4 py-3 text-center text-sm text-muted-foreground">

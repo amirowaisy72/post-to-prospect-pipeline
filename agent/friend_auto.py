@@ -95,6 +95,12 @@ def status_for(row: dict) -> dict:
     if db.get_setting(f"friendAuto.trying:{tid}", ""):
         return {"state": "trying", "detail": "Friend request: trying"}
     if db.get_setting(f"friendAuto.tried:{tid}", ""):
+        # A failed try keeps its real reason (e.g. the profile did
+        # not load), never a bare "failed" — and a manual send in
+        # the meantime is re-read, not hidden behind the old failure.
+        detail = friend_request.detail_of(tid)
+        if detail.get("detail"):
+            return {"state": "failed", "detail": str(detail["detail"])[:300]}
         return {"state": "failed", "detail": "Friend request: failed"}
     if not enabled("send"):
         return {"state": "off", "detail": "Friend request: auto off"}
@@ -131,11 +137,60 @@ def _person_handled_elsewhere(row: dict) -> bool:
 
 def _eligible(row: dict) -> bool:
     tid = row["id"]
-    if friend_request.status_of(tid) or db.get_setting(f"friendAuto.tried:{tid}", ""):
-        return False  # already sent / pending / friends / blocked / unavailable / tried
+    if friend_request.status_of(tid):
+        return False  # already sent / pending / friends / blocked / unavailable
+    if db.get_setting(f"friendAuto.tried:{tid}", ""):
+        # A failed try is not a permanent ban: after 6 hours it may
+        # be tried again (a transient load failure must not block
+        # all outreach for this client forever).
+        try:
+            failed_at = float(db.get_setting(f"friendAuto.failedAt:{tid}", "0") or 0)
+        except ValueError:
+            failed_at = 0.0
+        if failed_at and time.time() - failed_at < 6 * 3600:
+            return False
+        db.set_setting(f"friendAuto.tried:{tid}", "")
     if _person_handled_elsewhere(row):
         return False
     return friend_request.sent_today(row.get("account_id") or "") < friend_request.DAILY_CAP
+
+
+def _tried_no_known() -> list[dict]:
+    """Clients whose only record is a failed try: re-read their
+    profile (no click) — a request sent by hand, or one Facebook
+    confirmed late, must show as sent, not stay 'failed'."""
+    return [r for r in db.list_chat_threads()
+            if r.get("profile_url")
+            and not friend_request.status_of(r["id"])
+            and db.get_setting(f"friendAuto.tried:{r['id']}", "")]
+
+
+def recheck_one(worker, page, row: dict, note=None) -> str:
+    """Re-read one tried client's profile. Returns the state found:
+    sent/friends is recorded (and outreach unblocked), 'add' clears
+    the failed try so the next pass sends it again."""
+    note = note or (lambda m: None)
+    tid, acct = row["id"], row.get("account_id") or ""
+    ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
+    state, detail = friend_request.recheck_status(worker, page, row["profile_url"], ctx)
+    if state in ("sent", "friends"):
+        friend_request.record(tid, acct, state, detail)
+        try:
+            import outreach_orchestrator
+
+            outreach_orchestrator.record_friend_result(tid, state, detail, acct)
+        except Exception:  # noqa: BLE001
+            pass
+        db.set_setting(f"friendAuto.tried:{tid}", "")
+        note(f"friend recheck {row.get('profile_name') or ''}: {state} - {detail}")
+        return state
+    if state == "add":
+        db.set_setting(f"friendAuto.tried:{tid}", "")
+        db.set_setting(f"friendAuto.failedAt:{tid}", "")
+        note(f"friend recheck {row.get('profile_name') or ''}: still not sent - will try again")
+        return "add"
+    db.set_setting(f"friendAuto.recheckedAt:{tid}", str(time.time()))
+    return "failed"
 
 
 def next_to_send(served: set[str] | None = None) -> dict | None:
@@ -187,6 +242,7 @@ def send_one(worker, page, row: dict, note=None) -> str:
     elif state == "unavailable":
         db.set_setting("friendAuto.fails", "0")  # their profile, not our failure
     elif state == "failed":
+        db.set_setting(f"friendAuto.failedAt:{tid}", str(time.time()))
         fails = int(db.get_setting("friendAuto.fails", "0") or 0) + 1
         if fails >= FAILS_BEFORE_PAUSE:
             pause(6)
@@ -326,6 +382,18 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
         try:
             if not stopped() and not paused():
                 own = served() if served else None
+                # One stale 'failed' a pass: re-read the profile
+                # (no click) so a late/manual send shows as sent
+                # and a still-unsent client gets its try back.
+                stale = [r for r in _tried_no_known()
+                         if own is None or (r.get("account_id") or "") in own]
+                # At most one re-read every 10 minutes per client:
+                # a profile that will not load must not hog the browser.
+                stale = [r for r in stale
+                         if time.time() - float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0) >= 600]
+                if stale:
+                    run_on_account(stale[0].get("account_id") or "",
+                                   lambda page, row=stale[0]: recheck_one(FacebookWorker(), page, row, note))
                 row = next_to_send(served=own) if enabled("send") else None
                 if row and time.monotonic() >= next_send:
                     run_on_account(row.get("account_id") or "",
