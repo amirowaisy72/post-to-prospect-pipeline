@@ -118,11 +118,22 @@ def test_messenger_start_friend_first_then_ai_comment_no_duplicate():
     rec = oo.status("t1")
     assert rec["strategy"] == "comment"
     assert "not accepted yet" in rec["strategy_rationale"]
-    assert rec["pending_payload"] == {}
+    # Queuing the comment is not delivery (Nhlaka fault): the contact
+    # stays 'started' with its payload kept until the comment really
+    # posts — only then is it 'sent'.
+    assert rec["contact_state"] == "started"
+    assert rec["pending_payload"]
     assert db.get_comment_action("t1")["state"] == "queued"
     assert chat.start_queue_size() == 0
+    # The comment posts: the next pump reconciles the delivery itself.
+    db.upsert_comment_action("t1", account_id="acc-a", state="posted",
+                             comment_url="https://www.facebook.com/groups/1/posts/2/",
+                             posted_text="helpful")
     # Pump again: no duplicate/conflicting contact.
     assert main._outreach_pump_once(generate=_ai("messenger"))["dispatched"] == 0
+    rec = oo.status("t1")
+    assert rec["contact_state"] == "sent"
+    assert rec["pending_payload"] == {}
 
 
 def test_comment_start_ai_messenger_generates_first_message_preserving_fields(monkeypatch):
@@ -192,7 +203,7 @@ def test_comment_monitoring_priority_pass_and_browser_queue(monkeypatch):
                         seen.update(priority=priority, account_id=account_id) or {"checked": 1})
 
     class FakeBrowser:
-        def run_with_page(self, account, headed, fn, priority=None):
+        def run_with_page(self, account, headed, fn, priority=None, tab="work", **kwargs):
             seen["browser_priority"] = priority
             return fn(object())
 
@@ -317,7 +328,7 @@ def test_whatsapp_success_capture_report_and_manual_missing_parts(tmp_path, monk
             return True
 
     class FakeBrowser:
-        def run_with_page(self, account, headed, fn, priority=None):
+        def run_with_page(self, account, headed, fn, priority=None, tab="work", **kwargs):
             assert priority == main.PRIORITY_CHAT
             return fn(page)
 

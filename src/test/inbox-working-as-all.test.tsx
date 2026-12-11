@@ -138,6 +138,9 @@ describe("Inbox Working as all", () => {
     expect(await screen.findByText("Comment: sending")).toBeInTheDocument();
     expect(screen.getByText("Comment: sent")).toBeInTheDocument();
     expect(screen.getByText("Comment: failed")).toBeInTheDocument();
+    // The comment status is shown once: the plain "Comment" channel
+    // badge must not sit next to "Comment: sent" (Atharv Tiwari).
+    expect(screen.queryByText(/^Comment$/)).toBeNull();
     fireEvent.click(screen.getByText("Replying Raj"));
     expect(await screen.findByText(/Comment is being sent/i)).toBeInTheDocument();
   });

@@ -138,6 +138,11 @@ describe("Inbox auto sequence (1.8.25)", () => {
         text: "Hi Zainab!",
         createdAt: "2026-11-13T02:19:00.000Z",
         delivery: "pending-messenger",
+        // A real queued retry (stage "queued" + retry detail): the
+        // label is a claim about a retry that exists, not a promise
+        // for every pending message.
+        sendStage: "queued",
+        sendStageDetail: "retry 2 in 60s (Messenger navigation timed out)",
       },
     ];
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
@@ -147,6 +152,33 @@ describe("Inbox auto sequence (1.8.25)", () => {
     expect(await screen.findByText(/Auto retrying — the agent keeps trying until this is sent/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
+
+  it("a pending first message with no retry queued does not wear the Auto retrying label", async () => {
+    // Live fault (Nhlaka Nipho): the label promised a retry while
+    // no send was ever queued. A message whose live stage is a
+    // send in progress shows that stage instead.
+    const stuck = seedState();
+    stuck.threads = [{ ...stuck.threads[0]!, status: "active" }];
+    stuck.chatMessages = [
+      {
+        id: "msg-1",
+        threadId: "thread-1",
+        role: "agent",
+        text: "Hi Zainab!",
+        createdAt: "2026-11-13T02:19:00.000Z",
+        delivery: "pending-messenger",
+        sendStage: "opening chat",
+        sendStageDetail: "opening Messenger chat",
+      },
+    ];
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stuck));
+    vi.stubGlobal("fetch", agentFetch());
+    await renderAt("/inbox");
+    fireEvent.click(await screen.findByText("Zainab"));
+    await screen.findByText("Hi Zainab!");
+    expect(screen.queryByText(/Auto retrying — the agent keeps trying until this is sent/)).toBeNull();
+    expect(screen.getByText(/Agent: Opening chat/)).toBeInTheDocument();
   });
 
   it("hides Recheck friend once the live status is Friend request sent", async () => {

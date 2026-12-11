@@ -71,7 +71,8 @@ import stable_mode
 import selfheal
 import jobs
 import sourcing_engine
-from browser import BROWSER, PRIORITY_BACKGROUND, PRIORITY_CHAT, profile_dir
+from browser import (BROWSER, PRIORITY_BACKGROUND, PRIORITY_CHAT,
+                     TAB_HOME, TAB_MESSENGER, TAB_WORK, profile_dir)
 from fastapi import Body, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -894,7 +895,7 @@ def _run_job_thread(job_id, kind, payload):
                 )
 
         BROWSER.run_with_page(
-            account_id, False, _run, fresh=True, priority=PRIORITY_BACKGROUND
+            account_id, False, _run, tab=TAB_WORK, priority=PRIORITY_BACKGROUND
         )
     except Exception as exc:  # noqa: BLE001 - job failure, not a crash
         try:
@@ -1114,9 +1115,10 @@ def _chat_watch_loop():
                 worker = FacebookWorker()
                 chat.watch_once(worker, page, note=agent_log)
 
-            # The watcher has its OWN browser tab (Messenger, auto-
-            # refreshed every pass) — it never shares the tab a chat
-            # send or a scrape is using.
+            # The watcher runs on the Messenger tab (auto-refreshed
+            # every pass). It shares that tab with Messenger sends —
+            # serialised on the browser thread — but never with a
+            # scrape, which runs on the Work tab.
             BROWSER.run_on_watch_page(account, _pass, priority=PRIORITY_CHAT)
         except Exception as exc:  # noqa: BLE001 - pass failed, loop retries
             agent_log(f"chat watch pass failed: {exc}")
@@ -1241,9 +1243,18 @@ def _start_queue_loop():
             chat.fail_start(payload, f"daily limit reached ({cap} messages today) - not sent")
             continue
         # A human-only problem (PIN / login / checkpoint) waits; it resolves itself.
-        while help_requests.get_help() and not chat.stop_requested():
-            chat.set_send_stage(message_id, "queued", "waiting for you (see the banner)")
-            threading.Event().wait(3.0)
+        # But it waits for ONE chat only: the old loop blocked the
+        # WHOLE queue behind it, so one stuck chat left every other
+        # first message unsent (the Nhlaka fault: 'Auto retrying'
+        # while nothing was ever sent). Park this payload for a
+        # minute and carry on with the next chat; the help watcher
+        # resumes the waiting send by itself when the human fixes it.
+        if help_requests.get_help() and not chat.stop_requested():
+            chat.schedule_retry(dict(payload, checkSent=True,
+                                     attempt=int(payload.get("attempt") or 0)), 60)
+            chat.set_send_stage(message_id, "queued",
+                                "waiting for you (see the banner) - other chats carry on")
+            continue
         while assist.active() and not chat.stop_requested() and not chat.thread_forgotten(thread_id):
             chat.set_send_stage(message_id, "queued", "waiting: you are using the browser window")
             threading.Event().wait(3.0)
@@ -1382,7 +1393,7 @@ def _run_chat_start(payload):
         # "Sending to Messenger" forever. The retry checks whether
         # the text already went out before typing anything again.
         BROWSER.run_with_page(
-            account, False, _start, fresh=True, priority=PRIORITY_CHAT,
+            account, False, _start, tab=TAB_MESSENGER, priority=PRIORITY_CHAT,
             timeout=150,
         )
     except Exception as exc:  # noqa: BLE001 - start failure, not a crash
@@ -1422,7 +1433,7 @@ app.include_router(
         db,
         _post_view,
         lambda: _running_job_id is not None,
-        lambda acc, fn: BROWSER.run_with_page(_browser_account(acc or ""), False, fn),
+        lambda acc, fn: BROWSER.run_with_page(_browser_account(acc or ""), False, fn, tab=TAB_WORK),
     )
 )
 
@@ -1572,7 +1583,7 @@ async def delete_source_endpoint(source_id: str):
 
         # Async endpoint: the browser work runs off the event loop
         # (asyncio.to_thread) on the single browser thread.
-        result = await asyncio.to_thread(BROWSER.run_with_page, account, False, _delete)
+        result = await asyncio.to_thread(BROWSER.run_with_page, account, False, _delete, tab=TAB_WORK)
     except Exception as exc:  # noqa: BLE001 - report, do not crash
         return JSONResponse(status_code=500, content={"detail": str(exc)})
     if not result.get("ok"):
@@ -2450,8 +2461,11 @@ def _capture_whatsapp_screenshots(thread_id: str, force: bool = False) -> dict:
         return out
 
     try:
+        # Messenger chat screenshots are Messenger duty: they run on
+        # the Messenger tab, never on the Work tab (which a sourcing
+        # job may be using at the same time).
         result = BROWSER.run_with_page(
-            _browser_account(account_id), False, _cap, priority=PRIORITY_CHAT)
+            _browser_account(account_id), False, _cap, tab=TAB_MESSENGER, priority=PRIORITY_CHAT)
     except Exception as exc:  # noqa: BLE001 - recorded plainly, never blocks completion
         reason = f"screenshot capture failed ({type(exc).__name__})"
         result = {"chat": [{"unavailable_reason": reason}],
@@ -2582,6 +2596,81 @@ def _requeue_stuck_sends() -> int:
     return fixed
 
 
+_COMMENT_DELIVERED_STATES = ("posted", "followed-up", "replied", "they-messaged", "no-response")
+_STUCK_CONTACT_GRACE_SECONDS = 600
+
+
+def _reconcile_outreach_contacts() -> dict:
+    """Delivery truth for contacts dispatch() only queued: a Messenger
+    first message counts as sent only when a message with delivery
+    'sent' exists; a comment counts only when its action is posted
+    (or later). A contact still 'started'/'sent' after the grace
+    period, with nothing in flight and no delivery, is put back to
+    friend_done with its payload intact — so the pump dispatches it
+    again by itself. This also heals live records an earlier version
+    marked 'sent' the moment they were queued (Nhlaka Nipho: the
+    first message sat at 'Sending to Messenger' for hours while the
+    contact was already 'sent', so nothing ever retried it).
+    Returns {'delivered': n, 'reset': n}."""
+    import comment_flow
+
+    summary = {"delivered": 0, "reset": 0}
+    queued = {r["thread_id"] for r in db.queue_list()}
+    now = datetime.now(timezone.utc)
+    for rec in outreach_orchestrator.list_records():
+        if rec.get("contact_state") not in ("started", "sent"):
+            continue
+        if rec.get("opt_out") or rec.get("stage") in outreach_orchestrator.TERMINAL_STAGES:
+            continue
+        tid = rec["thread_id"]
+        strategy = rec.get("strategy") or ""
+        delivered = False
+        if strategy == "comment":
+            action = db.get_comment_action(tid)
+            delivered = bool(action and action.get("state") in _COMMENT_DELIVERED_STATES)
+        else:
+            delivered = any(
+                m.get("role") == "agent" and m.get("delivery") == "sent"
+                for m in db.list_chat_messages(tid))
+        if delivered:
+            outreach_orchestrator.mark_contact_delivered(tid)
+            summary["delivered"] += 1
+            continue
+        if tid in queued:
+            continue  # a send is still in the queue — leave it alone
+        if strategy == "comment":
+            action = db.get_comment_action(tid)
+            if action and action.get("state") in ("approved", "queued", "review"):
+                continue  # the comment loop owns this now (backoff/posting)
+            if action and action.get("state") == "failed" \
+                    and (action.get("last_error") or "").startswith(comment_flow.DECLINED):
+                continue  # Facebook declined the text itself: terminal
+        # Nothing in flight and nothing delivered: how long has it
+        # been stuck? A pending/failed first message older than the
+        # grace period, or a contact with no message at all whose
+        # queueing is older than the grace period.
+        stuck_since = ""
+        if strategy != "comment":
+            pending = [m for m in db.list_chat_messages(tid)
+                       if m.get("role") == "agent"
+                       and m.get("delivery") in ("pending-messenger", "failed")]
+            if pending:
+                stuck_since = max(m.get("created_at") or "" for m in pending)
+        if not stuck_since:
+            stuck_since = rec.get("contact_queued_at") or rec.get("updated_at") or ""
+        try:
+            age = (now - datetime.fromisoformat(stuck_since.replace("Z", "+00:00"))).total_seconds()
+        except ValueError:
+            age = _STUCK_CONTACT_GRACE_SECONDS + 1
+        if age < _STUCK_CONTACT_GRACE_SECONDS:
+            continue
+        outreach_orchestrator.reset_contact_for_retry(tid)
+        db.add_chat_event(tid, "retry",
+                          "First approach was queued but never landed - trying again automatically")
+        summary["reset"] += 1
+    return summary
+
+
 def _outreach_pump_once(generate=None) -> dict:
     """One integration pass: dispatch queued contacts whose friend
     step succeeded (AI strategy inside dispatch), keep the friend /
@@ -2589,6 +2678,14 @@ def _outreach_pump_once(generate=None) -> dict:
     summary = {"dispatched": 0, "waiting_friend": 0, "whatsapp": 0}
     if chat.stopped_by_owner():
         return summary
+    # The start queue is the only thing that actually sends a queued
+    # first message: make sure its thread is alive on every pump, so
+    # a dead thread can never leave queued sends sitting forever.
+    _ensure_start_queue_thread()
+    try:
+        summary["reconciled"] = _reconcile_outreach_contacts()
+    except Exception as exc:  # noqa: BLE001 - reconciliation must never stop outreach
+        agent_log(f"outreach reconcile failed: {exc}")
     try:
         summary["stuckRequeued"] = _requeue_stuck_sends()
     except Exception as exc:  # noqa: BLE001 - a stuck sweep must never stop outreach
@@ -3472,7 +3569,7 @@ def _comment_pass_once() -> dict:
                     account_id=acct)
 
             result = BROWSER.run_with_page(
-                _browser_account(acct), False, _monitor, priority=PRIORITY_CHAT)
+                _browser_account(acct), False, _monitor, tab=TAB_HOME, priority=PRIORITY_CHAT)
             if isinstance(result, dict):
                 summary["monitored"] += int(result.get("checked") or 0)
         # They messaged first: make sure the watcher/drafter run.
@@ -3497,7 +3594,7 @@ def _comment_pass_once() -> dict:
                     FacebookWorker(), page, note=agent_log, account_id=acct)
 
             result = BROWSER.run_with_page(
-                _browser_account(acct), False, _post, priority=PRIORITY_BACKGROUND)
+                _browser_account(acct), False, _post, tab=TAB_HOME, priority=PRIORITY_BACKGROUND)
             summary["posted"] += int(result or 0)
     return summary
 
@@ -3531,7 +3628,7 @@ def _ensure_friend_thread():
         return
 
     def _run(acct, fn):
-        return BROWSER.run_with_page(_browser_account(acct), False, fn, priority=PRIORITY_BACKGROUND)
+        return BROWSER.run_with_page(_browser_account(acct), False, fn, tab=TAB_WORK, priority=PRIORITY_BACKGROUND)
 
     def _served():
         if _agents.is_sidecar():
@@ -3593,7 +3690,7 @@ def _ensure_stable_thread():
 
     def _run(acc, fn):
         return BROWSER.run_with_page(
-            _browser_account(acc), False, fn, priority=PRIORITY_BACKGROUND)
+            _browser_account(acc), False, fn, tab=TAB_HOME, priority=PRIORITY_BACKGROUND)
 
     _stable_thread = threading.Thread(
         target=stable_mode.run_loop,
@@ -3660,6 +3757,25 @@ async def chat_inbox_clients(request: Request):
     return {"registered": registered}
 
 
+def _apply_friend_result(thread_id: str, acct: str, state: str, detail: str, recheck: bool = False) -> None:
+    """Record one friend outcome (request or re-read) in both stores
+    and wake the outreach pump. Called from inside the browser job
+    itself, so the outcome still lands when the HTTP call timed out
+    waiting for a busy browser (the job keeps running on the browser
+    thread afterwards) — the live fault where Recheck showed a false
+    'agent is busy' while the header showed the agents idle."""
+    friend_request.record(thread_id, acct, state, detail)
+    outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
+    if recheck:
+        if state in ("sent", "friends", "follow"):
+            db.set_setting(f"friendAuto.tried:{thread_id}", "")
+        elif state == "add":
+            db.set_setting(f"friendAuto.tried:{thread_id}", "")
+            db.set_setting(f"friendAuto.failedAt:{thread_id}", "")
+            db.add_chat_event(thread_id, "friend", "Rechecked: no friend request sent yet - will try again.")
+    _ensure_outreach_thread()
+
+
 @app.post("/chat/friend-request")
 async def chat_friend_request(request: Request):
     """The owner pressed "Send Friend Request" in one chat. Body: {threadId}."""
@@ -3679,17 +3795,31 @@ async def chat_friend_request(request: Request):
         return JSONResponse(status_code=429, content={"detail": f"Daily friend request limit reached ({friend_request.DAILY_CAP}). Try tomorrow."})
     account = _browser_account(acct)
     ctx = {"note": agent_log, "should_stop": lambda: False}
+    applied = {"done": False}
 
     def _send(page):
-        return friend_request.press_add_friend(FacebookWorker(), page, profile, ctx)
+        state, detail = friend_request.press_add_friend(FacebookWorker(), page, profile, ctx)
+        _apply_friend_result(thread_id, acct, state, detail)
+        applied["done"] = True
+        return state, detail
 
     try:
-        state, detail = await asyncio.to_thread(BROWSER.run_with_page, account, False, _send, priority=PRIORITY_CHAT)
+        # Bounded wait: a sourcing job can hold the single browser
+        # thread for a while, and the app's call times out at 60s
+        # with a false "agent is busy" toast while the header shows
+        # the agents idle. The press still runs (and records) on the
+        # browser thread afterwards; the app just gets a queued answer.
+        state, detail = await asyncio.to_thread(
+            BROWSER.run_with_page, account, False, _send, tab=TAB_WORK,
+            priority=PRIORITY_CHAT, timeout=30)
+    except TimeoutError:
+        agent_log(f"friend request {name}: browser busy - press queued, status will update by itself")
+        return {"state": "queued",
+                "detail": "The agent is busy with another job - the friend request is still being sent and the status will update by itself."}
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=502, content={"detail": str(exc)})
-    friend_request.record(thread_id, acct, state, detail)
-    outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
-    _ensure_outreach_thread()  # queued contact dispatches after friend success
+    if not applied["done"]:  # mocked / short-circuited browser call in tests
+        _apply_friend_result(thread_id, acct, state, detail)
     agent_log(f"friend request {name}: {state} - {detail}")
     return {"state": state, "detail": detail}
 
@@ -3709,23 +3839,30 @@ async def chat_friend_recheck(request: Request):
     acct = row.get("account_id") or (body.get("accountId") or "")
     account = _browser_account(acct)
     ctx = {"note": agent_log, "should_stop": lambda: False}
+    applied = {"done": False}
 
     def _check(page):
-        return friend_request.recheck_status(FacebookWorker(), page, profile, ctx)
+        state, detail = friend_request.recheck_status(FacebookWorker(), page, profile, ctx)
+        _apply_friend_result(thread_id, acct, state, detail, recheck=True)
+        applied["done"] = True
+        return state, detail
 
     try:
-        state, detail = await asyncio.to_thread(BROWSER.run_with_page, account, False, _check, priority=PRIORITY_CHAT)
+        state, detail = await asyncio.to_thread(
+            BROWSER.run_with_page, account, False, _check, tab=TAB_WORK,
+            priority=PRIORITY_CHAT, timeout=30)
+    except TimeoutError:
+        # Same busy-browser path as the friend request: the re-read
+        # still runs (and records) on the browser thread, and the
+        # friend loop picks it up promptly if it does not.
+        friend_auto.request_recheck_now(thread_id)
+        agent_log(f"friend recheck {row.get('profile_name') or ''}: browser busy - recheck queued, status will update by itself")
+        return {"state": "queued",
+                "detail": "The agent is busy with another job - the recheck is queued and the status will update by itself."}
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=502, content={"detail": str(exc)})
-    if state in ("sent", "friends"):
-        friend_request.record(thread_id, acct, state, detail)
-        outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
-        db.set_setting(f"friendAuto.tried:{thread_id}", "")
-        _ensure_outreach_thread()  # queued contact dispatches after friend success
-    elif state == "add":
-        db.set_setting(f"friendAuto.tried:{thread_id}", "")
-        db.set_setting(f"friendAuto.failedAt:{thread_id}", "")
-        db.add_chat_event(thread_id, "friend", "Rechecked: no friend request sent yet - will try again.")
+    if not applied["done"]:  # mocked / short-circuited browser call in tests
+        _apply_friend_result(thread_id, acct, state, detail, recheck=True)
     agent_log(f"friend recheck {row.get('profile_name') or ''}: {state} - {detail}")
     return {"state": state, "detail": detail}
 
@@ -5954,7 +6091,7 @@ async def agent_session_check_endpoint(request: Request):
         return {"state": state, "at": record["at"], "detail": detail}
 
     try:
-        return await asyncio.to_thread(BROWSER.run_with_page, account, False, _check)
+        return await asyncio.to_thread(BROWSER.run_with_page, account, False, _check, tab=TAB_MESSENGER)
     except Exception as exc:  # noqa: BLE001 - check failure, not a crash
         return JSONResponse(
             status_code=502, content={"detail": f"session check failed: {exc}"}
@@ -6001,7 +6138,7 @@ async def agent_reload_endpoint(request: Request):
 
     try:
         loaded, state, detail = await asyncio.to_thread(
-            BROWSER.run_with_page, account, False, _reload
+            BROWSER.run_with_page, account, False, _reload, tab=TAB_MESSENGER
         )
     except Exception as exc:  # noqa: BLE001 - launch failure, plain message
         return JSONResponse(status_code=502, content={"detail": str(exc)})
@@ -6083,7 +6220,7 @@ def _help_cleared(kind: str, account_id: str) -> bool:
         return worker.check_session_with_retry(page, None) == "ok"
 
     try:
-        return bool(BROWSER.run_with_page(account, False, _check, priority=PRIORITY_CHAT))
+        return bool(BROWSER.run_with_page(account, False, _check, tab=TAB_MESSENGER, priority=PRIORITY_CHAT))
     except Exception:  # noqa: BLE001
         return False
 
@@ -6737,7 +6874,7 @@ async def chat_assist_confirm(request: Request):
         return {"url": url, "canon": chat_open._canon(url), "viewer": chat_open._viewer_id(page)}
 
     try:
-        got = await asyncio.to_thread(BROWSER.run_with_page, account, False, _read, priority=PRIORITY_CHAT, bypass_pause=True)
+        got = await asyncio.to_thread(BROWSER.run_with_page, account, False, _read, tab=TAB_MESSENGER, priority=PRIORITY_CHAT, bypass_pause=True)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(status_code=502, content={"detail": str(exc)})
     canon = got.get("canon")

@@ -375,6 +375,7 @@ function InboxPage() {
       off: t("Friend: off"),
       blocked: t("Friend: blocked"),
       unavailable: t("Friend: unavailable"),
+      follow: t("Friend: follow"),
     };
     return short[state] ?? t("Friend: queued");
   };
@@ -428,8 +429,17 @@ function InboxPage() {
       return;
     }
     await refreshChatLive();
-    if (r.value.state === "sent" || r.value.state === "friends") {
+    if (r.value.state === "queued") {
+      // The agent was busy with another job: the recheck is queued
+      // and the status updates by itself — this is not an error, so
+      // it must never show as a red "agent is busy" toast while the
+      // header shows the agents idle.
+      toast(t("Recheck queued — the agent is busy with another job, the friend status will update by itself."));
+      window.setTimeout(() => void refreshChatLive(), 15000);
+    } else if (r.value.state === "sent" || r.value.state === "friends") {
       toast.success(t("Friend request confirmed: {detail}", { detail: r.value.detail }));
+    } else if (r.value.state === "follow") {
+      toast(t("Follow button — no friend request to send, the agent approaches by comment or Messenger."));
     } else if (r.value.state === "add") {
       toast(t("No friend request sent yet — the agent will try again."));
     } else {
@@ -944,7 +954,12 @@ function InboxPage() {
                             {th.status === "not-started" && leadForThread(state, th)?.firstMessageState === "pending" && (
                               <Badge variant="info">{t("Preparing message")}</Badge>
                             )}
-                            {channelBadge(th)}
+                            {/* The channel badge ("Comment") says the
+                            same thing as the comment status badge
+                            ("Comment: sent") — showing both doubles
+                            the status, so the channel badge is hidden
+                            whenever a comment status is shown. */}
+                            {!commentStatusOf(th) && channelBadge(th)}
                           </span>
                         </span>
                       </button>
@@ -1027,7 +1042,10 @@ function InboxPage() {
                   )}
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Badge variant={statusVariant(selected.status)}>{doneLabel(selected)}</Badge>
-                    {channelBadge(selected)}
+                    {/* Channel badge hidden when a comment status is
+                    shown: "Comment: sent" + "Comment" is the same
+                    status twice (see the list row). */}
+                    {!commentStatusOf(selected) && channelBadge(selected)}
                     <span className="truncate">
                       {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
                       {workingAsAll ? ` · ${accountLabelOf(selected.accountId)}` : ""}
@@ -1403,7 +1421,15 @@ function InboxPage() {
                               {captionOf(m)} · {timeOf(m.createdAt)}
                             </span>
                           </p>
-                          {mine && m.delivery === "pending-messenger" && (
+                          {/* "Auto retrying" is a claim about a real
+                          retry: show it only when the send stage
+                          actually is a queued retry (stage "queued"
+                          or a retry detail). A plain pending message
+                          with no retry queued must not wear the label
+                          — the live caption above already shows its
+                          real stage ("Sending to Messenger…"). */}
+                          {mine && m.delivery === "pending-messenger" &&
+                            ((m.sendStageDetail && /retry/i.test(m.sendStageDetail)) || m.sendStage === "queued") && (
                             <div className="flex flex-col items-end gap-1">
                               <p className="text-[11px] text-muted-foreground">
                                 {t("Auto retrying — the agent keeps trying until this is sent. No need to press anything.")}
