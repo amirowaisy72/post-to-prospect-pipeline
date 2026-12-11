@@ -448,7 +448,7 @@ class AssistBrowser:
     def open_for_signin(self, account, login_url):
         self.opened.append((account, login_url))
 
-    def run_with_page(self, account, headed, fn, fresh=False, priority=5, bypass_pause=False):
+    def run_with_page(self, account, headed, fn, fresh=False, tab="work", priority=5, bypass_pause=False, **kwargs):
         page = FakePage()
         page.url = self.url
         return fn(page)

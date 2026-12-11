@@ -83,7 +83,6 @@ class FakePage:
 
 PAGE = FakePage()
 browser.BROWSER._get_page = lambda account, headed: PAGE
-browser.BROWSER._fresh_tab = lambda account: PAGE
 
 import analysis_engine  # noqa: E402
 import chat  # noqa: E402

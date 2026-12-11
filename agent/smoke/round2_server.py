@@ -24,7 +24,6 @@ class FakePage:
 
 
 browser.BROWSER._get_page = lambda account, headed: FakePage()
-browser.BROWSER._fresh_tab = lambda account: FakePage()
 
 import chat  # noqa: E402
 import chat_open  # noqa: E402

@@ -184,32 +184,54 @@ def test_launch_uses_own_profile_headless_by_default(manager, monkeypatch,
     assert "--no-default-browser-check" in kwargs["args"]
 
 
+def _live_page(name):
+    """A fake tab that reports a live browser connection — the
+    auto-created ``context.new_page()`` MagicMock does not: its
+    ``is_closed()`` is truthy, so a slot tab made from it would
+    look dead. A real Playwright page returns real bools."""
+    page = mock.MagicMock(name=name)
+    page.is_closed.return_value = False
+    page.context.browser.is_connected.return_value = True
+    return page
+
+
 def test_reuses_live_page_and_session(manager, monkeypatch, tmp_path):
-    chromium, _handle, page, _ctx = _install_fake_playwright(
+    """Three-tab discipline: the first page becomes the Home tab and
+    the session opens Messenger + Work once; jobs run on the Work
+    tab, which is reused — no new tab per job, one launch."""
+    chromium, _handle, page, context = _install_fake_playwright(
         monkeypatch, tmp_path)
+    work = _live_page("work-page")
+    context.new_page.return_value = work
     got = []
     manager.run_with_page("acc-1", False, lambda p: got.append(p))
     manager.run_with_page("acc-1", False, lambda p: got.append(p))
-    assert got == [page, page]
+    assert got == [work, work]
+    assert context.new_page.call_count == 2, \
+        "session creation opens Messenger + Work once, jobs open none"
     assert chromium.launch_persistent_context.call_count == 1
     assert manager.browser_state("acc-1") == "alive"
     assert manager.headed("acc-1") is False
     assert manager.browser_state("no-such-account") == "not-started"
 
 
-def test_fresh_tab_opens_new_tab_and_closes_old(manager, monkeypatch,
-                                                tmp_path):
+def test_fresh_flag_reuses_slot_tab_no_new_tab(manager, monkeypatch,
+                                              tmp_path):
+    """``fresh=True`` no longer opens a new tab per job (three-tab
+    discipline): the job reuses the account's Work tab, the old tab
+    is NOT closed, and no new tab is created after the session's
+    own Messenger + Work tabs."""
     chromium, _handle, page, context = _install_fake_playwright(
         monkeypatch, tmp_path)
-    fresh_page = mock.MagicMock(name="fresh-page")
-    fresh_page.is_closed.return_value = False
-    fresh_page.context.browser.is_connected.return_value = True
+    fresh_page = _live_page("fresh-page")
     context.new_page.return_value = fresh_page
     got = []
     manager.run_with_page("acc-1", False, lambda p: got.append(p), fresh=True)
-    assert got == [fresh_page]
-    assert context.new_page.call_count == 1
-    page.close.assert_called_once()
+    manager.run_with_page("acc-1", False, lambda p: got.append(p), fresh=True)
+    assert got == [fresh_page, fresh_page]
+    assert context.new_page.call_count == 2, \
+        "only the session's own Messenger + Work tabs may be opened"
+    page.close.assert_not_called()
 
 
 def test_dead_connection_relaunches_from_same_profile(manager, monkeypatch,
@@ -219,22 +241,30 @@ def test_dead_connection_relaunches_from_same_profile(manager, monkeypatch,
     page1.context.browser.is_connected.return_value = True
     context1 = mock.MagicMock(name="context1")
     context1.pages = [page1]
+    work1 = _live_page("work1")
+    # The Work tab shares page1's browser: when that browser dies,
+    # the whole session is dead and must relaunch.
+    work1.context.browser = page1.context.browser
+    context1.new_page.return_value = work1
     page2 = mock.MagicMock(name="page2")
     page2.is_closed.return_value = False
     page2.context.browser.is_connected.return_value = True
     context2 = mock.MagicMock(name="context2")
     context2.pages = [page2]
+    work2 = _live_page("work2")
+    work2.context.browser = page2.context.browser
+    context2.new_page.return_value = work2
     chromium, _handle, _p, _c = _install_fake_playwright(
         monkeypatch, tmp_path,
         launch_side_effect=[context1, context2])
     got = []
     manager.run_with_page("acc-1", False, lambda p: got.append(p))
-    assert got == [page1]
+    assert got == [work1]
     # The Chromium process died after the 1st job, although the page
     # itself was never closed — the next call must relaunch.
     page1.context.browser.is_connected.return_value = False
     manager.run_with_page("acc-1", False, lambda p: got.append(p))
-    assert got == [page1, page2]
+    assert got == [work1, work2]
     assert chromium.launch_persistent_context.call_count == 2
     context1.close.assert_called_once()
 
@@ -266,6 +296,7 @@ def test_shutdown_closes_everything(manager, monkeypatch, tmp_path):
 def test_relaunch_returns_alive(manager, monkeypatch, tmp_path):
     chromium, _handle, _page, context1 = _install_fake_playwright(
         monkeypatch, tmp_path)
+    context1.new_page.return_value = _live_page("work-page")
     manager.run_with_page("acc-1", False, lambda p: None)
     assert manager.relaunch("acc-1") is True
     assert chromium.launch_persistent_context.call_count == 2

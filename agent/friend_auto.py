@@ -22,7 +22,8 @@ ACCEPT_CAP = 20  # per account and day
 ACCEPT_PER_PASS = 5
 ACCEPT_EVERY_SECONDS = 30 * 60
 SEND_GAP = (6 * 60, 12 * 60)
-FAILS_BEFORE_PAUSE = 3
+FAILS_BEFORE_PAUSE = 3  # kept for reference: a failed press no longer
+# pauses the whole friend loop (per-client backoff only — see send_one).
 REQUESTS_URL = f"{chat_open.BASE}/friends/requests"
 
 
@@ -90,7 +91,8 @@ def status_for(row: dict) -> dict:
     known = friend_request.status_of(tid)
     if known:
         label = {"sent": "Friend request sent", "friends": "Already friends",
-                 "blocked": "Friend request blocked", "unavailable": "Friend request unavailable"}.get(known, known)
+                 "blocked": "Friend request blocked", "unavailable": "Friend request unavailable",
+                 "follow": "Follow button"}.get(known, known)
         return {"state": known, "detail": label}
     if db.get_setting(f"friendAuto.trying:{tid}", ""):
         return {"state": "trying", "detail": "Friend request: trying"}
@@ -158,6 +160,24 @@ def _eligible(row: dict) -> bool:
     return friend_request.sent_today(row.get("account_id") or "") < friend_request.DAILY_CAP
 
 
+def request_recheck_now(thread_id: str) -> None:
+    """Ask the friend loop to re-read this profile on its next pass
+    (no click): the manual Recheck button uses this when the browser
+    is busy with another job, instead of making the owner wait for a
+    60-second timeout and then showing a false 'agent is busy' error."""
+    if thread_id:
+        db.set_setting(f"friendAuto.recheckNow:{thread_id}", "1")
+
+
+def _recheck_now_clients() -> list[dict]:
+    """Clients the owner asked to re-read right now (see above)."""
+    out = []
+    for row in db.list_chat_threads():
+        if row.get("profile_url") and db.get_setting(f"friendAuto.recheckNow:{row['id']}", ""):
+            out.append(row)
+    return out
+
+
 def _tried_no_known() -> list[dict]:
     """Clients whose only record is a failed try: re-read their
     profile (no click) — a request sent by hand, or one Facebook
@@ -176,7 +196,7 @@ def recheck_one(worker, page, row: dict, note=None) -> str:
     tid, acct = row["id"], row.get("account_id") or ""
     ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
     state, detail = friend_request.recheck_status(worker, page, row["profile_url"], ctx)
-    if state in ("sent", "friends"):
+    if state in ("sent", "friends", "follow"):
         friend_request.record(tid, acct, state, detail)
         try:
             import outreach_orchestrator
@@ -248,14 +268,16 @@ def send_one(worker, page, row: dict, note=None) -> str:
     elif state == "unavailable":
         db.set_setting("friendAuto.fails", "0")  # their profile, not our failure
     elif state == "failed":
+        # Per-client backoff only (1h, then 3h, then 6h — see
+        # _eligible): one profile whose button would not press must
+        # NOT pause friend requests for every other client. The old
+        # global pause (3 failures anywhere -> 6h for all) is what
+        # left Priya AND Jenix both waiting after false "not found"
+        # reports, and it also froze the friend-waiting fallback
+        # that lets the approach proceed.
         db.set_setting(f"friendAuto.failedAt:{tid}", str(time.time()))
         per_client = int(db.get_setting(f"friendAuto.failedCount:{tid}", "0") or 0) + 1
         db.set_setting(f"friendAuto.failedCount:{tid}", str(per_client))
-        fails = int(db.get_setting("friendAuto.fails", "0") or 0) + 1
-        if fails >= FAILS_BEFORE_PAUSE:
-            pause(6)
-            fails = 0
-        db.set_setting("friendAuto.fails", str(fails))
     else:
         db.set_setting("friendAuto.fails", "0")
     return state
@@ -390,6 +412,18 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
         try:
             if not stopped() and not paused():
                 own = served() if served else None
+                # Owner-asked re-reads first (manual Recheck while the
+                # browser was busy): no 10-minute throttle on these.
+                for row in _recheck_now_clients():
+                    if own is not None and (row.get("account_id") or "") not in own:
+                        continue
+                    db.set_setting(f"friendAuto.recheckNow:{row['id']}", "")
+                    if friend_request.status_of(row["id"]):
+                        # The timed-out recheck already landed its
+                        # outcome by itself — nothing left to re-read.
+                        continue
+                    run_on_account(row.get("account_id") or "",
+                                   lambda page, row=row: recheck_one(FacebookWorker(), page, row, note))
                 # One stale 'failed' a pass: re-read the profile
                 # (no click) so a late/manual send shows as sent
                 # and a still-unsent client gets its try back.

@@ -73,10 +73,19 @@ def test_waiting_paused_friend_proceeds_by_comment(tmp_path):
     assert oo.plan("rk1")["action"] in ("comment", "choose_strategy"), oo.plan("rk1")
     assert any(r["thread_id"] == "rk1" for r in oo.pending_dispatch_clients())
     called = []
-    step = oo.dispatch("rk1", comment_enqueue=lambda rec: called.append(rec) or {"ok": True},
+    step = oo.dispatch("rk1", comment_enqueue=lambda rec: called.append(rec) or {"ok": True, "queued": 1},
                        messenger_start=lambda rec: {"ok": True})
     assert step["ok"] and len(called) == 1, step
-    assert oo.status("rk1")["contact_state"] == "sent"
+    # Queuing the comment is not delivery (Nhlaka fault): the contact
+    # stays 'started' with its payload kept until the comment really
+    # posts — only then is it 'sent'.
+    rec = oo.status("rk1")
+    assert rec["contact_state"] == "started"
+    assert rec["pending_payload"]
+    oo.mark_contact_delivered("rk1")
+    rec = oo.status("rk1")
+    assert rec["contact_state"] == "sent"
+    assert rec["pending_payload"] == {}
 
 
 def test_waiting_capped_friend_proceeds_after_30_minutes(tmp_path):

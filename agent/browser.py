@@ -42,6 +42,27 @@ has 15.9 GB RAM): opening another account's profile closes the
 current one first. Sign-in is still by hand, in the BitBrowser
 window. A backend switch never happens mid-job — a session whose
 backend no longer matches is closed and rebuilt on next use.
+
+Tab discipline (three tabs per account, no more): every account
+keeps exactly THREE persistent tabs, in this order —
+TAB_HOME (1: Facebook Home: posts, upload, stable posting,
+comments), TAB_MESSENGER (2: Messenger: sends, the watcher,
+session checks), TAB_WORK (3: extra work: sourcing / checking /
+scraping / hunting / friend requests). Each duty runs ONLY on its
+own tab: the Messenger watcher never refreshes or reuses the Work
+tab, and a sourcing job never touches the Messenger tab — the
+live fault where a watch pass refreshed the sourcing tab and the
+job then had to find its place again. Jobs REUSE their slot tab
+instead of opening a new tab per task (the old ``fresh=True``
+behaviour, which churned a new tab per job and left the BitBrowser
+window piling up). The window is trimmed back to the three slots
+at the start of EVERY job: a tab opened for a task that is not a
+slot tab (a Facebook popup, a target=_blank link, a tab restored
+from an earlier session, or a tab opened by hand in this work
+profile) is closed — personal tabs belong in a different browser
+profile, not in the account's work window. The collect job's
+second "check" tab is the one allowed extra tab and is already
+closed in its ``finally``.
 """
 
 from __future__ import annotations
@@ -57,6 +78,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 __all__ = ["BrowserManager", "BROWSER", "PRIORITY_CHAT", "PRIORITY_NORMAL", "PRIORITY_BACKGROUND",
+           "TAB_HOME", "TAB_WORK", "TAB_MESSENGER", "TAB_SLOTS",
            "PriorityExecutor", "profile_dir", "run_with_page",
            "open_for_signin", "close", "shutdown", "ProfileInUseError",
            "PROFILE_IN_USE_MESSAGE", "DEFAULT_ACCOUNT"]
@@ -69,6 +91,16 @@ __all__ = ["BrowserManager", "BROWSER", "PRIORITY_CHAT", "PRIORITY_NORMAL", "PRI
 PRIORITY_CHAT = 0
 PRIORITY_NORMAL = 5
 PRIORITY_BACKGROUND = 10
+
+# The three persistent tabs per account, in window order (see the
+# module docstring). Home = posts / upload / stable posting /
+# comments; Messenger = sends, the watcher, session checks; Work =
+# extra work: sourcing / checking / scraping / hunting / friend
+# requests. Nothing else stays open.
+TAB_HOME = "home"
+TAB_MESSENGER = "messenger"
+TAB_WORK = "work"
+TAB_SLOTS = (TAB_HOME, TAB_MESSENGER, TAB_WORK)
 
 # Round 3 (human assist): while this returns True the owner drives the
 # browser window by hand and NOTHING else may touch the page.
@@ -366,6 +398,130 @@ class BrowserManager:
         except Exception:
             return False
 
+    def _session_is_alive(self, session: dict) -> bool:
+        """True when any slot tab's browser connection is still live."""
+        for page in (session.get("tabs") or {}).values():
+            try:
+                if page is not None and self._browser_is_alive(page):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _page_is_gone(page: Any) -> bool:
+        """True when a tab was closed (by the user, Facebook, or a
+        crash). A closed tab is replaced in its slot; a dead browser
+        is caught by _session_is_alive and rebuilds the session."""
+        try:
+            return bool(page.is_closed())
+        except Exception:
+            return True
+
+    @staticmethod
+    def _adopt_first_page_and_trim(session: dict, context: Any) -> None:
+        """The context's first page becomes the Home tab; every other
+        page it already holds is closed — restored tabs after a
+        crash, or tabs left open in a BitBrowser profile, do not
+        survive first use. The Messenger and Work tabs are then
+        opened in order, so the window always holds exactly the
+        three slots: Home, Messenger, Work."""
+        pages = list(getattr(context, "pages", []) or [])
+        if pages:
+            session["tabs"][TAB_HOME] = pages[0]
+        else:
+            session["tabs"][TAB_HOME] = context.new_page()
+        closed = 0
+        for extra in pages[1:]:
+            try:
+                if not extra.is_closed():
+                    extra.close()
+                    closed += 1
+            except Exception:
+                pass
+        for slot in (TAB_MESSENGER, TAB_WORK):
+            session["tabs"][slot] = context.new_page()
+        if closed:
+            _log(f"Closed {closed} extra tab(s) — one account keeps "
+                 f"exactly {len(TAB_SLOTS)} tabs")
+
+    @staticmethod
+    def _trim_to_slots(session: dict | None) -> int:
+        """Close every open page that is not one of the account's
+        three slot tabs, whatever opened it and whenever it appeared
+        — a tab opened by hand, a restored tab, a Facebook popup
+        left behind by an earlier job. Runs at the start of every
+        job, so the window can never grow past three tabs between
+        jobs (the live fault: six tabs in the window, Messenger and
+        Facebook twice each, because tabs that already existed when
+        a job started were kept forever). Slot tabs closed by hand
+        are dropped from the slot map so the next use recreates them.
+        Never raises. Returns how many were closed."""
+        context = (session or {}).get("context")
+        if context is None:
+            return 0
+        tabs = session.get("tabs") or {}
+        for slot, page in list(tabs.items()):
+            try:
+                if page is not None and page.is_closed():
+                    tabs.pop(slot, None)
+            except Exception:
+                tabs.pop(slot, None)
+        keep = {id(p) for p in tabs.values() if p is not None}
+        try:
+            pages = list(getattr(context, "pages", []) or [])
+        except Exception:
+            return 0
+        closed = 0
+        for page in pages:
+            if id(page) in keep:
+                continue
+            try:
+                if page.is_closed():
+                    continue
+                page.close()
+                closed += 1
+            except Exception:
+                pass
+        if closed:
+            _log(f"Closed {closed} extra tab(s) — one account keeps "
+                 f"exactly {len(TAB_SLOTS)} tabs")
+        return closed
+
+    @staticmethod
+    def _close_stray_tabs(session: dict | None, keep_ids: set | None = None) -> int:
+        """Close every open page in the session's context except the
+        slot tabs and ``keep_ids``. Runs when a job finishes, for
+        tabs the job itself opened (a Facebook popup, a
+        target=_blank link). Tabs from before the job are already
+        gone: _trim_to_slots closed them when the job started.
+        Returns how many were closed. Never raises."""
+        context = (session or {}).get("context")
+        if context is None:
+            return 0
+        keep = {id(p) for p in (session.get("tabs") or {}).values()
+                if p is not None}
+        if keep_ids:
+            keep.update(keep_ids)
+        try:
+            pages = list(getattr(context, "pages", []) or [])
+        except Exception:
+            return 0
+        closed = 0
+        for page in pages:
+            if id(page) in keep:
+                continue
+            try:
+                if page.is_closed():
+                    continue
+                page.close()
+                closed += 1
+            except Exception:
+                pass
+        if closed:
+            _log(f"Closed {closed} stray tab(s)")
+        return closed
+
     def _ensure_session(self, account_name: str, headed: bool) -> dict[str, Any]:
         """Return the live session dict for an account, creating it if needed.
 
@@ -389,15 +545,12 @@ class BrowserManager:
                 _log("Browser backend changed — closing the old session")
                 self._close_session_locked(account_name)
                 session = None
+            elif self._session_is_alive(session):
+                return session
             else:
-                try:
-                    page = session.get("page")
-                    if page is not None and self._browser_is_alive(page):
-                        return session
-                except Exception:
-                    pass  # fall through and rebuild the session below
                 _log("Browser page is dead — relaunching")
                 self._close_session_locked(account_name)
+                session = None
 
         if backend == "bitbrowser":
             return self._ensure_bitbrowser_session(account_name)
@@ -424,11 +577,11 @@ class BrowserManager:
                 raise ProfileInUseError(PROFILE_IN_USE_MESSAGE) from exc
             raise
         _restore_cookies(account_name, context)
-        page = context.pages[0] if context.pages else context.new_page()
-        session = {"context": context, "page": page, "headed": headed,
+        session = {"context": context, "headed": headed,
                    "alive": True, "cookies_saved_at": 0.0,
-                   "backend": "chromium"}
+                   "backend": "chromium", "tabs": {}}
         self._sessions[account_name] = session
+        self._adopt_first_page_and_trim(session, context)
         return session
 
     def _ensure_bitbrowser_session(self, account_name: str) -> dict[str, Any]:
@@ -492,13 +645,12 @@ class BrowserManager:
                 "The BitBrowser profile has no browser context to use."
             )
         context = contexts[0]
-        pages = list(getattr(context, "pages", []) or [])
-        page = pages[0] if pages else context.new_page()
-        session = {"context": context, "page": page, "headed": True,
+        session = {"context": context, "headed": True,
                    "alive": True, "cookies_saved_at": 0.0,
                    "backend": "bitbrowser", "profile_id": profile_id,
-                   "bitbrowser": bb_browser}
+                   "bitbrowser": bb_browser, "tabs": {}}
         self._sessions[account_name] = session
+        self._adopt_first_page_and_trim(session, context)
         return session
 
     def _save_cookies_throttled(self, account_name: str) -> None:
@@ -537,60 +689,48 @@ class BrowserManager:
             pass
         return page
 
-    def _get_page(self, account_name: str, headed: bool) -> Any:
-        """Return a live Page for the account, creating one if needed."""
-        session = self._ensure_session(account_name, headed)
-        page = session.get("page")
-        if page is None or not self._browser_is_alive(page):
-            page = session["context"].new_page()
-            session["page"] = page
-            session["alive"] = True
-        return self._bound_page_timeouts(page)
+    def _get_slot_page(self, account_name: str, headed: bool,
+                       slot: str = TAB_WORK) -> Any:
+        """Return the live Page for one of the account's three slot
+        tabs, creating that tab the first time it is needed (at most
+        three tabs per account, ever). A tab the user closed is
+        replaced in its own slot — the other slots keep their tabs.
 
-    def _fresh_tab(self, account_name: str) -> Any:
-        """Swap the session to a brand-new tab; return the new page.
-
-        A tab that just scrolled a huge Facebook feed is often hung
-        or half-dead; reusing it made the 2nd job fail with "page did
-        not load (state: empty)". Every job therefore starts on a
-        clean tab (the same state as the very first job after start).
-        The session/cookies live in the profile, so nothing is lost.
-
-        If opening the new tab fails because the browser connection
-        died ("Playwright connection closed"), the browser is
-        relaunched from the same profile and the fresh tab comes from
-        the new browser — the dead page is NEVER silently returned.
-        Any other new-tab failure still falls back to the existing
-        page. A relaunch failure surfaces (ProfileInUseError / launch
-        error) instead of a silent dead page.
+        If opening the tab fails because the browser connection died
+        ("Playwright connection closed"), the browser is relaunched
+        from the same profile and the tab comes from the new browser
+        — the dead page is NEVER silently returned. A relaunch
+        failure surfaces (ProfileInUseError / launch error) instead
+        of a silent dead page.
         """
-        session = self._sessions.get(account_name)
-        if session is None:
-            return self._get_page(account_name, False)
-        page = session.get("page")
+        session = self._ensure_session(account_name, headed)
+        page = session["tabs"].get(slot)
+        if page is not None and not self._page_is_gone(page):
+            return self._bound_page_timeouts(page)
         context = session.get("context")
-        if context is None:
-            return self._get_page(account_name, False)
         try:
-            new_page = context.new_page()
+            page = context.new_page()
         except Exception as exc:
             if not _is_dead_connection_error(exc):
-                return page
-            # The browser connection died after the job's page was
-            # made: drop everything and relaunch from the same profile,
-            # then take the fresh tab from the new browser.
-            _log("Browser connection died while opening a new tab — "
+                raise
+            # The browser connection died while the slot's tab was
+            # being made: drop everything and relaunch from the same
+            # profile, then take the tab from the new browser.
+            _log("Browser connection died while opening a tab — "
                  "relaunching")
             self._close_session_locked(account_name)
-            return self._get_page(account_name, False)
-        try:
-            if page is not None:
-                page.close()
-        except Exception:
-            pass
-        session["page"] = new_page
+            session = self._ensure_session(account_name, headed)
+            page = session["tabs"].get(slot)
+            if page is None or self._page_is_gone(page):
+                page = session["context"].new_page()
+        session["tabs"][slot] = page
         session["alive"] = True
-        return self._bound_page_timeouts(new_page)
+        return self._bound_page_timeouts(page)
+
+    def _get_page(self, account_name: str, headed: bool) -> Any:
+        """Return a live Page for the account (its Work tab). Kept so
+        smoke scripts that monkeypatch this name keep working."""
+        return self._get_slot_page(account_name, headed, TAB_WORK)
 
     def _close_session_locked(self, account_name: str) -> None:
         """Close one account's context. Browser thread only."""
@@ -622,13 +762,18 @@ class BrowserManager:
             return
         if session.get("context") is not None:
             _save_cookies(account_name, session["context"])
-        for key in ("page", "context"):
+        for page in list((session.get("tabs") or {}).values()):
             try:
-                obj = session.get(key)
-                if obj is not None:
-                    obj.close()
+                if page is not None:
+                    page.close()
             except Exception:
                 pass
+        try:
+            context = session.get("context")
+            if context is not None:
+                context.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Public API — callable from any thread.
@@ -649,16 +794,23 @@ class BrowserManager:
 
     def run_with_page(self, account_name: str, headed: bool,
                       fn: Callable[[Any], Any], fresh: bool = False,
+                      tab: str = TAB_WORK,
                       priority: int = PRIORITY_NORMAL,
                       bypass_pause: bool = False,
                       timeout: float | None = None) -> Any:
         """Run ``fn(page)`` on the browser thread and return fn's result.
 
-        ``fn`` receives the account's live, persistent Page. It must return
-        plain data (dicts/lists/str/bool) — never the Page itself, and never
-        hold on to the Page after returning, because the Page belongs to
-        the browser thread. ``fresh`` opens a clean tab first (one job
-        per tab, like the old per-job fresh page).
+        ``fn`` receives the account's live Page for the ``tab`` slot
+        (TAB_HOME for posts/upload, TAB_MESSENGER for Messenger,
+        TAB_WORK for sourcing/checking — the default). It must return
+        plain data (dicts/lists/str/bool) — never the Page itself, and
+        never hold on to the Page after returning, because the Page
+        belongs to the browser thread. ``fresh`` is accepted for
+        call-site compatibility and IGNORED: it no longer opens a new
+        tab per job — the slot tab is reused (three tabs per account,
+        see the module docstring). Tabs opened during the job that are
+        not slot tabs are closed when the job finishes, and tabs from
+        before the job are closed when it starts.
         """
         if self._closed:
             raise RuntimeError("BrowserManager is shut down")
@@ -667,17 +819,24 @@ class BrowserManager:
                 threading.Event().wait(1.0)
 
         def _run() -> Any:
-            # Inline (a chat job run at a scrape safe point): never swap
-            # the scrape tab away - reuse the live page instead.
-            if fresh and not self._executor.running_inline:
-                # Ensure the session exists, then swap to a clean tab.
-                self._get_page(account_name, headed)
-                page = self._fresh_tab(account_name)
-            else:
-                page = self._get_page(account_name, headed)
+            # Every slot has its own tab, so a chat job run inline at
+            # a scrape safe point uses the Messenger tab and can never
+            # steal the scrape's Work tab. The window is trimmed to
+            # the three slots first: tabs left by earlier jobs, by
+            # Facebook, or by hand never survive into this job.
+            page = self._get_slot_page(account_name, headed, tab)
+            session = self._sessions.get(account_name)
+            self._trim_to_slots(session)
+            before: set = set()
+            try:
+                context = session.get("context") if session else None
+                before = {id(p) for p in list(getattr(context, "pages", []) or [])}
+            except Exception:
+                before = set()
             try:
                 return fn(page)
             finally:
+                self._close_stray_tabs(session, keep_ids=before)
                 self._save_cookies_throttled(account_name)
 
         if self._executor.on_worker_thread():
@@ -694,57 +853,17 @@ class BrowserManager:
                 "Messenger navigation timed out - page did not load"
             ) from None
 
-    def _get_watch_page(self, account_name: str) -> Any:
-        """The Messenger watcher's OWN tab: a second page in the same
-        context, kept open across passes. The watcher auto-refreshes
-        Messenger in this tab (every pass) and never shares the tab
-        a chat send or a scrape is using — a send can no longer
-        steal the watcher's page, and the watcher can no longer
-        steal a send's. The tab is closed with the session."""
-        session = self._sessions.get(account_name)
-        if session is None:
-            self._get_page(account_name, False)
-            session = self._sessions.get(account_name)
-        page = session.get("watch_page") if session else None
-        if page is None or not self._browser_is_alive(page):
-            context = session.get("context") if session else None
-            if context is None:
-                return self._get_page(account_name, False)
-            page = context.new_page()
-            session["watch_page"] = page
-        return self._bound_page_timeouts(page)
-
     def run_on_watch_page(self, account_name: str,
                           fn: Callable[[Any], Any],
                           priority: int = PRIORITY_NORMAL,
                           timeout: float | None = None) -> Any:
-        """Run ``fn(page)`` on the account's dedicated Messenger
-        watch tab (see _get_watch_page). Serialised on the same
-        single browser thread as every other job."""
-        if self._closed:
-            raise RuntimeError("BrowserManager is shut down")
-        if not self._executor.on_worker_thread():
-            while PAUSE_CHECK() and not self._closed:
-                threading.Event().wait(1.0)
-
-        def _run() -> Any:
-            page = self._get_watch_page(account_name)
-            try:
-                return fn(page)
-            finally:
-                self._save_cookies_throttled(account_name)
-
-        if self._executor.on_worker_thread():
-            return _run()
-        future = self._executor.submit(_run, priority)
-        if timeout is None:
-            return future.result()
-        try:
-            return future.result(timeout=timeout)
-        except TimeoutError:
-            raise TimeoutError(
-                "Messenger watch timed out - page did not load"
-            ) from None
+        """Run ``fn(page)`` on the account's Messenger tab. The
+        watcher's tab IS the Messenger slot — the watcher and a
+        Messenger send share it, serialised on the same single
+        browser thread, so neither can steal the other's tab."""
+        return self.run_with_page(
+            account_name, False, fn, tab=TAB_MESSENGER,
+            priority=priority, timeout=timeout)
 
     def open_for_signin(self, account_name: str, login_url: str) -> None:
         """Open a VISIBLE window for the account and go to the login URL.
@@ -769,7 +888,7 @@ class BrowserManager:
             except Exception:
                 pass
 
-        self.run_with_page(account_name, headed=True, fn=_open)
+        self.run_with_page(account_name, headed=True, fn=_open, tab=TAB_HOME)
 
     def browser_state(self, account_name: str) -> str:
         """"alive" | "dead" | "not-started" for the account's browser.
@@ -853,11 +972,13 @@ BROWSER = BrowserManager()
 
 def run_with_page(account_name: str, headed: bool,
                   fn: Callable[[Any], Any], fresh: bool = False,
+                  tab: str = TAB_WORK,
                   priority: int = PRIORITY_NORMAL,
                   timeout: float | None = None) -> Any:
     """Run ``fn(page)`` on the browser thread; see BrowserManager."""
     return BROWSER.run_with_page(
-        account_name, headed, fn, fresh=fresh, priority=priority, timeout=timeout)
+        account_name, headed, fn, fresh=fresh, tab=tab,
+        priority=priority, timeout=timeout)
 
 
 def run_on_watch_page(account_name: str, fn: Callable[[Any], Any],

@@ -199,6 +199,12 @@ def register_client(item: dict) -> dict:
             rec["stage"] = "friend_done"
         elif rec["friend_status"] in FRIEND_SKIP:
             rec["stage"] = rec["friend_status"]
+        elif rec["friend_status"] == "follow":
+            # Follow-only profile, recorded earlier (e.g. before a
+            # restart): no request can ever be sent, so the friend
+            # step is done and the approach proceeds by situation.
+            rec["stage"] = "friend_done"
+            rec["friend_bypassed"] = True
         if is_opt_out_text(source_text):
             rec["opt_out"] = True
             rec["stage"] = "opted_out"
@@ -231,18 +237,58 @@ def record_friend_result(thread_id: str, state: str, detail: str = "", account_i
             rec["friend_failures"] = 0
         elif state in FRIEND_SKIP:
             rec["stage"] = state
+        elif state == "follow":
+            # Follow button instead of Add friend: no request can be
+            # sent and none is needed — the friend step is done and
+            # the approach proceeds by the client's situation, with
+            # no retries and no failure count.
+            if rec.get("stage") in ("friend_pending", "friend_failed", "friend_capped"):
+                rec["stage"] = "friend_done"
+            rec["friend_failures"] = 0
+            rec["friend_bypassed"] = True
         elif state == "capped":
             rec["stage"] = "friend_capped"
         elif state == "failed":
             rec["stage"] = "friend_failed"
             # Consecutive failed presses: the self-review (below)
             # retries a few times, then falls back to comment /
-            # Messenger instead of stalling forever.
-            rec["friend_failures"] = int(rec.get("friend_failures") or 0) + 1
+            # Messenger instead of stalling forever. A press that
+            # failed BEFORE this client was registered (the friend
+            # loop tries Inbox clients before outreach registration)
+            # never reached this counter — fold the friend loop's own
+            # per-client failure count in, so such a client still
+            # reaches the 3-failure fallback instead of sitting at
+            # friend_pending with "failed 0 time(s)" forever.
+            failures = int(rec.get("friend_failures") or 0) + 1
+            try:
+                import friend_auto  # lazy: friend_auto imports this module lazily too
+
+                earlier = int(db.get_setting(f"friendAuto.failedCount:{thread_id}", "0") or 0)
+                failures = max(failures, earlier)
+            except Exception:  # noqa: BLE001 - the counter is a hint, never a blocker
+                pass
+            rec["friend_failures"] = failures
             from datetime import datetime as _dt
 
             rec["friend_failed_at"] = _dt.now(timezone.utc).isoformat()
         return _save(rec)
+
+
+def _failed_press_count(thread_id: str, rec: dict) -> int:
+    """Failed presses for this client, counting presses that happened
+    before outreach registration too (see record_friend_result)."""
+    failures = int(rec.get("friend_failures") or 0)
+    try:
+        import friend_auto  # lazy
+
+        earlier = int(db.get_setting(f"friendAuto.failedCount:{thread_id}", "0") or 0)
+        failures = max(failures, earlier)
+    except Exception:  # noqa: BLE001
+        pass
+    detail = friend_request.detail_of(thread_id)
+    if (detail.get("state") or "") == "failed":
+        failures = max(failures, 1)
+    return failures
 
 
 def review_stuck_clients(now=None) -> list[dict]:
@@ -264,13 +310,26 @@ def review_stuck_clients(now=None) -> list[dict]:
     """
     decisions = []
     for rec in list_records():
-        if rec.get("stage") != "friend_failed":
+        if rec.get("stage") not in ("friend_failed", "friend_pending"):
             continue
         if rec.get("opt_out") or rec.get("duplicate_of"):
             continue
         if rec.get("contact_state") in ("started", "sent"):
             continue
         tid = rec.get("thread_id") or ""
+        if rec.get("stage") == "friend_pending":
+            # A press that failed before outreach registration left
+            # this client at friend_pending with no failure count:
+            # fold those presses in now, or the self-review never
+            # sees it and the client waits on a friend request that
+            # already failed (Priya Sharma: "failed 0 time(s)").
+            failures = _failed_press_count(tid, rec)
+            if failures == 0:
+                continue
+            rec["friend_failures"] = failures
+            rec["friend_status"] = "failed"
+            rec["stage"] = "friend_failed"
+            _save(rec)
         failures = int(rec.get("friend_failures") or 0)
         if failures < _FRIEND_FAILURES_BEFORE_FALLBACK:
             rec["stage"] = "friend_pending"
@@ -316,7 +375,7 @@ def _friend_waiting_expired(rec: dict) -> bool:
     30-minute rule covers it if the request still has not gone
     out — so a just-added client keeps going friend-first."""
     friend = (rec.get("friend_status") or "").strip().lower()
-    if friend in FRIEND_OK or friend in FRIEND_SKIP or friend == "failed":
+    if friend in FRIEND_OK or friend in FRIEND_SKIP or friend in ("failed", "follow"):
         return False
     try:
         import friend_auto  # lazy: friend_auto imports this module lazily too
@@ -350,7 +409,7 @@ def pending_friend_clients() -> list[dict]:
             continue
         if rec.get("opt_out") or rec.get("duplicate_of"):
             continue
-        if friend_request.status_of(row["id"]) in (*FRIEND_OK, *FRIEND_SKIP):
+        if friend_request.status_of(row["id"]) in (*FRIEND_OK, *FRIEND_SKIP, "follow"):
             continue
         out.append({
             "id": row["id"],
@@ -451,6 +510,18 @@ def route_for(rec: dict) -> tuple[str, str]:
     when there is no comment/post target to engage under."""
     friend = (rec.get("friend_status") or "").strip().lower()
     feasible = _feasible(rec)
+    if friend == "follow":
+        # Follow-only profile: no friend request can ever be sent, so
+        # there is nothing to wait for — the client's situation
+        # decides the approach, like the self-review fallback.
+        if "comment" in feasible:
+            return "comment", (f"Profile shows a Follow button instead of Add friend, "
+                               f"so comment engagement toward Messenger fits: {_situation(rec)}.")
+        if "messenger" in feasible:
+            return "messenger", (f"Profile shows a Follow button instead of Add friend "
+                                 f"and there is no comment target, so a direct first Messenger "
+                                 f"message fits: {_situation(rec)}.")
+        return "wait", "Profile shows a Follow button and there is no comment target or profile link."
     if rec.get("friend_bypassed"):
         # Self-review fallback (Priya Sharma): the Add friend button
         # never appeared after repeated tries, so the friend step is
@@ -589,12 +660,59 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     return {**base, "strategy": route, "action": route, "reason": route_why}
 
 
+def mark_contact_delivered(thread_id: str) -> dict | None:
+    """The first approach really landed (a Messenger message with
+    delivery 'sent', or a comment action 'posted'): only now is the
+    contact 'sent' and the queued payload cleared. Called by the
+    pump's reconciliation — dispatch() itself never marks a contact
+    sent, because its callbacks only QUEUE the send."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return None
+        rec["contact_state"] = "sent"
+        rec["stage"] = "contacted"
+        rec["pending_payload"] = {}
+        rec["last_contact_error"] = ""
+        rec["next_attempt_at"] = ""
+        return _save(rec)
+
+
+def reset_contact_for_retry(thread_id: str) -> dict | None:
+    """A contact marked 'started'/'sent' by an earlier version (or
+    by a queue-only dispatch) whose approach never actually landed:
+    put it back to friend_done with its payload intact, so the pump
+    dispatches it again by itself. Never touches a contact that
+    already started/sent for real — the caller checks delivery first."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec:
+            return None
+        if rec.get("contact_state") not in ("started", "sent"):
+            return rec
+        rec["contact_state"] = ""
+        rec["stage"] = "friend_done"
+        rec["next_attempt_at"] = ""
+        return _save(rec)
+
+
 def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generate=None,
              model: str = "", ollama_url: str = "", messenger_cap_remaining: int | None = None) -> dict:
     """Act on plan(): friend/skip/wait are reported, never forced; comment /
     messenger run the caller's existing flow exactly once (contact is marked
     started BEFORE the callback so a crash cannot double-contact). A failed
-    callback may be retried through the SAME strategy only."""
+    callback may be retried through the SAME strategy only.
+
+    Queueing is NOT sending: a callback that only enqueues the first
+    message / comment leaves the contact at 'started' with its payload
+    kept, so the pump's reconciliation can tell a real delivery apart
+    from a stuck queue (the 1.8.26 fault: dispatch marked the contact
+    'sent' the moment it was queued, and a first message that then
+    never went out — Nhlaka Nipho, 'Sending to Messenger' for hours
+    with an 'Auto retrying' label — had no dispatch left to retry it).
+    Only a callback that reports an actual delivery (``sent: True``)
+    marks the contact sent here; everything else is reconciled by the
+    pump from the message / comment-action truth."""
     rec = _load(thread_id)
     if rec and rec.get("friend_status") not in FRIEND_OK:
         # The manual friend button / accept pass may have recorded the
@@ -628,6 +746,9 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             return {**step, "action": "wait", "reason": "contact already started"}
         rec["contact_state"] = "started"
         rec["stage"] = "contacting"
+        from datetime import datetime as _dt
+
+        rec["contact_queued_at"] = _dt.now(timezone.utc).isoformat()
         _save(rec)
     try:
         result = callback(_load(thread_id))
@@ -641,16 +762,25 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
         ok = not result.get("rejected") and not result.get("error")
     else:
         ok = bool(result)
+    actually_sent = bool(isinstance(result, dict) and result.get("sent"))
     with _LOCK:
         rec = _load(thread_id)
-        rec["contact_state"] = "sent" if ok else "failed"
-        rec["stage"] = "contacted" if ok else "contact_failed"
-        rec["contact_attempts"] = int(rec.get("contact_attempts") or 0) + 1
-        if ok:
+        if actually_sent:
+            rec["contact_state"] = "sent"
+            rec["stage"] = "contacted"
             rec["pending_payload"] = {}
             rec["last_contact_error"] = ""
             rec["next_attempt_at"] = ""
+        elif ok:
+            # Queued, not sent: stay 'started' with the payload kept,
+            # so the pump reconciles delivery and re-dispatches when
+            # the queue never actually delivers.
+            rec["contact_state"] = "started"
+            rec["stage"] = "contacting"
         else:
+            rec["contact_state"] = "failed"
+            rec["stage"] = "contact_failed"
+            rec["contact_attempts"] = int(rec.get("contact_attempts") or 0) + 1
             reason = ""
             if isinstance(result, dict):
                 reason = str(result.get("reason") or result.get("error") or result.get("detail") or "")
@@ -664,7 +794,7 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             delay = min(3600, 300 * (2 ** min(3, rec["contact_attempts"] - 1)))
             rec["next_attempt_at"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
         _save(rec)
-    _event(thread_id, "info", f"{step['action']} contact {'started' if ok else 'failed'}: {step.get('rationale') or ''}")
+    _event(thread_id, "info", f"{step['action']} contact {'sent' if actually_sent else 'queued' if ok else 'failed'}: {step.get('rationale') or ''}")
     return {**step, "ok": ok, "result": result}
 
 

@@ -5,7 +5,9 @@ Safety: a daily cap per account, only the profile's own "Add friend" button
 (never the "people you may know" cards), nothing is retried by itself, and a
 checkpoint / block stops it. Outcomes are explicit states so callers can
 skip instead of guessing: sent | already (pending) | friends | blocked |
-unavailable | failed.
+unavailable | follow | failed. "follow" means the profile shows a Follow
+button instead of Add friend — no request can be sent, and that is not a
+problem: the approach proceeds without one (comment / Messenger).
 """
 
 from __future__ import annotations
@@ -46,7 +48,8 @@ _FIND_JS = r"""() => {
   // Aria and visible text are checked independently (aria may just say
   // "Cancel" while the text says "Cancel request").
   const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent', 'cancel']],
-                 ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']]];
+                 ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']],
+                 ['follow', ['follow']]];
   const found = [];
   for (const [kind, words] of kinds) {
     let best = null, dist = 1e9;
@@ -113,6 +116,92 @@ _SENT_ANYWHERE_JS = r"""() => {
 }"""
 
 
+# Second scan, geometry-free: the same label matching as _look,
+# but the window is the profile header itself — everything above
+# the profile's tabs (the "People you may know" cards sit BELOW
+# the tabs, so their Add friend buttons can never be mistaken for
+# the profile's own). This is the fallback when _look finds
+# nothing: live fault 11 Dec 2026 (Priya Sharma, Jenix Vedha
+# Manickam) — the button was visibly there, the agent reported
+# "did not find the Add friend button", and a manual click sent
+# the request at once. A geometry window tied to the first h1 /
+# tab positions can miss the header when Facebook re-renders it
+# (tabs move, the h1 is gone or a decoy h1 sits at the top), so a
+# "not found" must never be reported until this header scan has
+# also looked. Marks hits with data-lh-fr-any=<kind>.
+_FIND_ANYWHERE_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  for (const e of document.querySelectorAll('[data-lh-fr-any]')) e.removeAttribute('data-lh-fr-any');
+  const h1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !/^(notifications|chats|facebook)?$/.test(norm(h.innerText))).shift();
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top);
+  const tabTop = tabs.length ? Math.min(...tabs) : 1e9;
+  let first = '', top, low, limit;
+  if (h1) {
+    first = norm(h1.innerText).split(' ')[0];
+    top = h1.getBoundingClientRect().top;
+  } else {
+    top = tabTop - 120;
+  }
+  if (tabs.length) {
+    // Header = everything above the tabs (cover + name row). The
+    // h1 top is NOT trusted for the window: a decoy h1 at the top
+    // of the page would shrink it to nothing.
+    low = tabTop - 650;
+    limit = tabTop;
+  } else if (h1) {
+    low = top - 150;
+    limit = top + 450;
+  } else {
+    return '';
+  }
+  const inHeader = (who) => Array.from(document.querySelectorAll('span, div, h2, h3')).some(e => {
+    if (e.closest('[role="button"], button') || !seen(e) || norm(e.innerText) !== who) return false;
+    const y = e.getBoundingClientRect().top; return y >= low && y < limit;
+  });
+  const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent', 'cancel']],
+                 ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']],
+                 ['follow', ['follow']]];
+  const found = [];
+  for (const [kind, words] of kinds) {
+    let best = null, dist = 1e9;
+    for (const b of document.querySelectorAll('[role="button"], button')) {
+      if (!seen(b)) continue;
+      const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+      const mine = (l, word) => l === word || (l.indexOf(word + ' ') === 0 && (first ? l.slice(word.length).indexOf(first) !== -1 : inHeader(l.slice(word.length + 1))));
+      const other = (l, word) => l.indexOf(word + ' ') === 0 && !mine(l, word);
+      if (!words.some(w => labels.some(l => mine(l, w)) && !labels.some(l => other(l, w)))) continue;
+      const y = b.getBoundingClientRect().top;
+      if (y < low || y >= limit) continue;
+      if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
+    }
+    if (best) { best.setAttribute('data-lh-fr-any', kind); found.push(kind); }
+  }
+  return found.join('+');
+}"""
+
+
+# What header buttons are actually visible right now (for a
+# "not found" report that says what was seen, instead of a bare
+# claim the button is missing when it is really there).
+_HEADER_BUTTONS_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top);
+  const tabTop = tabs.length ? Math.min(...tabs) : 1e9;
+  const out = [];
+  for (const b of document.querySelectorAll('[role="button"], button')) {
+    if (!seen(b)) continue;
+    const y = b.getBoundingClientRect().top;
+    if (y >= tabTop) continue;
+    const label = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean)[0] || '';
+    if (label && !out.includes(label)) out.push(label);
+    if (out.length >= 8) break;
+  }
+  return out.join(' | ');
+}"""
+
+
 def _sent_anywhere(page) -> bool:
     try:
         return page.evaluate(_SENT_ANYWHERE_JS) == "sent"
@@ -120,10 +209,53 @@ def _sent_anywhere(page) -> bool:
         return False
 
 
+def _look_anywhere(page) -> str:
+    """Header scan (see _FIND_ANYWHERE_JS): kinds present,
+    '+'-joined. '' when nothing was found or the scan failed."""
+    try:
+        return page.evaluate(_FIND_ANYWHERE_JS) or ""
+    except Exception:
+        return ""
+
+
+def _describe_header(page) -> str:
+    """Short plain text of the header buttons actually visible
+    right now, for a 'not found' report that names what was seen
+    instead of claiming a button is missing."""
+    try:
+        labels = (page.evaluate(_HEADER_BUTTONS_JS) or "").strip()
+    except Exception:
+        labels = ""
+    return f"buttons seen: {labels}" if labels else "no header buttons found"
+
+
+def _scan(page) -> set:
+    """Union of the geometry scan and the header scan: kinds
+    present on the profile header by either reading."""
+    kinds = set()
+    for found in (_look(page), _look_anywhere(page)):
+        if found:
+            kinds.update(found.split("+"))
+    return kinds
+
+
+def _wait_ready(worker, page, ctx) -> None:
+    """Let Facebook's React header render before scanning: a
+    domcontentloaded goto fires long before the buttons draw, and
+    scanning an unrendered header reports 'not found' for a button
+    that is really there. Never raises; fakes lack the method."""
+    try:
+        wait_ready = getattr(worker, "_wait_ready", None)
+        if callable(wait_ready):
+            wait_ready(page, ctx, timeout_s=10)
+    except Exception:
+        pass
+
+
 def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
     """Re-read a profile WITHOUT clicking: what does Facebook show
     right now? (state, detail): sent | already | friends | add |
-    failed. A manual send (or a click Facebook confirmed late)
+    follow | failed. A manual send (or a click Facebook confirmed late)
     shows up here as sent instead of a stale 'failed'."""
     try:
         url = chat_open.real_profile_url(profile_url) or profile_url
@@ -136,22 +268,27 @@ def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             return "failed", "This profile is unavailable on Facebook."
         if shown == "blocked":
             return "failed", "Facebook says friend requests are blocked right now."
-        found = ""
+        _wait_ready(worker, page, ctx)
+        kinds = set()
         for _ in range(20):
-            found = _look(page)
-            if found:
+            kinds = _scan(page)
+            if kinds:
                 break
             page.wait_for_timeout(500)
-        kinds = set(found.split("+")) if found else set()
         if "sent" in kinds or _sent_anywhere(page):
             return "sent", "Friend request sent (Facebook shows Cancel request)."
         if "friends" in kinds and "add" not in kinds:
             return "friends", "You are already friends."
         if kinds == {"following"}:
             return "sent", "Friend request sent (Facebook shows Following)."
+        if "follow" in kinds and "add" not in kinds:
+            # Follow instead of Add friend: no request can be sent,
+            # and that is not a problem — the approach proceeds
+            # without one.
+            return "follow", "Follow button"
         if "add" in kinds:
             return "add", "No friend request sent yet - the Add friend button is still there."
-        return "failed", "The agent could not read the friend status on this profile."
+        return "failed", f"The agent could not read the friend status on this profile ({_describe_header(page)})."
     except Exception as exc:  # noqa: BLE001
         return "failed", f"The friend status check did not work: {exc}"[:300]
 
@@ -182,8 +319,9 @@ def detail_of(thread_id: str) -> dict:
 
 
 def _look(page) -> str:
-    """Kinds present, '+'-joined: add | sent | friends | following.
-    Marks each button. "sent" = Cancel request / Request sent shown."""
+    """Kinds present, '+'-joined: add | sent | friends | following |
+    follow. "sent" = Cancel request / Request sent shown. "follow" =
+    a Follow button (no Add friend) — the profile takes no requests."""
     try:
         return page.evaluate(_FIND_JS) or ""
     except Exception:
@@ -201,7 +339,9 @@ def _snap(page, tag, ctx) -> None:
 
 def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
     """(state, detail): sent | already | friends | blocked | unavailable |
-    failed. Never raises."""
+    follow | failed. Never raises. "follow" means the profile shows a
+    Follow button instead of Add friend — no request is sent, nothing
+    is retried, and the caller proceeds with the approach."""
     try:
         url = chat_open.real_profile_url(profile_url) or profile_url
         if not worker._goto(page, url, ctx, "friend_request"):
@@ -213,13 +353,13 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             return "unavailable", "This profile is unavailable on Facebook. Nothing was sent."
         if shown == "blocked":
             return "blocked", "Facebook says friend requests are blocked right now. Nothing was sent."
-        found = ""
+        _wait_ready(worker, page, ctx)
+        kinds = set()
         for _ in range(40):  # a slow PC needs a while to draw the profile
-            found = _look(page)
-            if found:
+            kinds = _scan(page)
+            if kinds:
                 break
             page.wait_for_timeout(500)
-        kinds = set(found.split("+")) if found else set()
         if "sent" in kinds:
             return "already", "A friend request was already sent to this person."
         if "friends" in kinds and "add" not in kinds:
@@ -229,17 +369,25 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             # is out — that is a sent request, not an error.
             return "already", "Friend request sent (Facebook shows Following)."
         if "add" in kinds:
-            page.locator('[data-lh-fr="add"]').first.click(timeout=5000)
+            # Either scan may have marked the button (data-lh-fr from
+            # the geometry scan, data-lh-fr-any from the header scan).
+            page.locator('[data-lh-fr="add"], [data-lh-fr-any="add"]').first.click(timeout=5000)
+        elif "follow" in kinds:
+            # Follow instead of Add friend: no request can be sent,
+            # and that is not a failure — skip it with no problem and
+            # let the approach (comment / Messenger) proceed.
+            return "follow", "Follow button"
         elif not (
             worker._click_first_visible(page, chat_open._MORE_BUTTONS)
             and (page.wait_for_timeout(1200) or True)
             and worker._click_first_visible(page, ('div[role="menuitem"]:has-text("Add friend")',))
         ):
             _snap(page, "friend-no-button", ctx)
-            return "failed", "The agent did not find the \"Add friend\" button on this profile. Open the profile and check."
+            return "failed", (f"The agent did not find the \"Add friend\" button on this profile "
+                              f"({_describe_header(page)}). Open the profile and check.")
         for _ in range(20):
             page.wait_for_timeout(500)
-            now = set(_look(page).split("+"))
+            now = _scan(page)
             # Cancel / Request sent / Friends confirm it. A NEW Following
             # (not there before the click) confirms it too.
             if "sent" in now or "friends" in now or ("following" in now and "following" not in kinds):
@@ -252,7 +400,7 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         try:
             if worker._goto(page, url, ctx, "friend_request"):
                 page.wait_for_timeout(1500)
-                again = set(_look(page).split("+"))
+                again = _scan(page)
                 if "sent" in again or "friends" in again or _sent_anywhere(page):
                     return "sent", "Friend request sent."
         except Exception:
@@ -272,10 +420,11 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
 def record(thread_id: str, account_id: str, state: str, detail: str) -> None:
     if state == "sent":
         db.set_setting(_day_key(account_id), str(sent_today(account_id) + 1))
-    if state in ("sent", "already", "friends", "blocked", "unavailable"):
+    if state in ("sent", "already", "friends", "blocked", "unavailable", "follow"):
         db.set_setting(
             f"friend:{thread_id}",
-            {"friends": "friends", "blocked": "blocked", "unavailable": "unavailable"}.get(state, "sent"),
+            {"friends": "friends", "blocked": "blocked",
+             "unavailable": "unavailable", "follow": "follow"}.get(state, "sent"),
         )
     db.set_setting(f"friend_detail:{thread_id}", json.dumps({
         "state": state, "detail": (detail or "")[:300], "account_id": account_id or "",

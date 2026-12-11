@@ -50,6 +50,13 @@ def waiting_account() -> str:
         return str(src.get("accountId") or "")
 
 
+def waiting_thread_id() -> str:
+    """Thread id of the send that is waiting for help ('' when unknown)."""
+    with _LOCK:
+        src = _PAYLOAD or _CURRENT or {}
+        return str(src.get("threadId") or "")
+
+
 def get_help() -> dict | None:
     with _LOCK:
         return dict(_REQUEST) if _REQUEST else None
