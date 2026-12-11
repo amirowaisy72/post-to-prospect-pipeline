@@ -139,12 +139,46 @@ export async function chatHealth(agentUrl: string, accountId?: string): Promise<
 export async function chatStart(
   agentUrl: string,
   input: ChatStartInput,
-): Promise<ChatResult<{ threadId: string; status: string }>> {
+): Promise<ChatResult<{ threadId: string; status: string; duplicateReview?: DuplicateReviewInfo }>> {
   return call(agentUrl, "/chat/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   }, 20000);
+}
+
+/** Duplicate review: which account already tried this person and
+ * how far that attempt got. Returned instead of a rejection, so
+ * the owner can review it and Continue (take over with this
+ * account) or keep the first account's attempt. */
+export interface DuplicateReviewInfo {
+  duplicate: boolean;
+  threadId: string;
+  duplicateOf: string;
+  accountId: string;
+  profileName: string;
+  stage: string;
+  friendStatus: string;
+  strategy: string;
+  contactState: string;
+  pointReached: string;
+  lastEvent?: string;
+  reviewed?: string;
+}
+
+/** Resolve a duplicate review: "continue" takes over with this
+ * account (refused when the first account already delivered —
+ * nothing is sent twice), "keep-original" closes this duplicate. */
+export async function duplicateReviewResolve(
+  agentUrl: string,
+  threadId: string,
+  decision: "continue" | "keep-original",
+): Promise<ChatResult<{ ok: boolean; reason?: string; alreadyContacted?: boolean; keptOriginal?: boolean }>> {
+  return call(agentUrl, "/chat/duplicate-review", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ threadId, decision }),
+  }, 15000);
 }
 
 export type ChatStartItem = Omit<ChatStartInput, "script" | "model" | "ollamaUrl">;
@@ -154,7 +188,7 @@ export type ChatStartItem = Omit<ChatStartInput, "script" | "model" | "ollamaUrl
 export async function chatStartBatch(
   agentUrl: string,
   items: ChatStartItem[],
-): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[] }>> {
+): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[]; duplicateReview?: DuplicateReviewInfo[] }>> {
   return call(agentUrl, "/chat/start-batch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -601,7 +635,7 @@ export async function commentStartBatch(
   agentUrl: string,
   items: CommentStartItem[],
   opts: { review: boolean; commentCap: number },
-): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[] }>> {
+): Promise<ChatResult<{ queued: number; rejected: { threadId: string; reason: string }[]; duplicateReview?: DuplicateReviewInfo[] }>> {
   return call(agentUrl, "/comment/start-batch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

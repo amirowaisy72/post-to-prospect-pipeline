@@ -257,6 +257,21 @@ export interface ChatThread {
   audit?: { reason: string };
   /** Why the first message was not sent ("Needs your review"). */
   hold?: string;
+  /** Duplicate review: another account already tried this person.
+   * Never a rejection — Inbox shows which account and how far it
+   * got, with a Continue button to take over after review. */
+  duplicateReview?: {
+    duplicateOf: string;
+    accountId: string;
+    profileName: string;
+    stage: string;
+    friendStatus: string;
+    strategy: string;
+    contactState: string;
+    /** Plain words: "Account BT1 already tried this person — Friend request sent · comment contact started". */
+    pointReached: string;
+    lastEvent?: string;
+  };
   /** "not-a-fit" = closed after they said no / were not a fit. */
   outcome?: string;
   /** A friend request was sent to this person from LeadHunter. */

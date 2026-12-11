@@ -43,7 +43,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "@/components/page-header";
 import { tAgent, useLang, useT } from "@/lib/i18n";
-import { dailyChatLimit, leadForThread, outreachSettings, profileUrlForThread, sendStatusCaption, threadsForAccount } from "@/lib/leadhunter-service";
+import { dailyChatLimit, leadForThread, outreachSettings, profileUrlForThread, sendStatusCaption, threadsForAccount, visibleThreads as visibleAccountThreads } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 import type { ChatMessage, ChatThread, InboxSourceType } from "@/lib/types";
 
@@ -141,6 +141,7 @@ function InboxPage() {
     dismissAudit,
     approveComment,
     rejectComment,
+    resolveDuplicateReview,
     startChats,
     reachViaComment,
   } = useStore();
@@ -242,12 +243,16 @@ function InboxPage() {
   }, [state.chatMessages]);
 
   // Working as all: every account's chats in one combined list (like
-  // Leads). An individual account shows only its own chats.
+  // Leads). An individual account shows only its own chats. Stale
+  // accounts' chats (Master) are hidden, never deleted.
   const allThreads = useMemo(
     () =>
-      workingAsAll
-        ? [...state.threads].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-        : threadsForAccount(state, accountId),
+      visibleAccountThreads(
+        state,
+        workingAsAll
+          ? [...state.threads].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          : threadsForAccount(state, accountId),
+      ),
     [state, accountId, workingAsAll],
   );
   const lastOf = useCallback((id: string) => byThread.get(id)?.at(-1), [byThread]);
@@ -1210,6 +1215,29 @@ function InboxPage() {
                       <p className="rounded-md border border-warning/40 bg-warning/10 p-2 text-xs" role="alert">
                         <strong>{t("Needs your review")}</strong> — {tAgent(holdOf(selected))}
                       </p>
+                    )}
+                    {selected.duplicateReview && (
+                      <div className="space-y-2 rounded-md border border-warning/40 bg-warning/10 p-2 text-xs" role="alert">
+                        <p>
+                          <strong>{t("Already tried by another account")}</strong>
+                        </p>
+                        <p>{selected.duplicateReview.pointReached}</p>
+                        {selected.duplicateReview.lastEvent && (
+                          <p className="text-muted-foreground">{selected.duplicateReview.lastEvent}</p>
+                        )}
+                        <div className="flex flex-wrap gap-2">
+                          <Button size="sm" onClick={() => void resolveDuplicateReview(selected.id, "continue")}>
+                            {t("Continue with this account")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void resolveDuplicateReview(selected.id, "keep-original")}
+                          >
+                            {t("Keep the other account")}
+                          </Button>
+                        </div>
+                      </div>
                     )}
                     {selLead?.firstMessageState === "pending" && (
                       <p className="text-xs text-muted-foreground" role="status">{t("Preparing message…")}</p>

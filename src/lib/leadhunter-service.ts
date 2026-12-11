@@ -1976,6 +1976,19 @@ export function threadsForAccount(state: AppState, accountId: string): ChatThrea
 }
 
 /**
+ * Stale accounts are known but no longer served by any agent (e.g.
+ * Master): their data is kept, never deleted — but their chats are
+ * hidden everywhere (Inbox, Dashboard, sidebar badge, live refresh).
+ */
+export function isStaleAccount(state: AppState, accountId: string): boolean {
+  return (state.staleAccountIds ?? []).includes(accountId);
+}
+
+export function visibleThreads<T extends { accountId: string }>(state: AppState, threads: T[]): T[] {
+  return threads.filter((t) => !isStaleAccount(state, t.accountId));
+}
+
+/**
  * Max outbound chat messages per day for an account, from its age.
  * Age uses the Facebook account's own created date when the user set
  * it, else the date the account was created in LeadHunter (the

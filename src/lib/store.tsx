@@ -45,6 +45,7 @@ import {
   commentLinks,
   commentStartBatch,
   commentEligibility,
+  duplicateReviewResolve,
   registerInboxClients,
   chatHealth,
   chatMessagesPage,
@@ -62,6 +63,7 @@ import type {
   ChatLimits,
   ChatResult,
   CommentStartItem,
+  DuplicateReviewInfo,
   SessionCheckResult,
 } from "./chat-client";
 import type { LiveChatThread } from "./leadhunter-service";
@@ -143,6 +145,11 @@ interface StoreValue {
   /** Comment flow review mode: approve or reject the AI's drafted comment. */
   approveComment: (threadId: string, text?: string) => Promise<boolean>;
   rejectComment: (threadId: string) => Promise<boolean>;
+  /** Duplicate review: Continue takes over with this account after
+   * reviewing which account already tried the person and how far
+   * it got; Keep original leaves the first account's attempt alone.
+   * Either way the thread stops waiting on the review. */
+  resolveDuplicateReview: (threadId: string, decision: "continue" | "keep-original") => Promise<boolean>;
   /** Remove a wrongly picked lead from Leads (only when no chat exists). */
   removeLead: (leadId: string) => boolean;
   /** Google Sheet: take the ticked rows into Leads. */
@@ -594,6 +601,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         toast.error(tr("Messenger send failed: {error}", { error: r.error }));
         return false;
       }
+      if (r.value.status === "duplicate-review" && r.value.duplicateReview) {
+        // Duplicate review, not a rejection: the message stays
+        // unsent and Inbox shows who already tried and how far
+        // it got, with a Continue button.
+        const review = r.value.duplicateReview;
+        setState((prev) => ({
+          ...prev,
+          threads: prev.threads.map((t) =>
+            t.id === thread.id
+              ? { ...t, hold: review.pointReached, duplicateReview: review }
+              : t),
+        }));
+        toast(tr("Already tried by another account — review it in Inbox before sending."));
+        return false;
+      }
       const marked = svc.markMessageDelivery(
         stateRef.current,
         messageId,
@@ -836,6 +858,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               threads: prev.threads.map((t) => (why.has(t.id) ? { ...t, hold: why.get(t.id)! } : t)),
             }));
           }
+          // Duplicate review, not a rejection: back to not-started
+          // with the review attached — Inbox shows who already
+          // tried and how far it got, with a Continue button.
+          const duplicates = r.value.duplicateReview ?? [];
+          if (duplicates.length > 0) {
+            revert(new Set(duplicates.map((x) => x.threadId)));
+            const byId = new Map(duplicates.map((x) => [x.threadId, x]));
+            setState((prev) => ({
+              ...prev,
+              threads: prev.threads.map((t) =>
+                byId.has(t.id)
+                  ? { ...t, hold: byId.get(t.id)!.pointReached, duplicateReview: byId.get(t.id)! }
+                  : t),
+            }));
+          }
           void value.sendChatWatch();
           return {
             ...none,
@@ -881,7 +918,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!r.ok) return { ...none, noLink, error: r.error };
         const rejected = r.value.rejected;
         const rejectedIds = new Set(rejected.map((x) => x.threadId));
-        const accepted = items.map((i) => i.threadId).filter((id) => !rejectedIds.has(id));
+        // Duplicate review, not a rejection: never counted as
+        // accepted (nothing starts locally) — Inbox shows the
+        // review with a Continue button instead.
+        const duplicates = r.value.duplicateReview ?? [];
+        const dupIds = new Set(duplicates.map((x) => x.threadId));
+        const accepted = items.map((i) => i.threadId).filter((id) => !rejectedIds.has(id) && !dupIds.has(id));
+        if (duplicates.length > 0) {
+          const byId = new Map(duplicates.map((x) => [x.threadId, x]));
+          setState((prev) => ({
+            ...prev,
+            threads: prev.threads.map((t) =>
+              byId.has(t.id)
+                ? { ...t, hold: byId.get(t.id)!.pointReached, duplicateReview: byId.get(t.id)! }
+                : t),
+          }));
+        }
         if (accepted.length > 0) {
           const made = svc.startNotStartedChats(stateRef.current, accepted, "comment", newId, nowIso());
           stateRef.current = made.state;
@@ -942,6 +994,41 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (!r.ok) {
           toast.error(tr("Could not reject: {error}", { error: r.error }));
           return false;
+        }
+        return true;
+      },
+      resolveDuplicateReview: async (threadId, decision) => {
+        const r = await duplicateReviewResolve(stateRef.current.settings.agentUrl, threadId, decision);
+        if (!r.ok) {
+          toast.error(tr("Could not resolve: {error}", { error: r.error }));
+          return false;
+        }
+        if (r.value.alreadyContacted) {
+          // The first account already delivered: nothing is sent
+          // twice. The review is resolved; the row keeps the reason
+          // so the owner can see why this one stays put.
+          setState((prev) => ({
+            ...prev,
+            threads: prev.threads.map((t) => {
+              if (t.id !== threadId) return t;
+              const { duplicateReview: _dup, ...rest } = t;
+              return { ...rest, hold: r.value.reason ?? tr("Already contacted by another account.") };
+            }),
+          }));
+          toast(tr("Already contacted by the other account — nothing sent twice."));
+          return true;
+        }
+        setState((prev) => ({
+          ...prev,
+          threads: prev.threads.map((t) => {
+            if (t.id !== threadId) return t;
+            const { hold: _hold, duplicateReview: _dup, ...rest } = t;
+            return rest;
+          }),
+        }));
+        if (decision === "continue") {
+          toast.success(tr("Continuing with this account — the auto sequence takes over."));
+          void value.sendChatWatch();
         }
         return true;
       },
@@ -1156,8 +1243,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           return { online: !isAgentDownError(health.error), watching: false };
         // Working as all: live state (replies, problems, reviews) must
         // refresh for every account, or other accounts' chats never rise.
+        // Stale accounts (Master) are never asked at all: their chats
+        // must not come back through the live refresh.
         const liveAccountIds = s.workingAsAll
-          ? s.accounts.filter((a) => a.status === "active").map((a) => a.id)
+          ? s.accounts.filter((a) => a.status === "active" && !svc.isStaleAccount(s, a.id)).map((a) => a.id)
           : [s.activeAccountId];
         const threadResults = await Promise.all(
           liveAccountIds.map((accountId) =>
@@ -1180,20 +1269,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             }
           : threadResults[0]!;
         if (threads.ok) {
+          // Stale accounts' live rows never reach the merge, the reply
+          // queue or the live info — a stale chat the agent still
+          // reports must not rise again through a refresh.
+          const liveThreads = svc.visibleThreads(stateRef.current, threads.value.threads);
           // They wrote to us first after our comment: the chat becomes a normal Messenger
           // chat, so the reply watcher has to learn about it.
-          const turned = threads.value.threads.some(
+          const turned = liveThreads.some(
             (t) =>
               t.channel === "messenger" &&
               stateRef.current.threads.find((x) => x.id === t.threadId)?.channel === "comment",
           );
           chatStoppedRef.current = !!threads.value.stopped;
           setChatStopped(!!threads.value.stopped);
-          setState((prev) => svc.mergeLiveThreads(prev, threads.value.threads));
+          setState((prev) => svc.mergeLiveThreads(prev, liveThreads));
           if (turned) window.setTimeout(() => void value.sendChatWatch(), 0);
           const q: Record<string, { state: string; waitingSince: string | null }> = {};
           const info: Record<string, LiveInfo> = {};
-          for (const t of threads.value.threads) {
+          for (const t of liveThreads) {
             if (t.replyState) q[t.threadId] = { state: t.replyState, waitingSince: t.waitingSince ?? null };
             info[t.threadId] = {
               channel: t.channel ?? "messenger",

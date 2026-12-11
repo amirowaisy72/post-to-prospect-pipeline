@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import chat_open
 import db
 import friend_request
+import shots
 
 ACCEPT_CAP = 20  # per account and day
 ACCEPT_PER_PASS = 5
@@ -197,7 +198,7 @@ def recheck_one(worker, page, row: dict, note=None) -> str:
     ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
     state, detail = friend_request.recheck_status(worker, page, row["profile_url"], ctx)
     if state in ("sent", "friends", "follow"):
-        friend_request.record(tid, acct, state, detail)
+        friend_request.record_with_proof(page, tid, acct, state, detail)
         try:
             import outreach_orchestrator
 
@@ -253,7 +254,7 @@ def send_one(worker, page, row: dict, note=None) -> str:
         state, detail = friend_request.press_add_friend(worker, page, row["profile_url"], ctx)
     finally:
         db.set_setting(f"friendAuto.trying:{tid}", "")
-    friend_request.record(tid, acct, state, detail)
+    friend_request.record_with_proof(page, tid, acct, state, detail)
     try:
         import outreach_orchestrator
 
@@ -381,7 +382,11 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
             outreach_orchestrator.record_friend_result(chat["id"], "friends", "Their friend request was accepted.", account_id)
         except Exception:  # noqa: BLE001
             pass
-        db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.")
+        try:
+            shot = shots.save(page, chat["id"], "friend-accepted")
+        except Exception:  # noqa: BLE001
+            shot = ""
+        db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.", shot=shot)
         note(f"accepted the friend request of {chat.get('profile_name') or ''}")
     if accepted:
         db.set_setting(_count_key(account_id), str(done + accepted))

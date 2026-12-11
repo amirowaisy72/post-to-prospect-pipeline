@@ -27,7 +27,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
 import { useT } from "@/lib/i18n";
-import { isOpenLead } from "@/lib/leadhunter-service";
+import { isOpenLead, visibleThreads } from "@/lib/leadhunter-service";
 import { useActiveAccountData, useStore } from "@/lib/store";
 
 const workflow = [
@@ -51,10 +51,11 @@ export function AppSidebar() {
   // every account's leads, matching the Leads page list.
   const badgeLeads = state.workingAsAll ? state.leads : leads;
   const newLeads = badgeLeads.filter((l) => isOpenLead(state, l)).length;
-  const badgeThreads = state.workingAsAll ? state.threads : threads;
+  const badgeThreads = visibleThreads(state, state.workingAsAll ? state.threads : threads);
   // Actual Inbox count, exactly like the "All" count inside Inbox:
   // every chat (active, not started, completed), all accounts when
-  // Working as all, only the selected account otherwise.
+  // Working as all, only the selected account otherwise. Stale
+  // accounts' chats (Master) are hidden, never deleted.
   const inboxChats = badgeThreads.length;
 
   return (

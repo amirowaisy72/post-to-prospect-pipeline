@@ -22,7 +22,7 @@ import { dashboardStats, type DashboardStats } from "@/lib/chat-client";
 import { fmtAgo } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import { buildFunnel } from "@/lib/dashboard-funnel";
-import { isOpenLead } from "@/lib/leadhunter-service";
+import { isOpenLead, isStaleAccount, visibleThreads } from "@/lib/leadhunter-service";
 import { useStore } from "@/lib/store";
 
 export const Route = createFileRoute("/")({
@@ -79,10 +79,14 @@ function Dashboard() {
   // Inbox list show — the app store, not the agent's raw row count
   // (which also held duplicates and link-less ghost rows, so the
   // Dashboard said 7 while the sidebar said 4). Same source means
-  // the numbers match exactly, by construction.
-  const inboxThreads = state.workingAsAll
-    ? state.threads
-    : state.threads.filter((t) => t.accountId === state.activeAccountId);
+  // the numbers match exactly, by construction. Stale accounts'
+  // chats (Master) are hidden, never deleted.
+  const inboxThreads = visibleThreads(
+    state,
+    state.workingAsAll
+      ? state.threads
+      : state.threads.filter((t) => t.accountId === state.activeAccountId),
+  );
   const inboxCount = inboxThreads.length;
   const activeCount = inboxThreads.filter((t) => t.status !== "done" && t.status !== "completed").length;
 
@@ -120,10 +124,10 @@ function Dashboard() {
       .slice(0, 8); // only the latest 8; the rest is on the Activity page
   }, [s, state.activity]);
 
-  const accountRows = state.accounts.map((a) => {
+  const accountRows = state.accounts.filter((a) => !isStaleAccount(state, a.id)).map((a) => {
     const row = s?.perAccount.find((p) => p.accountId === a.id);
     const leads = state.leads.filter((l) => l.accountId === a.id);
-    const threads = state.threads.filter((t) => t.accountId === a.id);
+    const threads = visibleThreads(state, state.threads.filter((t) => t.accountId === a.id));
     return {
       a,
       sources: row?.sources ?? 0,

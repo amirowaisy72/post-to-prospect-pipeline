@@ -921,7 +921,17 @@ def drop_queued(thread_id: str) -> None:
 
 
 def queue_done(thread_id: str) -> None:
-    """The queued send finished for good (sent / Problem / deleted): forget it on disk."""
+    """The queued send finished for good (sent / Problem / deleted): forget it on disk.
+
+    The in-memory queues go too: a payload left in _START_QUEUE
+    after its disk row was forgotten would be popped and sent later
+    anyway — and the stuck-send sweep's re-queue (enqueue_starts)
+    would no-op on the stale entry and report nothing fixed, while
+    the first message sat failed (AWAIS: Follow profile, Messenger
+    dispatch queued, attempt failed, sweep returned 0)."""
+    with _START_LOCK:
+        _START_QUEUE[:] = [p for p in _START_QUEUE if p.get("threadId") != thread_id]
+        _RETRY[:] = [(d, p) for d, p in _RETRY if p.get("threadId") != thread_id]
     try:
         db.queue_delete(thread_id)
     except Exception:
@@ -2122,12 +2132,15 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        record_problem(thread_id, page, result["detail"], message_id)
         return result
     if state != "ok":
         result["detail"] = session_message(state)
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+        # Proof: what the browser showed when the session would not open.
+        record_problem(thread_id, page, result["detail"], message_id)
         if state in ("logged_out", "checkpoint", "blocked"):
             import help_requests
 
@@ -2158,10 +2171,10 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-        if selfheal.classify_failure(result["detail"]) in (
-            selfheal.CANNOT_CONFIRM, selfheal.UNAVAILABLE, selfheal.OTHER, selfheal.MAYBE_SENT,
-        ):
-            record_problem(thread_id, page, result["detail"], message_id)
+        # Every open failure is a first-message problem and carries
+        # its screenshot — the old classify filter left some classes
+        # (e.g. a page that never loaded) with no proof at all.
+        record_problem(thread_id, page, result["detail"], message_id)
         return result
     result["threadUrl"] = thread_url
     ctx["chat_open_verified"] = True  # send must not re-navigate/re-read this chat
@@ -2264,8 +2277,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         set_send_stage(message_id, "failed", result["detail"])
         _record_failed_first_message()
         db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
-        if selfheal.classify_failure(result["detail"]) in (selfheal.OTHER, selfheal.UNAVAILABLE, selfheal.MAYBE_SENT):
-            record_problem(thread_id, page, result["detail"], message_id)
+        record_problem(thread_id, page, result["detail"], message_id)
         return result
     set_send_stage(message_id, "sent")
     db.set_chat_thread(thread_id, problem="")

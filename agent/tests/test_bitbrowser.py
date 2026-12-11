@@ -339,7 +339,7 @@ def test_bitbrowser_mode_connects_over_cdp_not_launch(
     bitbrowser.set_profile_id("acc-1", PROFILE_A)
     got = []
     mgr.run_with_page("acc-1", False, lambda p: got.append(p))
-    chromium.connect_over_cdp.assert_called_once_with(WS_URL)
+    chromium.connect_over_cdp.assert_called_once_with(WS_URL, timeout=30000)
     chromium.launch_persistent_context.assert_not_called()
     assert fake_bb.opened == [PROFILE_A]
     assert mgr.browser_state("acc-1") == "alive"
@@ -471,7 +471,7 @@ def test_backend_switch_closes_old_session(monkeypatch, tmp_path):
         bitbrowser.set_profile_id("acc-1", PROFILE_A)
         mgr.run_with_page("acc-1", False, lambda p: None)
         context.close.assert_called_once()
-        chromium.connect_over_cdp.assert_called_once_with(WS_URL)
+        chromium.connect_over_cdp.assert_called_once_with(WS_URL, timeout=30000)
         assert fake_bb.opened == [PROFILE_A]
     finally:
         mgr.shutdown()

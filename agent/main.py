@@ -2232,10 +2232,13 @@ def _outreach_comment_enqueue(rec: dict) -> dict:
     # Chosen route is comment: a queued Messenger start for the same
     # person must never also go out (no conflicting contact).
     chat.drop_queued(tid)
-    # Auto sequence: the agent decides AND sends — a comment it
-    # chose never waits for approval, whatever the review setting
-    # says. A manual "let them message first" keeps the review step.
-    review = False if pending.get("autoSequence") else bool(pending.get("review", True))
+    # Dispatch IS the auto sequence unless the payload says
+    # otherwise: autoSequence True — or absent, as in a single
+    # /chat/start — means the agent decided and sends, so the comment
+    # never waits for owner approval. Only an explicit autoSequence
+    # False (a manual "let them message first" from
+    # /comment/start-batch) keeps the review step.
+    review = False if pending.get("autoSequence") is not False else bool(pending.get("review", True))
     res = comment_flow.enqueue([item], review=review)
     if res.get("queued"):
         db.drop_unsent_agent_messages(tid)
@@ -2243,6 +2246,12 @@ def _outreach_comment_enqueue(rec: dict) -> dict:
         return {"ok": True, **res}
     rejected = res.get("rejected") or []
     if rejected and "already in the comment flow" in str(rejected[0].get("reason") or ""):
+        # A comment drafted before this fix may sit in "review"
+        # waiting for the owner: dispatch chose it, so approve it.
+        action = db.get_comment_action(tid)
+        if action and action.get("state") == "review":
+            db.upsert_comment_action(tid, state="approved")
+            db.add_chat_event(tid, "comment", "Comment approved - will be posted")
         _ensure_comment_thread()
         return {"ok": True, "queued": 0, "detail": "already in the comment flow"}
     return {"ok": False, **res,
@@ -2686,9 +2695,16 @@ def _reconcile_outreach_contacts() -> dict:
             action = db.get_comment_action(tid)
             delivered = bool(action and action.get("state") in _COMMENT_DELIVERED_STATES)
         else:
-            delivered = any(
-                m.get("role") == "agent" and m.get("delivery") == "sent"
-                for m in db.list_chat_messages(tid))
+            sent = [m for m in db.list_chat_messages(tid)
+                    if m.get("role") == "agent" and m.get("delivery") == "sent"]
+            if (db.get_chat_thread(tid) or {}).get("unverified") and sent:
+                # The latest "sent" row was never confirmed in
+                # Messenger (the send reported ok but the reload could
+                # not find it): only an older confirmed row counts as
+                # delivered. Otherwise the contact would be marked
+                # delivered on an unverified row and never retried.
+                sent = sent[:-1]
+            delivered = bool(sent)
         if delivered:
             outreach_orchestrator.mark_contact_delivered(tid)
             summary["delivered"] += 1
@@ -2723,6 +2739,16 @@ def _reconcile_outreach_contacts() -> dict:
         if age < _STUCK_CONTACT_GRACE_SECONDS:
             continue
         outreach_orchestrator.reset_contact_for_retry(tid)
+        if strategy != "comment" and (db.get_chat_thread(tid) or {}).get("unverified"):
+            # The only "sent" row was never confirmed in Messenger:
+            # downgrade it to failed so the stuck-send sweep re-queues
+            # it with checkSent (the retry reads the thread first, so
+            # nothing is ever typed twice).
+            sent = [m for m in db.list_chat_messages(tid)
+                    if m.get("role") == "agent" and m.get("delivery") == "sent"]
+            if sent:
+                db.mark_message_delivery(sent[-1]["id"], "failed")
+            db.set_chat_thread(tid, unverified=0)
         db.add_chat_event(tid, "retry",
                           "First approach was queued but never landed - trying again automatically")
         summary["reset"] += 1
@@ -2903,8 +2929,15 @@ async def chat_start_endpoint(request: Request):
         # durably queued until the friend step succeeds.
         reg = _register_outreach({**body, **payload}, "messenger", payload)
         rec = (reg or {}).get("record") or {}
-        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
-                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+        if (reg or {}).get("duplicate"):
+            # Duplicate review, not a rejection: tell the owner
+            # which account already tried this person and how far
+            # it got — Inbox shows it with a Continue button.
+            return JSONResponse(status_code=202, content={
+                "threadId": thread_id, "status": "duplicate-review",
+                "duplicateReview": outreach_orchestrator.duplicate_review(thread_id)})
+        if rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "opted_out"):
             return JSONResponse(status_code=409, content={
                 "detail": f"no contact: {rec.get('stage') or 'duplicate'}",
                 "threadId": thread_id, "status": rec.get("stage") or "duplicate"})
@@ -3018,14 +3051,19 @@ async def chat_start_batch_endpoint(request: Request):
     if payloads:
         chat.clear_stop()
     queued = 0
+    duplicate_review = []
     for payload in payloads:
         # Friend first + friend-state route: durably queue the intended
         # Messenger payload; the pump dispatches the chosen route
         # after the friend step succeeds.
         reg = _register_outreach(payload, "messenger", payload)
         rec = (reg or {}).get("record") or {}
-        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
-                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+        if (reg or {}).get("duplicate"):
+            # Duplicate review, not a rejection (see /chat/start).
+            duplicate_review.append(outreach_orchestrator.duplicate_review(payload["threadId"]))
+            continue
+        if rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "opted_out"):
             rejected.append({"threadId": payload["threadId"],
                              "reason": f"no contact: {rec.get('stage') or 'duplicate'}"})
             continue
@@ -3034,7 +3072,7 @@ async def chat_start_batch_endpoint(request: Request):
                              "reason": "contact already started for this client"})
             continue
         queued += 1
-    return {"queued": queued, "rejected": rejected}
+    return {"queued": queued, "rejected": rejected, "duplicateReview": duplicate_review}
 
 
 @app.post("/chat/first-message")
@@ -3514,6 +3552,7 @@ async def comment_start_batch(request: Request):
             db.drop_unsent_agent_messages(tid)
             db.set_chat_thread(tid, problem="", last_error="")
     queued = 0
+    duplicate_review = []
     for it in ok_items:
         tid = str(it.get("threadId") or "").strip()
         if not tid:
@@ -3550,8 +3589,12 @@ async def comment_start_batch(request: Request):
         reg = _register_outreach({**it, "sourceJoined": it.get("sourceJoined")},
                                  "comment", payload)
         rec = (reg or {}).get("record") or {}
-        if (reg or {}).get("duplicate") or rec.get("opt_out") or \
-                rec.get("stage") in ("blocked", "unavailable", "duplicate", "opted_out"):
+        if (reg or {}).get("duplicate"):
+            # Duplicate review, not a rejection (see /chat/start).
+            duplicate_review.append(outreach_orchestrator.duplicate_review(tid))
+            continue
+        if rec.get("opt_out") or \
+                rec.get("stage") in ("blocked", "unavailable", "opted_out"):
             rejected.append({"threadId": tid,
                              "reason": f"no contact: {rec.get('stage') or 'duplicate'}"})
             continue
@@ -3564,7 +3607,31 @@ async def comment_start_batch(request: Request):
         _ensure_comment_thread()
         _ensure_friend_thread()
         _ensure_outreach_thread()
-    return {"queued": queued, "rejected": rejected}
+    return {"queued": queued, "rejected": rejected, "duplicateReview": duplicate_review}
+
+
+@app.post("/chat/duplicate-review")
+async def duplicate_review_endpoint(request: Request):
+    """Resolve a duplicate review. Body {threadId, decision}:
+    "continue" takes over with this account (refused when the
+    first account already delivered — nothing is sent twice) or
+    "keep-original" closes this duplicate. Either decision records
+    the review, so the thread never sits stuck at "duplicate"."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    thread_id = (body.get("threadId") or "").strip()
+    decision = (body.get("decision") or "").strip()
+    if not thread_id:
+        return JSONResponse(status_code=400, content={"detail": "threadId is required"})
+    if decision not in ("continue", "keep-original"):
+        return JSONResponse(status_code=400, content={"detail": "decision must be 'continue' or 'keep-original'"})
+    if not outreach_orchestrator.status(thread_id):
+        return JSONResponse(status_code=404, content={"detail": "client is not registered"})
+    res = outreach_orchestrator.resolve_duplicate(thread_id, decision)
+    if res.get("ok"):
+        _ensure_friend_thread()
+        _ensure_outreach_thread()
+    return res
 
 
 @app.post("/comment/approve")
@@ -3626,8 +3693,12 @@ def _comment_pass_once() -> dict:
                     FacebookWorker(), page, note=agent_log, priority=True,
                     account_id=acct)
 
-            result = BROWSER.run_with_page(
-                _browser_account(acct), False, _monitor, tab=TAB_HOME, priority=PRIORITY_CHAT)
+            try:
+                result = BROWSER.run_with_page(
+                    _browser_account(acct), False, _monitor, tab=TAB_HOME, priority=PRIORITY_CHAT)
+            except Exception as exc:  # noqa: BLE001 - a failing monitor must not starve posting
+                agent_log(f"comment monitor failed ({acct}): {exc}")
+                continue
             if isinstance(result, dict):
                 summary["monitored"] += int(result.get("checked") or 0)
         # They messaged first: make sure the watcher/drafter run.
@@ -3651,8 +3722,12 @@ def _comment_pass_once() -> dict:
                 return comment_flow.post_pass(
                     FacebookWorker(), page, note=agent_log, account_id=acct)
 
-            result = BROWSER.run_with_page(
-                _browser_account(acct), False, _post, tab=TAB_HOME, priority=PRIORITY_BACKGROUND)
+            try:
+                result = BROWSER.run_with_page(
+                    _browser_account(acct), False, _post, tab=TAB_HOME, priority=PRIORITY_BACKGROUND)
+            except Exception as exc:  # noqa: BLE001 - a failing post run must not kill the pass
+                agent_log(f"comment post failed ({acct}): {exc}")
+                continue
             summary["posted"] += int(result or 0)
     return summary
 
@@ -3815,14 +3890,20 @@ async def chat_inbox_clients(request: Request):
     return {"registered": registered}
 
 
-def _apply_friend_result(thread_id: str, acct: str, state: str, detail: str, recheck: bool = False) -> None:
+def _apply_friend_result(thread_id: str, acct: str, state: str, detail: str, recheck: bool = False, page=None) -> None:
     """Record one friend outcome (request or re-read) in both stores
     and wake the outreach pump. Called from inside the browser job
     itself, so the outcome still lands when the HTTP call timed out
     waiting for a busy browser (the job keeps running on the browser
     thread afterwards) — the live fault where Recheck showed a false
-    'agent is busy' while the header showed the agents idle."""
-    friend_request.record(thread_id, acct, state, detail)
+    'agent is busy' while the header showed the agents idle.
+    ``page`` (the Work tab the press/re-read ran on) stores the proof
+    screenshot with the status update; without it the status is still
+    recorded, just without a shot."""
+    if page is not None:
+        friend_request.record_with_proof(page, thread_id, acct, state, detail)
+    else:
+        friend_request.record(thread_id, acct, state, detail)
     outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
     if recheck:
         if state in ("sent", "friends", "follow"):
@@ -3857,7 +3938,7 @@ async def chat_friend_request(request: Request):
 
     def _send(page):
         state, detail = friend_request.press_add_friend(FacebookWorker(), page, profile, ctx)
-        _apply_friend_result(thread_id, acct, state, detail)
+        _apply_friend_result(thread_id, acct, state, detail, page=page)
         applied["done"] = True
         return state, detail
 
@@ -3915,7 +3996,7 @@ async def chat_friend_recheck(request: Request):
 
     def _check(page):
         state, detail = friend_request.recheck_status(FacebookWorker(), page, profile, ctx)
-        _apply_friend_result(thread_id, acct, state, detail, recheck=True)
+        _apply_friend_result(thread_id, acct, state, detail, recheck=True, page=page)
         applied["done"] = True
         return state, detail
 
