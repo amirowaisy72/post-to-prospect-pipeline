@@ -19,6 +19,33 @@ def has_comment_id(url: str) -> bool:
     return bool(_ID_RE.search(url or ""))
 
 
+_POST_PATH_RES = (
+    re.compile(r"/posts?/", re.I),
+    re.compile(r"/permalink/", re.I),
+    re.compile(r"/(?:reel|watch|videos?|photo|stories)/", re.I),
+    re.compile(r"/groups/[^/?#]+/(?:posts?|permalink)/", re.I),
+)
+
+
+def is_profile_url(url: str) -> bool:
+    """True when the link is just a person's profile (their page, not
+    one post or comment): /Priya-Sharma, /people/Priya-Sharma/<id>,
+    /profile.php?id=... A profile link must never be stored as the
+    comment/post target — the "Check it on Facebook" link then opens
+    the profile instead of the exact comment or post (Priya Sharma).
+    A real post/comment link (comment id, /posts/, /reel/, ...) is
+    never a profile link; a non-Facebook link is left alone."""
+    u = (url or "").strip()
+    if not u or "facebook.com" not in u.lower():
+        return False
+    if has_comment_id(u):
+        return False
+    path = u.split("?")[0].split("#")[0]
+    if any(rx.search(path) for rx in _POST_PATH_RES):
+        return False
+    return True
+
+
 def comment_id_of(url: str) -> str:
     """The comment's own id inside a permalink (the reply id for a reply)."""
     m = re.search(r"[?&]reply_comment_id=(\d+)", url or "") or re.search(r"[?&]comment_id=(\d+)", url or "")
@@ -132,6 +159,19 @@ def backfill_agent(db) -> dict:
             done["matches"] += n
     for a in db.list_comment_actions():
         if has_comment_id(a.get("comment_url") or "") or a.get("source_type") == "post":
+            continue
+        # A profile URL stored as the comment target sends the owner
+        # to the profile, never the comment/post: drop it so the post
+        # link (or nothing) is used instead.
+        changed = False
+        if is_profile_url(a.get("comment_url") or ""):
+            db.upsert_comment_action(a["thread_id"], comment_url="")
+            changed = True
+        if is_profile_url(a.get("post_url") or ""):
+            db.upsert_comment_action(a["thread_id"], post_url="")
+            changed = True
+        if changed:
+            done["chats"] += 1
             continue
         url = find(db, a.get("profile_url") or "", a.get("profile_name") or "", a.get("post_url") or "", "", (a.get("their_text"),))
         if url:

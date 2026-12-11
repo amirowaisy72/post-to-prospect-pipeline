@@ -2535,7 +2535,14 @@ def _requeue_stuck_sends() -> int:
     fixed = 0
     for row in db.list_chat_threads():
         tid = row["id"]
-        if row.get("status") not in ("starting", "active", "failed"):
+        # Any non-terminal status: a stuck send is stuck whatever the
+        # thread's label says. The old list (starting/active/failed)
+        # skipped a thread whose status is "commenting" — e.g. the
+        # same client also has a comment action — so its first
+        # Messenger message sat at "Sending" forever (Nhlaka: friend
+        # sent, message "Sending" since 01:25). Only a finished chat
+        # (done/completed) is never re-sent.
+        if (row.get("status") or "") in ("done", "completed"):
             continue
         if not _serves_account(row.get("account_id") or ""):
             continue
@@ -2567,7 +2574,12 @@ def _requeue_stuck_sends() -> int:
                 continue
             chat.queue_done(tid)
         stage = chat.get_send_stage(msgs[-1].get("id") or "")
-        if stage and stage.get("stage") in ("queued", "opening browser", "checking session", "opening chat", "typing message", "verifying sent"):
+        # Only a stage that is really sending defers the rescue. A
+        # "queued" stage is just waiting — the start-queue loop
+        # refreshes it every few seconds while it waits (owner on the
+        # browser, new chats paused), so treating it as live left a
+        # stuck send skipped forever although nothing was sending.
+        if stage and stage.get("stage") in ("opening browser", "checking session", "opening chat", "typing message", "verifying sent"):
             # A live stage younger than the message is a send in
             # progress; a stage older than 5 minutes is stale too.
             try:
@@ -2598,6 +2610,36 @@ def _requeue_stuck_sends() -> int:
 
 _COMMENT_DELIVERED_STATES = ("posted", "followed-up", "replied", "they-messaged", "no-response")
 _STUCK_CONTACT_GRACE_SECONDS = 600
+# An approved comment still unsent after this long is stuck, not
+# "sending": the owner is told why, once per reason.
+_STUCK_COMMENT_SECONDS = 7200
+
+
+def _escalate_stuck_comment(thread_id: str, rec: dict, action: dict) -> None:
+    """An approved/queued/review comment that still has not posted
+    after hours is stuck, not "sending": say so once per reason
+    (with the real hold/post reason) instead of leaving the owner
+    staring at "Comment sending" forever. Never one event per pass.
+    The action's created_at is the enqueue time — a comment approved
+    long ago (Nhlaka) is old by it even when failed post attempts
+    keep refreshing updated_at."""
+    try:
+        created = datetime.fromisoformat((action.get("created_at") or "").replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - created).total_seconds()
+    except ValueError:
+        return
+    if age < _STUCK_COMMENT_SECONDS:
+        return
+    reason = (action.get("last_error") or "").strip() or f"still {action.get('state')}"
+    key = f"commentStuckNoticed:{thread_id}"
+    try:
+        if db.get_setting(key, "") == reason:
+            return
+        db.set_setting(key, reason)
+    except Exception:  # noqa: BLE001 - the event is a nicety, never a blocker
+        pass
+    db.add_chat_event(thread_id, "retry",
+                      f"Comment queued {int(age // 3600)}h ago and still not posted ({reason}) - the agent keeps trying")
 
 
 def _reconcile_outreach_contacts() -> dict:
@@ -2615,6 +2657,21 @@ def _reconcile_outreach_contacts() -> dict:
     import comment_flow
 
     summary = {"delivered": 0, "reset": 0}
+    # A chosen approach whose queued payload was lost (the old
+    # queue-marked-sent fault cleared it) can never execute: rebuild
+    # it from the record so the pump dispatches it again by itself
+    # (Abhijit: friend sent, strategy comment, nothing ever ran).
+    for rec in outreach_orchestrator.list_records():
+        if rec.get("contact_state") in ("started", "sent"):
+            continue
+        if rec.get("opt_out") or rec.get("stage") in outreach_orchestrator.TERMINAL_STAGES:
+            continue
+        if rec.get("pending_payload") or rec.get("strategy") not in outreach_orchestrator.STRATEGIES:
+            continue
+        if outreach_orchestrator.repair_lost_payload(rec["thread_id"]):
+            db.add_chat_event(rec["thread_id"], "retry",
+                              "Contact details were lost - restored, the approach will run again automatically")
+            summary["reset"] += 1
     queued = {r["thread_id"] for r in db.queue_list()}
     now = datetime.now(timezone.utc)
     for rec in outreach_orchestrator.list_records():
@@ -2641,6 +2698,7 @@ def _reconcile_outreach_contacts() -> dict:
         if strategy == "comment":
             action = db.get_comment_action(tid)
             if action and action.get("state") in ("approved", "queued", "review"):
+                _escalate_stuck_comment(tid, rec, action)
                 continue  # the comment loop owns this now (backoff/posting)
             if action and action.get("state") == "failed" \
                     and (action.get("last_error") or "").startswith(comment_flow.DECLINED):
@@ -3830,7 +3888,8 @@ async def chat_friend_recheck(request: Request):
     right now? Fixes a 'failed' that was really sent (Facebook
     shows Cancel request) and frees a still-unsent client for
     another try. Body: {threadId}."""
-    body = await request.json() if isinstance(body, dict) else {}
+    body = await request.json()
+    body = body if isinstance(body, dict) else {}
     thread_id = (body.get("threadId") or "").strip()
     row = db.get_chat_thread(thread_id) or {}
     profile = (row.get("profile_url") or body.get("profileUrl") or "").strip()
@@ -3839,6 +3898,19 @@ async def chat_friend_recheck(request: Request):
     acct = row.get("account_id") or (body.get("accountId") or "")
     account = _browser_account(acct)
     ctx = {"note": agent_log, "should_stop": lambda: False}
+    # A profile already known to show a Follow button instead of Add
+    # friend takes no requests, ever: answer at once from the recorded
+    # state instead of waiting on a busy browser and showing the owner
+    # a false "agent is busy" error for a question already answered.
+    # (A re-read could not change this — the friend loop never retries
+    # a Follow profile, and the approach already proceeds by comment /
+    # Messenger.) The outreach record is folded in too, so the
+    # approach stays unblocked.
+    if friend_request.status_of(thread_id) == "follow":
+        detail = "Follow button - no friend request to send, the agent approaches by comment or Messenger."
+        outreach_orchestrator.record_friend_result(thread_id, "follow", detail, acct)
+        _ensure_outreach_thread()
+        return {"state": "follow", "detail": detail}
     applied = {"done": False}
 
     def _check(page):

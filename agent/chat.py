@@ -1906,6 +1906,26 @@ def mark_unverified(thread_id, ctx) -> None:
     db.add_chat_event(thread_id, "info", "Sent (not verified yet) - it is checked again later and never sent twice")
 
 
+def _downgrade_unverified(t: dict) -> None:
+    """Every re-check failed to find the text in Messenger: the
+    message is not "sent", whatever the send reported. Downgrade the
+    latest sent agent message to "failed" so the stuck-send sweep
+    re-queues it with checkSent — the retry reads the thread first,
+    so nothing is ever typed twice — instead of standing as a false
+    "sent" forever."""
+    sent = [m for m in db.list_chat_messages(t["id"])
+            if m.get("role") == "agent" and m.get("delivery") == "sent"]
+    if sent:
+        last = sent[-1]
+        db.mark_message_delivery(last["id"], "failed")
+    db.set_chat_thread(
+        t["id"], unverified=0,
+        last_error="First message was never confirmed in Messenger - will be sent again (checked first, nothing sent twice)")
+    db.add_chat_event(
+        t["id"], "retry",
+        "First message was never confirmed in Messenger - trying again automatically (checked first, nothing sent twice)")
+
+
 def verify_unverified(worker, page, ctx, note=None, now=None) -> int:
     """Read-only: look again for messages that are Sent but not verified yet."""
     note = note or (lambda m: None)
@@ -1913,8 +1933,12 @@ def verify_unverified(worker, page, ctx, note=None, now=None) -> int:
     confirmed = 0
     for t in db.list_chat_threads():
         url = t.get("messenger_thread_url") or ""
-        if not t.get("unverified") or not url or (t.get("verify_tries") or 0) >= VERIFY_MAX_TRIES:
+        if not t.get("unverified") or not url:
             continue
+        if (t.get("verify_tries") or 0) >= VERIFY_MAX_TRIES:
+            _downgrade_unverified(t)
+            confirmed += 1
+            break  # one chat per pass keeps it gentle
         try:
             last = datetime.fromisoformat(t.get("verify_checked_at") or "")
             if now - last < timedelta(minutes=VERIFY_EVERY_MINUTES):

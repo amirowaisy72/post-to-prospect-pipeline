@@ -26,6 +26,9 @@ function box(parent, label, target) {
     if (MODE === 'dead') return;
     const text = b.textContent; b.textContent = '';
     if (MODE === 'pending') { document.getElementById('foot').textContent = 'Your comment is pending admin approval'; return; }
+    if (MODE === 'pending-shown') { const a = document.createElement('div'); a.setAttribute('role', 'article');
+      a.setAttribute('aria-label', target); a.textContent = 'My Name ' + text + ' Pending';
+      document.getElementById('list').appendChild(a); return; }
     if (MODE === 'vanish') return;
     const a = document.createElement('div'); a.setAttribute('role', 'article');
     a.setAttribute('aria-label', target); a.textContent = 'My Name ' + text;
@@ -85,9 +88,19 @@ def test_text_left_in_the_box_is_not_reported_as_posted(browser):
     assert not ok and "did not send" in detail
 
 
-def test_pending_admin_approval_is_said(browser):
+def test_pending_admin_approval_is_not_sent(browser):
+    # A comment Facebook holds for approval is NOT sent: the app must
+    # never show "Comment sent" while Facebook shows Pending (Atharv).
     ok, detail, _ = _run(browser, "pending", False)
-    assert ok and "admin" in detail
+    assert not ok and "pending" in detail
+
+
+def test_pending_comment_shown_with_pending_marker_is_not_sent(browser):
+    # The held comment IS visible to its author, with a Pending marker
+    # on its own article: visible text alone must not count as posted.
+    ok, detail, found = _run(browser, "pending-shown", False)
+    assert not ok and "pending" in detail
+    assert found["oursFound"] and found["oursPending"]
 
 
 def test_vanished_comment_is_not_resent(browser):
