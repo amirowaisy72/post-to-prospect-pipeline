@@ -132,7 +132,7 @@ interface StoreValue {
   startChats: (
     threadIds: string[],
     way: "messenger" | "comment" | "auto",
-    options?: { noApproval?: boolean },
+    options?: { noApproval?: boolean; autoSequence?: boolean },
   ) => Promise<{ queued: number; rejected: number; notJoined: number; noLink: number; preparing?: number; error?: string }>;
   /** Round 3: reach a Problem chat through a comment instead (the group must be Joined). */
   reachViaComment: (threadId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -759,7 +759,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               add(await value.startChats(refused, "messenger"));
             }
           }
-          if (messengerIds.length > 0) add(await value.startChats(messengerIds, "messenger"));
+          if (messengerIds.length > 0) add(await value.startChats(messengerIds, "messenger", { autoSequence: true }));
           return { ...total, ...(total.error ? { error: total.error } : {}) };
         }
         const out = svc.outreachSettings(s0.settings);
@@ -812,6 +812,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               endGoal: thread.endGoal ?? "",
               dailyCap: capOf(thread.accountId),
               newChatCap: out.newChatCap,
+              // The auto sequence decided AND sends: its comments
+              // never wait for approval (see the agent's start-batch).
+              autoSequence: options?.autoSequence ?? false,
             })),
           );
           const revert = (which: Set<string>) =>

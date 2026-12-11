@@ -713,6 +713,22 @@ export const assistCancel = (agentUrl: string) =>
 export const shotUrl = (agentUrl: string, name: string) =>
   `${agentUrl.replace(/\/+$/, "")}/chat/shot/${encodeURIComponent(name)}`;
 
+/** Recheck what Facebook shows for a friend request right now
+ * (no click): fixes a "failed" that was really sent, and frees a
+ * still-unsent client for another try. */
+export const friendRecheck = (agentUrl: string, threadId: string) =>
+  call<{ state: string; detail: string }>(agentUrl, "/chat/friend-recheck", jsonPost({ threadId }), 60000);
+
+/** Inbox "Follow up": the agent overviews all chats and queues
+ * one soft follow-up per due client. Returns per-chat results. */
+export const followUpSweep = (agentUrl: string, accountId?: string) =>
+  call<{
+    queued: number;
+    skipped: number;
+    done: { threadId: string; name: string; text: string }[];
+    skippedItems: { threadId: string; name: string; reason: string }[];
+  }>(agentUrl, "/chat/follow-up-sweep", jsonPost({ accountId: accountId ?? "" }), 120000);
+
 /** Exact comment links for leads / chats that only know the post link. */
 export const commentLinks = (agentUrl: string, items: import("./leadhunter-service").CommentLinkQuery[]) =>
   call<{ links: { key: string; commentUrl: string; commentId: string }[] }>(agentUrl, "/comment/links", jsonPost({ items }), 20000);

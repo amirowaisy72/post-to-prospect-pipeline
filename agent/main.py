@@ -286,6 +286,8 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/chat/draft/discard"),
     ("POST", "/chat/forget"),
     ("POST", "/chat/friend-request"),
+    ("POST", "/chat/friend-recheck"),
+    ("POST", "/chat/follow-up-sweep"),
     ("POST", "/chat/inbox-clients"),
     ("GET", "/chat/friend-settings"),
     ("POST", "/chat/friend-settings"),
@@ -341,6 +343,8 @@ def _forward_timeout(path: str) -> float:
                 "/members/scan") or path.endswith(
                     ("/join", "/check-status")):
         return 30.0
+    if path == "/chat/follow-up-sweep":
+        return 180.0  # one local-model draft per due chat adds up
     return 60.0
 
 
@@ -1065,7 +1069,10 @@ def _chat_watch_loop():
                 worker = FacebookWorker()
                 chat.watch_once(worker, page, note=agent_log)
 
-            BROWSER.run_with_page(account, False, _pass, priority=PRIORITY_CHAT)
+            # The watcher has its OWN browser tab (Messenger, auto-
+            # refreshed every pass) — it never shares the tab a chat
+            # send or a scrape is using.
+            BROWSER.run_on_watch_page(account, _pass, priority=PRIORITY_CHAT)
         except Exception as exc:  # noqa: BLE001 - pass failed, loop retries
             agent_log(f"chat watch pass failed: {exc}")
         for _ in range(chat.WATCH_POLL_SECONDS):
@@ -2169,7 +2176,11 @@ def _outreach_comment_enqueue(rec: dict) -> dict:
     # Chosen route is comment: a queued Messenger start for the same
     # person must never also go out (no conflicting contact).
     chat.drop_queued(tid)
-    res = comment_flow.enqueue([item], review=bool(pending.get("review", True)))
+    # Auto sequence: the agent decides AND sends — a comment it
+    # chose never waits for approval, whatever the review setting
+    # says. A manual "let them message first" keeps the review step.
+    review = False if pending.get("autoSequence") else bool(pending.get("review", True))
+    res = comment_flow.enqueue([item], review=review)
     if res.get("queued"):
         db.drop_unsent_agent_messages(tid)
         _ensure_comment_thread()
@@ -2452,6 +2463,58 @@ def _whatsapp_report_async(thread_id: str, force: bool = False,
     return True
 
 
+def _requeue_stuck_sends() -> int:
+    """A first message stuck at 'Sending to Messenger' with no
+    queue entry and no live send stage is dead, not busy: put it
+    back in the start queue (checkSent first, so nothing is ever
+    typed twice). Returns how many were re-queued."""
+    import re as _re
+
+    now = datetime.now(timezone.utc)
+    fixed = 0
+    for row in db.list_chat_threads():
+        tid = row["id"]
+        if row.get("status") not in ("starting", "active"):
+            continue
+        if not _serves_account(row.get("account_id") or ""):
+            continue
+        msgs = [m for m in db.list_chat_messages(tid)
+                if m.get("role") == "agent" and m.get("delivery") == "pending-messenger"]
+        if not msgs:
+            continue
+        newest = max(m.get("created_at") or "" for m in msgs)
+        try:
+            age = (now - datetime.fromisoformat(newest.replace("Z", "+00:00"))).total_seconds()
+        except ValueError:
+            continue
+        if age < 600:  # under 10 minutes: still a normal send
+            continue
+        if any(r["thread_id"] == tid for r in db.queue_list()):
+            continue
+        stage = chat.get_send_stage(msgs[-1].get("id") or "")
+        if stage and stage.get("stage") in ("queued", "opening browser", "checking session", "opening chat", "typing message", "verifying sent"):
+            # A live stage younger than the message is a send in
+            # progress; a stage older than 10 minutes is stale too.
+            try:
+                stage_age = (now - datetime.fromisoformat((stage.get("since") or "").replace("Z", "+00:00"))).total_seconds()
+            except ValueError:
+                stage_age = 0
+            if stage_age < 600:
+                continue
+        payload = _payload_for_thread(tid, {})
+        if not payload:
+            continue
+        payload["checkSent"] = True
+        payload["attempt"] = int(payload.get("attempt") or 0) + 1
+        db.set_chat_thread(tid, status="starting", last_error="", problem="")
+        db.add_chat_event(tid, "retry", "First message was stuck sending for over 10 minutes - queued again automatically (checked first, nothing sent twice)")
+        if chat.enqueue_starts([payload]):
+            fixed += 1
+    if fixed:
+        _ensure_start_queue_thread()
+    return fixed
+
+
 def _outreach_pump_once(generate=None) -> dict:
     """One integration pass: dispatch queued contacts whose friend
     step succeeded (AI strategy inside dispatch), keep the friend /
@@ -2459,6 +2522,10 @@ def _outreach_pump_once(generate=None) -> dict:
     summary = {"dispatched": 0, "waiting_friend": 0, "whatsapp": 0}
     if chat.stopped_by_owner():
         return summary
+    try:
+        summary["stuckRequeued"] = _requeue_stuck_sends()
+    except Exception as exc:  # noqa: BLE001 - a stuck sweep must never stop outreach
+        agent_log(f"stuck-send sweep failed: {exc}")
     if outreach_orchestrator.pending_friend_clients():
         _ensure_friend_thread()
         summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
@@ -2706,6 +2773,7 @@ async def chat_start_batch_endpoint(request: Request):
                 "postText": it.get("postText") or "",
                 "sourceJoined": it.get("sourceJoined", it.get("groupJoined")),
                 "review": it.get("review", body.get("review", True)),
+                "autoSequence": bool(it.get("autoSequence", body.get("autoSequence", False))),
                 "commentCap": it.get("commentCap", body.get("commentCap")),
             }
         )
@@ -3534,6 +3602,42 @@ async def chat_friend_request(request: Request):
     outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
     _ensure_outreach_thread()  # queued contact dispatches after friend success
     agent_log(f"friend request {name}: {state} - {detail}")
+    return {"state": state, "detail": detail}
+
+
+@app.post("/chat/friend-recheck")
+async def chat_friend_recheck(request: Request):
+    """Re-read a profile WITHOUT clicking: what does Facebook show
+    right now? Fixes a 'failed' that was really sent (Facebook
+    shows Cancel request) and frees a still-unsent client for
+    another try. Body: {threadId}."""
+    body = await request.json() if isinstance(body, dict) else {}
+    thread_id = (body.get("threadId") or "").strip()
+    row = db.get_chat_thread(thread_id) or {}
+    profile = (row.get("profile_url") or body.get("profileUrl") or "").strip()
+    if not thread_id or not profile:
+        return JSONResponse(status_code=404, content={"detail": "This chat has no Facebook profile link."})
+    acct = row.get("account_id") or (body.get("accountId") or "")
+    account = _browser_account(acct)
+    ctx = {"note": agent_log, "should_stop": lambda: False}
+
+    def _check(page):
+        return friend_request.recheck_status(FacebookWorker(), page, profile, ctx)
+
+    try:
+        state, detail = await asyncio.to_thread(BROWSER.run_with_page, account, False, _check, priority=PRIORITY_CHAT)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+    if state in ("sent", "friends"):
+        friend_request.record(thread_id, acct, state, detail)
+        outreach_orchestrator.record_friend_result(thread_id, state, detail, acct)
+        db.set_setting(f"friendAuto.tried:{thread_id}", "")
+        _ensure_outreach_thread()  # queued contact dispatches after friend success
+    elif state == "add":
+        db.set_setting(f"friendAuto.tried:{thread_id}", "")
+        db.set_setting(f"friendAuto.failedAt:{thread_id}", "")
+        db.add_chat_event(thread_id, "friend", "Rechecked: no friend request sent yet - will try again.")
+    agent_log(f"friend recheck {row.get('profile_name') or ''}: {state} - {detail}")
     return {"state": state, "detail": detail}
 
 
@@ -6382,6 +6486,54 @@ def _payload_for_thread(thread_id: str, body: dict) -> dict | None:
         "checkSent": True,  # never type it twice
         "attempt": 0,
     }
+
+
+@app.post("/chat/follow-up-sweep")
+async def chat_follow_up_sweep(request: Request):
+    """Inbox 'Follow up': overview every chat, queue one soft,
+    natural follow-up per due client (last word ours, silent 24h+,
+    none in the last 48h). The watcher sends them like replies.
+    Body: {accountId?} — empty means this process's own account."""
+    import followup_sweep
+
+    if chat.stopped_by_owner():
+        return _stopped_answer()
+    body = await request.json() if request.headers.get("content-length") else {}
+    body = body if isinstance(body, dict) else {}
+    account_id = (body.get("accountId") or "").strip()
+    if not account_id:
+        account_id = _agents.own_account_id() if _agents.is_sidecar() else (
+            _agents.hub_account_id() if _agents.multi_agent_active() else "")
+    result = await asyncio.to_thread(
+        followup_sweep.sweep, account_id or None, None, "", "", agent_log)
+    if result.get("queued"):
+        _ensure_watch_thread()
+        _ensure_drafter_thread()
+    # Working as all (no account given): every sidecar sweeps its
+    # own account too — its own browser, its own chats — and the
+    # results add up into one answer for the Inbox button.
+    if not (body.get("accountId") or "").strip() and _agents.multi_agent_active() and not _agents.is_sidecar():
+        import json as _json
+
+        for sidecar_id in _agents.sidecar_accounts():
+            port = _agents.port_for_account(sidecar_id)
+            if not port:
+                continue
+            status, raw, _ct = await asyncio.to_thread(
+                _forward_to_sidecar, port, "POST", "/chat/follow-up-sweep", "",
+                _json.dumps({"accountId": sidecar_id}).encode("utf-8"))
+            if status != 200:
+                agent_log(f"follow-up sweep for {sidecar_id}: agent not answering ({status})")
+                continue
+            try:
+                sub = _json.loads(raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001 - one bad sidecar must not lose the rest
+                continue
+            result["queued"] = int(result.get("queued") or 0) + int(sub.get("queued") or 0)
+            result["skipped"] = int(result.get("skipped") or 0) + int(sub.get("skipped") or 0)
+            result["done"] = list(result.get("done") or []) + list(sub.get("done") or [])
+            result["skippedItems"] = list(result.get("skippedItems") or []) + list(sub.get("skippedItems") or [])
+    return result
 
 
 @app.post("/chat/retry")

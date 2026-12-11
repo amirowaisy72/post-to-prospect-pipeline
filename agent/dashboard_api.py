@@ -185,6 +185,10 @@ def compute_stats(db, account_id: str = "") -> dict:
         # ONE definition for cards and funnel: a chat is "started" when a first
         # message was really sent (Messenger) or a comment was posted. Every
         # later stage counts DISTINCT people out of the started ones.
+        # EXCEPT the Inbox cards: a chat in the Inbox counts from the
+        # moment it lands there (Not started / stuck included) — the
+        # Dashboard showed 0 Inbox / 0 Active / 0 Replies for 4 real
+        # chats because none had a sent first message yet.
         started_sql = (
             "SELECT t.id FROM chat_threads t WHERE t.status != 'failed' AND (EXISTS ("
             "SELECT 1 FROM chat_messages m WHERE m.thread_id = t.id AND m.role = 'agent' AND m.delivery = 'sent') "
@@ -198,13 +202,28 @@ def compute_stats(db, account_id: str = "") -> dict:
             for r in conn.execute(
                 "SELECT DISTINCT m.thread_id " + join + "WHERE m.role = 'candidate' " + and_acc, t_args
             ).fetchall()
-        } & started
+        }
         completed_ids = {
             r[0]
             for r in conn.execute(
                 f"SELECT t.id FROM chat_threads t WHERE t.status = 'completed' {and_acc}", t_args
             ).fetchall()
-        } & started
+        }
+        # Inbox / Active count every chat thread (any status except
+        # done/completed for Active), not only started ones.
+        in_inbox = threads_total
+        if acc:
+            active_all = _one(
+                conn,
+                "SELECT COUNT(*) FROM chat_threads t WHERE t.account_id = ? "
+                "AND t.status NOT IN ('done','completed')",
+                (acc,),
+            )
+        else:
+            active_all = _one(
+                conn,
+                "SELECT COUNT(*) FROM chat_threads t WHERE t.status NOT IN ('done','completed')",
+            )
         chatting = len(started)
         replied = len(replied_ids)
         replies_received = _one(
@@ -262,9 +281,6 @@ def compute_stats(db, account_id: str = "") -> dict:
                 }
             )
 
-    active = len(
-        [1 for tid in started if (db.get_chat_thread(tid) or {}).get("status") not in ("done", "completed")]
-    )
     return {
         "sources": sources,
         "posts": posts,
@@ -272,8 +288,8 @@ def compute_stats(db, account_id: str = "") -> dict:
         "people": people,
         "analysed": analysed,
         "matches": matches,
-        "inInbox": chatting,  # same number as the funnel's "In Inbox" stage
-        "activeChats": active,
+        "inInbox": in_inbox,  # every chat in the Inbox, started or not
+        "activeChats": active_all,  # every chat not done/completed
         "chatting": chatting,
         "replied": replied,
         "repliesReceived": replies_received,

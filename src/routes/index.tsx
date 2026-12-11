@@ -73,7 +73,6 @@ function Dashboard() {
 
   // Leads live in the app: people you added (all) and those still waiting for a chat.
   const leadsAdded = state.leads.length;
-  const leadsOpen = useMemo(() => state.leads.filter((l) => isOpenLead(state, l)).length, [state]);
   const s = stats;
 
   const cards = [
@@ -81,7 +80,7 @@ function Dashboard() {
     { label: "Posts", value: s?.posts, icon: FileText, to: "/data-sourcing" },
     { label: "People analysed", value: s?.analysed, icon: BrainCircuit, to: "/analysis" },
     { label: "Matches found", value: s?.matches, icon: Sparkles, to: "/analysis" },
-    { label: "Leads", value: leadsOpen, icon: UserSearch, to: "/leads" },
+    { label: "Leads", value: leadsAdded, icon: UserSearch, to: "/leads" }, // total added — not only still-open ones, so the card never shows 0 once leads moved to the Inbox
     { label: "In Inbox", value: s?.inInbox, icon: InboxIcon, to: "/inbox" },
     { label: "Active chats", value: s?.activeChats, icon: MessagesSquare, to: "/inbox" },
     { label: "Replies received", value: s?.repliesReceived, icon: MessageSquare, to: "/inbox" },

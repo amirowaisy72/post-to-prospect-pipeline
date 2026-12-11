@@ -55,9 +55,12 @@ def test_chat_funnel_and_today_numbers():
     db.save_chat_message("m4", "t2", "candidate", "ok", "received")
     db.save_chat_message("m5", "t3", "agent", "hi", "pending-messenger")
     st = dashboard_api.compute_stats(db, "a")
-    # Round 2: ONE definition. "In Inbox" = chat STARTED (a really sent first
-    # message); the pending t3 does not count anywhere.
-    assert st["inInbox"] == 2 and st["chatting"] == 2 and st["completed"] == 1 and st["activeChats"] == 1
+    # 1.8.25: "In Inbox" and "Active chats" count EVERY chat in the
+    # Inbox (the Dashboard showed 0 for 4 real chats because none
+    # had a sent first message yet). The funnel's "chatting" stage
+    # still means a first message was really sent — pending t3
+    # counts in Inbox/Active but not in chatting/replied.
+    assert st["inInbox"] == 3 and st["chatting"] == 2 and st["completed"] == 1 and st["activeChats"] == 2
     assert st["replied"] == 2 and st["repliesReceived"] == 2
     assert st["completed"] <= st["replied"] <= st["chatting"] <= st["inInbox"]  # each stage a subset
     assert st["messagesSent"] == 2 and st["today"]["messagesSent"] == 2

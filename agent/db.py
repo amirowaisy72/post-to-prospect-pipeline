@@ -1371,6 +1371,24 @@ def defer_reply(thread_id, retry_after):
         )
 
 
+def queue_ready_followup(thread_id, draft, last_text=""):
+    """Queue a follow-up as a READY draft (the watcher sends it
+    like any reply). False when a reply is already waiting for
+    this chat — the follow-up must never jump that queue."""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT state FROM chat_reply_queue WHERE thread_id=?", (thread_id,)
+        ).fetchone()
+        if row is not None:
+            return False
+        conn.execute(
+            "INSERT INTO chat_reply_queue (thread_id, state, waiting_since, "
+            "batch, last_text, owner_note, draft) VALUES (?, 'ready', ?, '[]', ?, ?, ?)",
+            (thread_id, _ts(), last_text or "", "follow-up", draft or ""),
+        )
+        return True
+
+
 def list_ready_replies():
     """Drafts ready to send, longest-waiting first."""
     with _connect() as conn:
