@@ -275,10 +275,12 @@ async def _wrong_agent_handler(_request: Request, exc: _WrongAgentError):
 # /dashboard/*, /sources reads, /audit/*, /sheet/*, /telegram/*,
 # /ai/*) are never forwarded — they are simply not in the list.
 _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
-    ("POST", "/chat/start"),
+    # /chat/start, /chat/threads, /chat/limits are answered by the
+    # hub from the shared DB (enqueue + wake the owning sidecar):
+    # forwarding them 502d at startup and timed out manual sends
+    # while the header showed idle (12 Dec).
     ("POST", "/chat/start-batch"),
     ("POST", "/chat/watch"),
-    ("GET", "/chat/threads"),
     ("GET", "/chat/messages"),
     ("POST", "/chat/first-message"),
     ("POST", "/chat/instructions"),
@@ -295,7 +297,6 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/chat/follow-up-sweep"),
     ("GET", "/chat/friend-settings"),
     ("POST", "/chat/friend-settings"),
-    ("GET", "/chat/limits"),
     ("POST", "/comment/start-batch"),
     ("POST", "/comment/approve"),
     ("POST", "/comment/reject"),
@@ -1241,9 +1242,13 @@ def _start_queue_loop():
         if chat.thread_forgotten(thread_id) or chat.cancelled(thread_id):
             continue
         account_id = payload.get("accountId") or ""
-        cap = int(payload.get("dailyCap") or 0)
+        cap = int(payload.get("dailyCap") or 0) or 45
         if chat.count_sent_today(account_id) >= cap:
-            chat.fail_start(payload, f"daily limit reached ({cap} messages today) - not sent")
+            # Defer, never fail: the send goes tomorrow by itself.
+            chat.set_send_stage(message_id, "queued",
+                                f"daily limit reached ({cap} today) - sends tomorrow")
+            chat.schedule_retry(dict(payload, checkSent=True),
+                                chat.seconds_until_utc_midnight())
             continue
         # A human-only problem (PIN / login / checkpoint) waits; it resolves itself.
         # But it waits for ONE chat only: the old loop blocked the
@@ -2830,6 +2835,26 @@ def _reconcile_outreach_contacts() -> dict:
                 # delivered on an unverified row and never retried.
                 sent = sent[:-1]
             delivered = bool(sent)
+        # Jenix (12 Dec): comment first (Facebook Pending, app said
+        # sent), then friend request ACCEPTED. Messenger approach
+        # must start immediately on acceptance - a posted/pending
+        # comment is not the end of outreach once they are friends.
+        if strategy == "comment" and _serves_account(rec.get("account_id") or ""):
+            friend = rec.get("friend_status") or friend_request.status_of(tid)
+            action = db.get_comment_action(tid)
+            replied = bool(action and action.get("state") in (
+                "replied", "they-messaged"))
+            sent_msg = any(m.get("role") == "agent"
+                           and m.get("delivery") == "sent"
+                           for m in db.list_chat_messages(tid))
+            if friend == "friends" and not replied and not sent_msg:
+                outreach_orchestrator.switch_to_messenger_on_acceptance(tid)
+                db.add_chat_event(
+                    tid, "info",
+                    "Friend request accepted - Messenger approach starts now "
+                    "(comment was first)")
+                summary["reset"] += 1
+                continue
         if delivered:
             outreach_orchestrator.mark_contact_delivered(tid)
             summary["delivered"] += 1
@@ -2892,6 +2917,16 @@ def _outreach_pump_once(generate=None) -> dict:
     # a dead thread can never leave queued sends sitting forever.
     _ensure_start_queue_thread()
     try:
+        # Adopt disk-queue rows the hub enqueued for this account
+        # (manual sends while this sidecar was starting/down).
+        own = (_agents.own_account_id() if _agents.is_sidecar()
+               else _agents.hub_account_id() if _agents.multi_agent_active()
+               else None)
+        if chat.restore_queue(own):
+            _ensure_start_queue_thread()
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"queue adoption failed: {exc}")
+    try:
         summary["reconciled"] = _reconcile_outreach_contacts()
     except Exception as exc:  # noqa: BLE001 - reconciliation must never stop outreach
         agent_log(f"outreach reconcile failed: {exc}")
@@ -2921,26 +2956,32 @@ def _outreach_pump_once(generate=None) -> dict:
     for rec in outreach_orchestrator.pending_dispatch_clients():
         if not _serves_account(rec.get("account_id") or ""):
             continue  # owning sidecar/hub dispatches its own clients
-        nxt = rec.get("next_attempt_at") or ""
-        if nxt:
-            try:
-                if datetime.fromisoformat(nxt) > now:
-                    continue
-            except ValueError:
-                pass
-        pending = rec.get("pending_payload") or {}
-        cap = _int(pending.get("dailyCap"))
-        remaining = (cap - chat.count_sent_today(rec.get("account_id") or "")) if cap > 0 else None
-        step = outreach_orchestrator.dispatch(
-            rec["thread_id"],
-            comment_enqueue=_outreach_comment_enqueue,
-            messenger_start=_outreach_messenger_start,
-            generate=generate,
-            model=str(pending.get("model") or ""),
-            ollama_url=str(pending.get("ollamaUrl") or ""),
-            messenger_cap_remaining=remaining)
-        if step.get("action") in outreach_orchestrator.STRATEGIES:
-            summary["dispatched"] += 1
+        try:
+            nxt = rec.get("next_attempt_at") or ""
+            if nxt:
+                try:
+                    when = datetime.fromisoformat(nxt)
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    if when > now:
+                        continue
+                except ValueError:
+                    pass
+            pending = rec.get("pending_payload") or {}
+            cap = _int(pending.get("dailyCap"))
+            remaining = (cap - chat.count_sent_today(rec.get("account_id") or "")) if cap > 0 else None
+            step = outreach_orchestrator.dispatch(
+                rec["thread_id"],
+                comment_enqueue=_outreach_comment_enqueue,
+                messenger_start=_outreach_messenger_start,
+                generate=generate,
+                model=str(pending.get("model") or ""),
+                ollama_url=str(pending.get("ollamaUrl") or ""),
+                messenger_cap_remaining=remaining)
+            if step.get("action") in outreach_orchestrator.STRATEGIES:
+                summary["dispatched"] += 1
+        except Exception as exc:  # noqa: BLE001 - one poison client
+            agent_log(f"outreach dispatch failed for {rec.get('thread_id')}: {exc}")
     for row in db.list_chat_threads():
         if not _serves_account(row.get("account_id") or ""):
             continue  # capture from the owning account's browser only
@@ -2981,6 +3022,51 @@ def _ensure_outreach_thread() -> None:
         _outreach_thread = threading.Thread(
             target=_loop, name="outreach-pump", daemon=True)
         _outreach_thread.start()
+
+
+def _manual_owner_start(payload: dict) -> tuple[int, dict]:
+    """Owner pressed Send in Inbox. This is an explicit instruction,
+    not a new hunted first contact: it overrides a stuck 'started'
+    contact, a comment strategy and wait-for-acceptance, enqueues
+    with checkSent (never typed twice), and answers queued fast.
+    Terminal/opt-out/duplicate records still refuse."""
+    tid = payload["threadId"]
+    rec = outreach_orchestrator.status(tid) or {}
+    if rec.get("stage") == "duplicate":
+        return 202, {"threadId": tid, "status": "duplicate-review",
+                     "duplicateReview": outreach_orchestrator.duplicate_review(tid)}
+    if rec.get("opt_out") or rec.get("stage") in (
+            "blocked", "unavailable", "opted_out", "reported"):
+        return 409, {"detail": f"no contact: {rec.get('stage') or 'opted_out'}",
+                     "threadId": tid, "status": rec.get("stage") or "opted_out"}
+    text = (payload.get("firstMessage") or "").strip().lower()
+    for m in db.list_chat_messages(tid):
+        if (m.get("role") == "agent" and m.get("delivery") == "sent"
+                and (m.get("text") or "").strip().lower() == text):
+            return 202, {"threadId": tid, "status": "already-sent",
+                         "canonicalMessageId": m.get("id") or ""}
+    payload = dict(payload, checkSent=True, origin="hand",
+                   panelText=payload.get("firstMessage") or "")
+    if rec:
+        outreach_orchestrator.mark_manual_messenger(tid, payload)
+    action = db.get_comment_action(tid)
+    if action and action.get("state") in ("queued", "review", "approved"):
+        db.upsert_comment_action(
+            tid, state="failed",
+            last_error="Owner chose Messenger in Inbox instead")
+    queued = chat.enqueue_starts([payload])
+    if _serves_account(payload.get("accountId") or ""):
+        _ensure_start_queue_thread()
+    else:
+        # Hub accepted it into the shared DB queue; the owning
+        # sidecar adopts it on its pump (or is woken now).
+        try:
+            _agents.ensure_sidecar_background(payload.get("accountId") or "")
+        except Exception:
+            pass
+    return 202, {"threadId": tid, "status": "queued",
+                 "canonicalMessageId": payload.get("messageId") or "",
+                 "queued": queued}
 
 
 @app.post("/chat/start")
@@ -3048,6 +3134,9 @@ async def chat_start_endpoint(request: Request):
         send_gate.set_origin(db, payload["messageId"], payload["origin"], payload.get("promptVersion") or "",
                              payload["sourceText"])
     chat._CANCELLED.discard(thread_id)
+    if body.get("manualOwnerSend"):
+        status, content = await asyncio.to_thread(_manual_owner_start, payload)
+        return JSONResponse(status_code=status, content=content)
     if not _legacy_active_chat(thread_id):
         # Hunted client: register cross-account, friend request
         # first, AI chooses comment vs Messenger, intended payload
@@ -3070,10 +3159,28 @@ async def chat_start_endpoint(request: Request):
             return JSONResponse(status_code=409, content={
                 "detail": "contact already started for this client",
                 "threadId": thread_id, "status": "already-started"})
+        if not _serves_account(payload.get("accountId") or ""):
+            try:
+                await asyncio.to_thread(
+                    _agents.ensure_sidecar_background,
+                    payload.get("accountId") or "")
+            except Exception:
+                pass
         return JSONResponse(status_code=202, content={
             "threadId": thread_id, "status": "queued",
             "stage": rec.get("stage") or "friend_pending",
             "strategy": rec.get("strategy") or None})
+    if not _serves_account(payload.get("accountId") or ""):
+        chat.enqueue_starts([dict(payload, checkSent=True)])
+        try:
+            await asyncio.to_thread(
+                _agents.ensure_sidecar_background,
+                payload.get("accountId") or "")
+        except Exception:
+            pass
+        return JSONResponse(status_code=202, content={
+            "threadId": thread_id, "status": "queued",
+            "detail": "Queued for that account's agent - it sends by itself."})
     with _lock:
         _clear_stale_chat_start_busy()
         if _chat_start_busy_live():
@@ -4172,7 +4279,7 @@ async def chat_friend_recheck(request: Request):
     return {"state": state, "detail": detail}
 
 
-def _hold_code(row: dict, action: dict | None) -> str:
+def _hold_code(row: dict, action: dict | None, rec: dict | None = None) -> str:
     """Machine-readable hold reason for the Inbox badge (UI truth):
     gate|cap|review|route-comment|wait-acceptance|pending-approval|
     verifying|queued|'' — 'sending' is never a hold."""
@@ -4195,11 +4302,21 @@ def _hold_code(row: dict, action: dict | None) -> str:
             return "route-comment"
     if row.get("unverified"):
         return "verifying"
+    if rec:
+        friend = rec.get("friend_status") or ""
+        if friend in ("sent", "pending", "already") and not rec.get("strategy"):
+            return "wait-acceptance"
+        if rec.get("strategy") == "comment" and rec.get("contact_state") not in ("started", "sent"):
+            return "route-comment"
+        if rec.get("last_contact_error"):
+            return "queued"
+        if rec.get("contact_state") in ("started", "sent"):
+            return "queued"
     return ""
 
 
 @app.get("/chat/threads")
-def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
+def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60, accountId: str = ""):
     """Live chat state for the app to poll: every thread with its
     messages (delivery per message id, so the app can match the
     first message it composed) and whether the watcher runs.
@@ -4212,6 +4329,8 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
     audits = {a["personKey"]: a for a in audit.listing(db)}
     actions = {a["thread_id"]: a for a in db.list_comment_actions()}
     for row in db.list_chat_threads():
+        if accountId and (row.get("account_id") or "") != accountId:
+            continue
         messages = db.list_chat_messages(row["id"])
         events = db.list_chat_events(row["id"])
         resolved = db.resolved_event_ids(row, events, messages)
@@ -4220,7 +4339,14 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
         waiting = replies.get(row["id"]) or {}
         if recent > 0:
             keep = max(1, openLimit) if row["id"] == open else recent
-            messages = messages[-keep:]
+            kept = messages[-keep:]
+            kept_ids = {m["id"] for m in kept}
+            # A pending first message outside the newest page must
+            # still report its stage/hold, never freeze at Sending.
+            kept = [m for m in messages
+                    if m["id"] in kept_ids
+                    or m.get("delivery") in ("pending-messenger", "failed")]
+            messages = kept
         out.append(
             {
                 "threadId": row["id"],
@@ -4261,14 +4387,24 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 ),
                 "outcome": row.get("outcome") or "",
                 "hold": row.get("hold_reason") or "",
-                "holdReason": row.get("hold_reason") or "",
-                "holdCode": _hold_code(row, actions.get(row["id"])),
-                "route": "comment" if actions.get(row["id"]) else (row.get("channel") or "messenger"),
+                "holdReason": row.get("hold_reason") or (
+                    (outreach_orchestrator.status(row["id"]) or {}).get("last_contact_error") or ""),
+                "holdCode": _hold_code(row, actions.get(row["id"]),
+                                       outreach_orchestrator.status(row["id"])),
+                "route": ((outreach_orchestrator.status(row["id"]) or {}).get("strategy")
+                          or ("comment" if actions.get(row["id"]) else (row.get("channel") or "messenger"))),
+                "strategy": (outreach_orchestrator.status(row["id"]) or {}).get("strategy") or "",
+                "contactState": (outreach_orchestrator.status(row["id"]) or {}).get("contact_state") or "",
+                "lastContactError": (outreach_orchestrator.status(row["id"]) or {}).get("last_contact_error") or "",
+                "nextAttemptAt": (outreach_orchestrator.status(row["id"]) or {}).get("next_attempt_at") or "",
                 "audit": {"reason": flag["reason"]} if flag else None,
                 "messages": [_message_view(m) for m in messages],
             }
         )
-    return {"threads": out, "watching": chat.is_watching(), "stopped": chat.stopped_by_owner()}
+    watching = chat.is_watching()
+    if accountId and not watching and not chat.stopped_by_owner():
+        watching = bool(db.get_setting(f"chatWatch:{accountId}", ""))
+    return {"threads": out, "watching": watching, "stopped": chat.stopped_by_owner()}
 
 
 @app.post("/chat/stop")
@@ -6525,6 +6661,13 @@ def _resume_after_help() -> str:
     payload = help_requests.resolve()
     if not payload:
         return "OK — the agent will continue on the next check."
+    if not _serves_account(payload.get("accountId") or ""):
+        chat.enqueue_starts([dict(payload, checkSent=True)])
+        try:
+            _agents.ensure_sidecar_background(payload.get("accountId") or "")
+        except Exception:
+            pass
+        return "Thank you — that account's agent will send it by itself."
     with _lock:
         _clear_stale_chat_start_busy()
         if _chat_start_busy_live():
@@ -6612,11 +6755,15 @@ async def agent_help_check_endpoint():
 def chat_limits_endpoint(accountId: str = ""):
     """Banner data: is NEW-chat sending paused (Facebook limit / own cap)?"""
     info = selfheal.pause_info()
+    queued_rows = [r for r in db.queue_list()
+                   if not accountId
+                   or (r.get("payload") or {}).get("accountId") == accountId]
     return {
         "paused": info["paused"],
         "until": info["until"],
         "reason": info["reason"],
-        "queued": chat.start_queue_size(),
+        "queued": max(chat.start_queue_size() if not accountId else 0,
+                      len(queued_rows)),
         "newChatsToday": chat.new_chats_today(accountId),
         "commentsToday": db.count_comments_on(accountId, datetime.now(timezone.utc).date().isoformat()),
     }

@@ -872,7 +872,7 @@ function InboxPage() {
     // of the identical "Sending to Messenger…" every hold wore.
     if (selected && m.role === "agent" && m.delivery === "pending-messenger" && !m.sendStage) {
       const hold = holdBadgeFor({ ...holdInputOf(selected), lastMessage: { delivery: m.delivery, sendStage: m.sendStage ?? null, sendStageDetail: m.sendStageDetail ?? null } });
-      if (hold && hold.reason !== "queued") return hold.title ? `${t(hold.label)} — ${tAgent(hold.title)}` : t(hold.label);
+      if (hold) return hold.title ? `${t(hold.label)} — ${tAgent(hold.title)}` : t(hold.label);
       if (m.sendStageDetail) return `${t("Messenger: queued")} — ${tAgent(m.sendStageDetail)}`;
     }
     return t(sendStatusCaption(m, nowMs));

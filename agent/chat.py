@@ -857,16 +857,35 @@ def enqueue_starts(payloads: list[dict]) -> int:
         with _START_LOCK:
             existing = next((p for p in _START_QUEUE
                              if p.get("threadId") == thread_id), None)
+            if existing is None:
+                existing = next((p for _d, p in _RETRY
+                                 if p.get("threadId") == thread_id), None)
             if existing is not None:
                 # Dedupe keeps the queue slot but must not keep a
                 # STALE payload: refresh text/flags in place so the
-                # send that runs is the newest intended one.
+                # send that runs is the newest intended one. The
+                # pending message + stage are refreshed too, so a
+                # manual re-send never leaves a dead draft beside a
+                # live queue entry (Nhlaka, 12 Dec).
                 existing.update({k: v for k, v in payload.items()
                                  if v not in (None, "")})
                 try:
                     db.queue_put(thread_id, existing, time.time())
                 except Exception:
                     pass
+                _CANCELLED.discard(thread_id)
+                try:
+                    db.set_chat_thread(thread_id, hold_reason="")
+                    if message_id:
+                        db.save_chat_message(
+                            message_id, thread_id, "agent",
+                            payload.get("firstMessage") or "",
+                            "pending-messenger")
+                        set_send_stage(message_id, "queued",
+                                       "queued - will send by itself")
+                except Exception:
+                    pass
+                n += 1
                 continue
             _START_QUEUE.append(payload)
         try:
@@ -971,9 +990,18 @@ def restore_queue(account_id: str | None = None) -> int:
             if owner != account_id:
                 continue
         t = db.get_chat_thread(thread_id)
-        if thread_forgotten(thread_id) or (t and t.get("status") in ("active", "done", "completed")):
+        pending = [m for m in db.list_chat_messages(thread_id)
+                   if m.get("role") == "agent"
+                   and m.get("delivery") in ("pending-messenger", "failed")]
+        if thread_forgotten(thread_id) or (
+                t and t.get("status") in ("done", "completed")
+                and not pending):
             queue_done(thread_id)
             continue
+        # "active" is only the frontend's optimistic label: it does
+        # NOT prove the first message landed. Deleting the queue
+        # row for an active thread with a pending message orphaned
+        # Nhlaka's send at "Sending" forever (12 Dec).
         with _START_LOCK:
             if any(p.get("threadId") == thread_id for p in _START_QUEUE) or any(
                 p.get("threadId") == thread_id for _, p in _RETRY
@@ -1087,11 +1115,26 @@ def set_send_stage(message_id: str, stage: str, detail: str = "") -> None:
     with _SEND_STAGE_LOCK:
         current = _SEND_STAGE.get(message_id)
         if current and current.get("stage") == stage:
-            return
-        _SEND_STAGE[message_id] = {"stage": stage, "since": now, "detail": detail or ""}
-        _SEND_STAGE_HISTORY.setdefault(message_id, []).append(
-            {"stage": stage, "since": now, "detail": detail or ""}
-        )
+            if detail and detail != current.get("detail"):
+                # Same stage, new reason (cap/pause/help): the
+                # detail IS the status the owner reads.
+                current["detail"] = detail
+            else:
+                return
+            row = dict(current)
+        else:
+            _SEND_STAGE[message_id] = {"stage": stage, "since": now, "detail": detail or ""}
+            _SEND_STAGE_HISTORY.setdefault(message_id, []).append(
+                {"stage": stage, "since": now, "detail": detail or ""}
+            )
+            row = dict(_SEND_STAGE[message_id])
+    try:
+        # Persisted: the hub answers /chat/threads from the shared
+        # DB for sidecar accounts, and an in-memory-only stage read
+        # as null there, erasing the real stage every poll.
+        db.set_setting(f"sendStage:{message_id}", json.dumps(row))
+    except Exception:
+        pass
     short = message_id[-8:] if len(message_id) > 8 else message_id
     suffix = f" — {detail}" if detail else ""
     print(f"[leadhunter] send {short}: {stage}{suffix}", flush=True)
@@ -1101,7 +1144,13 @@ def get_send_stage(message_id: str) -> dict | None:
     """Current stage for a message id, or None when never started."""
     with _SEND_STAGE_LOCK:
         row = _SEND_STAGE.get(message_id or "")
-        return dict(row) if row else None
+        if row:
+            return dict(row)
+    try:
+        raw = json.loads(db.get_setting(f"sendStage:{message_id}", "") or "null")
+    except Exception:
+        raw = None
+    return raw if isinstance(raw, dict) and raw.get("stage") else None
 
 
 def get_send_stage_history(message_id: str) -> list:
@@ -1117,6 +1166,10 @@ def clear_send_stage(message_id: str) -> None:
     with _SEND_STAGE_LOCK:
         _SEND_STAGE.pop(message_id, None)
         _SEND_STAGE_HISTORY.pop(message_id, None)
+    try:
+        db.set_setting(f"sendStage:{message_id}", "")
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------------

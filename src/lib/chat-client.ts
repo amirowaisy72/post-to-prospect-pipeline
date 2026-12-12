@@ -54,6 +54,8 @@ export interface ChatStartInput {
   review?: boolean;
   commentCap?: number;
   writeModel?: string;
+  /** Owner pressed Send in Inbox: overrides stuck/started/comment/wait. */
+  manualOwnerSend?: boolean;
 }
 
 export interface ChatWatchThread {

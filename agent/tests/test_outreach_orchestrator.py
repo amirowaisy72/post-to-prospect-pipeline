@@ -90,7 +90,7 @@ def test_blocked_friend_result_pauses_and_unavailable_does_not(tmp_path, monkeyp
                         lambda *a: ("blocked", "Facebook blocked the request."))
     row = friend_auto.next_to_send()
     assert friend_auto.send_one(None, None, row) == "blocked"
-    assert friend_auto.paused() and oo.status("t1")["stage"] == "blocked"
+    assert friend_auto.paused(account_id="acc-a") and not friend_auto.paused() and oo.status("t1")["stage"] == "blocked"
     assert oo.plan("t1")["action"] == "skip"
 
 

@@ -118,8 +118,9 @@ describe("Inbox first-message retry", () => {
     const retry = await screen.findByRole("button", { name: /Send to Messenger now/ });
 
     fireEvent.click(retry);
-    // The hand-off marks the message Sending… while the agent works.
-    expect(await screen.findByText(/Sending to Messenger…/)).toBeInTheDocument();
+    // The hand-off queues it with the agent: caption names the
+    // queued hold, never a bare "Sending" with no stage (12 Dec).
+    expect((await screen.findAllByText(/Messenger: queued/)).length).toBeGreaterThan(0);
 
     // The agent got the same first message (same thread + message id).
     await waitFor(() => {

@@ -262,6 +262,13 @@ export interface LiveInfo {
   unverified: boolean;
   events: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean }[];
   comment: LiveChatThread["comment"] | null;
+  holdCode?: string;
+  holdReason?: string;
+  route?: string;
+  strategy?: string;
+  contactState?: string;
+  lastContactError?: string;
+  nextAttemptAt?: string;
   /** A reply waiting for your approval (null = none). */
   review?: LiveChatThread["review"];
 }
@@ -569,6 +576,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       thread: ChatThread,
       messageId: string,
       stateOverride?: AppState,
+      manual = false,
+      attempt = 0,
     ): Promise<boolean> => {
       const s = stateOverride ?? stateRef.current;
       const account = s.accounts.find((a) => a.id === thread.accountId);
@@ -596,10 +605,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         ...(thread.topic ? { topic: thread.topic } : {}),
         ...(thread.endGoal ? { endGoal: thread.endGoal } : {}),
         dailyCap: svc.dailyChatLimit(account, nowIso()),
+        ...(manual ? { manualOwnerSend: true } : {}),
       });
       if (!r.ok) {
+        // Manual send + transport ambiguity (busy/timeout/502):
+        // the hub may already have queued it durably. Keep it
+        // pending and retry with the SAME id — never a dead
+        // in-app draft, never an "agent busy" failure toast.
+        if (manual && /agent is busy|did not answer|took too long|agent error 5/i.test(r.error)) {
+          if (attempt === 0) toast(tr("Queued — the agent will send it by itself."));
+          if (attempt < 5) {
+            window.setTimeout(() => void deliver(thread, messageId, undefined, true, attempt + 1), 15000);
+          }
+          return true;
+        }
         toast.error(tr("Messenger send failed: {error}", { error: r.error }));
         return false;
+      }
+      if (r.value.status === "already-sent") {
+        const done = svc.markMessageDelivery(stateRef.current, messageId, "sent");
+        if (done.ok) setState(done.value);
+        return true;
       }
       if (r.value.status === "duplicate-review" && r.value.duplicateReview) {
         // Duplicate review, not a rejection: the message stays
@@ -1173,6 +1199,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const thread = s.threads.find((t) => t.id === threadId);
         const clean = text.trim();
         if (!thread || !clean) return false;
+        const norm = (x: string) => x.trim().replace(/\s+/g, " ").toLowerCase();
+        const existing = svc.messagesForThread(s, threadId).find(
+          (m) => m.role === "agent" && norm(m.text) === norm(clean)
+            && ["pending-messenger", "failed", "in-app"].includes(m.delivery ?? ""),
+        );
+        if (existing) {
+          const marked = svc.markMessageDelivery(s, existing.id, "pending-messenger");
+          const shown = marked.ok ? marked.value : s;
+          setState(shown);
+          await deliver(thread, existing.id, shown, true);
+          return true;
+        }
         const messageId = newId("msg");
         const r = svc.addChatMessage(s, {
           threadId,
@@ -1193,7 +1231,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         // Hand it to the agent for live delivery; a failed hand-off
         // leaves it as a draft with a retry. Pass the fresh state -
         // stateRef.current does not contain the message yet.
-        const handedOver = await deliver(thread, messageId, shown);
+        const handedOver = await deliver(thread, messageId, shown, true);
         if (!handedOver) {
           setState((prev) => ({
             ...prev,
@@ -1301,6 +1339,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               friend: t.friend ?? "",
               friendStatus: t.friendStatus ?? "",
               friendDetail: t.friendDetail ?? "",
+              holdCode: t.holdCode ?? "",
+              holdReason: t.holdReason ?? t.hold ?? "",
+              route: t.route ?? "",
+              strategy: t.strategy ?? "",
+              contactState: t.contactState ?? "",
+              lastContactError: t.lastContactError ?? "",
+              nextAttemptAt: t.nextAttemptAt ?? "",
             };
           }
           setReplyQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q));
