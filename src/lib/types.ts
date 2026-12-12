@@ -224,7 +224,7 @@ export interface Activity {
 /* ---------------- Inbox (DM chats with shortlisted candidates) ---------------- */
 
 /** Which kind of Facebook activity the person was shortlisted from. */
-export type InboxSourceType = "comment" | "post" | "reaction" | "member" | "reply";
+export type InboxSourceType = "comment" | "post" | "reaction" | "member" | "reply" | "inbound";
 
 /** active = the agent chats; done = you closed it; completed = the end
  * goal was reached (the AI never writes to it again). */

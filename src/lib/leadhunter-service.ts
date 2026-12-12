@@ -2063,6 +2063,13 @@ export interface LiveChatThread {
   lastContactError?: string;
   nextAttemptAt?: string;
   accountId?: string;
+  profileName?: string;
+  profileUrl?: string;
+  sourceType?: string;
+  sourceText?: string;
+  topic?: string;
+  endGoal?: string;
+  createdAt?: string;
   lastError?: string | null;
   /** Friend request sent from this chat: '' | 'sent' | 'friends'. */
   friend?: string;
@@ -2173,6 +2180,32 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
   if (gone.size > 0 && state.chatMessages.some((m) => gone.has(m.id)))
     state = { ...state, chatMessages: state.chatMessages.filter((m) => !gone.has(m.id)) };
   if (state.chatMessages.some((m) => m.role === "candidate" && JUNK.test(m.text.trim()))) state = { ...state, chatMessages: state.chatMessages.filter((m) => !(m.role === "candidate" && JUNK.test(m.text.trim()))) };
+  // New inbound client adopted by the agent (they messaged first):
+  // create the Inbox chat here so it is visible and handled like any
+  // other client. Only agent-adopted inbound rows are created this
+  // way - a deleted hunted chat is never resurrected.
+  for (const thread of live) {
+    if (thread.sourceType !== "inbound") continue;
+    if (state.threads.some((t) => t.id === thread.threadId)) continue;
+    state = {
+      ...state,
+      threads: [...state.threads, {
+        id: thread.threadId,
+        accountId: thread.accountId ?? "",
+        profileUrl: thread.profileUrl ?? "",
+        profileName: thread.profileName ?? "New client",
+        sourceType: "inbound" as const,
+        sourceText: thread.sourceText ?? "",
+        sourceUrl: thread.messengerThreadUrl ?? "",
+        shortlistNote: "Messaged first after viewing the profile",
+        topic: thread.topic ?? "",
+        endGoal: thread.endGoal ?? "",
+        status: "active" as const,
+        channel: "messenger" as const,
+        createdAt: thread.createdAt || new Date().toISOString(),
+      }],
+    };
+  }
   const byId = new Map(state.chatMessages.map((m) => [m.id, m]));
   let changed = false;
   const next = new Map<string, ChatMessage>();

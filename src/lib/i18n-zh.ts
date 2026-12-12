@@ -220,6 +220,7 @@ export const ZH: Record<string, string> = {
   "From": "来自",
   "From a comment": "来自一条评论",
   "From a post": "来自一篇帖子",
+  "Messaged first": "主动发来消息",
   "Full match from age": "完全匹配的起始年龄",
   "Funnel": "转化漏斗",
   "Gemini": "Gemini",

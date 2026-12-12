@@ -1226,9 +1226,11 @@ function InboxPage() {
                                     : t("Waiting for the AI to write a reply")
                                 : last
                                   ? `${last.role === "agent" ? `${t("You")}: ` : ""}${last.text}`
-                                  : th.sourceType === "comment"
-                                    ? t("From a comment")
-                                    : t("From a post")}
+                                  : th.sourceType === "inbound"
+                                    ? t("Messaged first")
+                                    : th.sourceType === "comment"
+                                      ? t("From a comment")
+                                      : t("From a post")}
                             </span>
                             {unread > 0 && (
                               <span className="grid min-w-5 shrink-0 place-items-center rounded-full bg-primary px-1.5 text-[11px] font-bold text-primary-foreground" aria-label={t("{n} unread", { n: unread })}>
@@ -1349,7 +1351,7 @@ function InboxPage() {
                     status twice (see the list row). */}
                     {!commentStatusOf(selected) && channelBadge(selected)}
                     <span className="truncate">
-                      {selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
+                      {selected.sourceType === "inbound" ? t("Messaged first") : selected.sourceType === "comment" ? t("From a comment") : t("From a post")}
                       {workingAsAll ? ` · ${accountLabelOf(selected.accountId)}` : ""}
                     </span>
                   </div>

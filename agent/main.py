@@ -1104,15 +1104,9 @@ def _chat_watch_loop():
                     "watch list is for another agent's account - stopping this watch")
                 chat.clear_watch()
                 return
-            if chat.watched_count() == 0:
-                # Armed watcher with no approved chats yet: stay
-                # truthfully "watching" without opening Messenger
-                # every poll or competing for the browser.
-                for _ in range(chat.WATCH_POLL_SECONDS):
-                    if not chat.is_watching() or chat.stop_requested():
-                        return
-                    time.sleep(1)
-                continue
+            # Even with no hunted chats the watcher scans Messenger:
+            # a new client who views the profile and messages first
+            # must be adopted and engaged (owner rule 12 Dec 2026).
             account = _browser_account(chat.watch_account_id())
 
             def _pass(page):
@@ -2840,7 +2834,7 @@ def _reconcile_outreach_contacts() -> dict:
         # must start immediately on acceptance - a posted/pending
         # comment is not the end of outreach once they are friends.
         if strategy == "comment" and _serves_account(rec.get("account_id") or ""):
-            friend = rec.get("friend_status") or friend_request.status_of(tid)
+            friend = outreach_orchestrator.merged_friend_status(rec)
             action = db.get_comment_action(tid)
             replied = bool(action and action.get("state") in (
                 "replied", "they-messaged"))
@@ -2905,6 +2899,119 @@ def _reconcile_outreach_contacts() -> dict:
     return summary
 
 
+def _cross_account_fallback_once() -> int:
+    """Owner rule: if one account's OWN error prevents the first
+    message / first comment from sending, try the other available
+    accounts until the sending completes.
+
+    Runs on the hub (a sidecar cannot enumerate the other mapped
+    accounts) and in single-agent mode with mapped accounts. A
+    client moves only on a classified account-side failure:
+    dispatch failure, thread failure, comment-action failure,
+    friend cap, or a daily cap that plan() is waiting on. Person-
+    terminal and maybe-sent outcomes never move (see
+    outreach_orchestrator.classify_contact_failure). When every
+    available account was tried, the tried list resets after a
+    cooldown so the cycle continues until complete — never a
+    tight loop."""
+    if _agents.is_sidecar():
+        return 0
+    available = _available_account_ids()
+    if len(available) < 2:
+        return 0
+    import comment_flow
+
+    moved = 0
+    now = datetime.now(timezone.utc)
+    for rec in outreach_orchestrator.list_records():
+        tid = rec.get("thread_id") or ""
+        if not tid or rec.get("opt_out"):
+            continue
+        if rec.get("stage") in outreach_orchestrator.TERMINAL_STAGES:
+            continue
+        if rec.get("contact_state") == "sent":
+            continue
+        account_id = rec.get("account_id") or ""
+        if account_id not in available:
+            continue
+        reason = ""
+        # 1. Dispatch/contact failure recorded on the record.
+        if rec.get("contact_state") == "failed" and rec.get("last_contact_error"):
+            if outreach_orchestrator.classify_contact_failure(
+                    rec["last_contact_error"]) == "account":
+                reason = rec["last_contact_error"]
+        # 2. Thread-level send failure (Messenger first message).
+        if not reason:
+            thread = db.get_chat_thread(tid) or {}
+            err = thread.get("last_error") or ""
+            if err and outreach_orchestrator.classify_contact_failure(err) == "account":
+                # Only when nothing is in flight on this account.
+                if tid not in {r["thread_id"] for r in db.queue_list()}:
+                    reason = err
+        # 3. Comment action failure (first comment).
+        if not reason:
+            action = db.get_comment_action(tid)
+            if action and action.get("state") == "failed":
+                err = action.get("last_error") or ""
+                if outreach_orchestrator.classify_contact_failure(err) == "account":
+                    reason = err
+        # 4. Friend step capped/paused on this account, contact not
+        #    started: another account can friend + approach now.
+        if not reason and rec.get("contact_state") not in ("started", "sent"):
+            if rec.get("stage") == "friend_capped":
+                reason = "friend-request cap reached for this account"
+            elif rec.get("stage") in ("friend_pending", "friend_failed"):
+                try:
+                    import friend_auto as _fa
+
+                    if _fa.paused(account_id=account_id):
+                        reason = "friend requests paused for this account (account error)"
+                except Exception:  # noqa: BLE001
+                    pass
+        # 5. Daily caps plan() is waiting on (Messenger/comment).
+        if not reason and rec.get("contact_state") not in ("started", "sent"):
+            step = outreach_orchestrator.plan(tid)
+            if step.get("action") == "wait" and "cap reached" in (step.get("reason") or ""):
+                reason = step["reason"]
+        if not reason:
+            continue
+        nxt = outreach_orchestrator.next_fallback_account(rec, available)
+        if not nxt:
+            # Every available account tried: cool down, then cycle
+            # again until the sending completes.
+            try:
+                last = datetime.fromisoformat(
+                    (rec.get("fallback_at") or "").replace("Z", "+00:00"))
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                if (now - last).total_seconds() < 6 * 3600:
+                    continue
+            except ValueError:
+                continue
+            rec["fallback_tried_accounts"] = []
+            outreach_orchestrator._save(rec)
+            nxt = outreach_orchestrator.next_fallback_account(rec, available)
+            if not nxt:
+                continue
+        # Candidate must not itself be paused for friend work.
+        try:
+            import friend_auto as _fa
+
+            if _fa.paused(account_id=nxt):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        chat.drop_queued(tid)
+        if outreach_orchestrator.transfer_to_account(tid, nxt, reason):
+            moved += 1
+            try:
+                _agents.ensure_sidecar_background(nxt)
+            except Exception:  # noqa: BLE001
+                pass
+            _ensure_friend_thread()
+    return moved
+
+
 def _outreach_pump_once(generate=None) -> dict:
     """One integration pass: dispatch queued contacts whose friend
     step succeeded (AI strategy inside dispatch), keep the friend /
@@ -2941,6 +3048,12 @@ def _outreach_pump_once(generate=None) -> dict:
         summary["stuckReviewed"] = len(outreach_orchestrator.review_stuck_clients())
     except Exception as exc:  # noqa: BLE001 - a stuck review must never stop outreach
         agent_log(f"stuck-client review failed: {exc}")
+    try:
+        # Account-own error blocking the first send: move the client
+        # to another available account until the sending completes.
+        summary["fallbackMoved"] = _cross_account_fallback_once()
+    except Exception as exc:  # noqa: BLE001 - fallback must never stop outreach
+        agent_log(f"cross-account fallback failed: {exc}")
     if outreach_orchestrator.pending_friend_clients():
         _ensure_friend_thread()
         summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
@@ -4364,6 +4477,9 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60, 
                 "assist": bool((assist.info() or {}).get("threadId") == row["id"]),
                 "topic": row.get("topic") or "",
                 "endGoal": row.get("end_goal") or "",
+                "sourceType": row.get("source_type") or "",
+                "sourceText": row.get("source_text") or "",
+                "createdAt": row.get("created_at") or "",
                 # Reply queue: pending / drafting / ready (null = nothing waiting)
                 "replyState": (replies.get(row["id"]) or {}).get("state"),
                 "waitingSince": (replies.get(row["id"]) or {}).get("waiting_since"),

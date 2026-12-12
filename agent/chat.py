@@ -27,10 +27,11 @@ inside them. When the person has done what the end goal asks, the
 chat is marked "completed": the agent never writes to it again.
 
 Safety rails (hard, all enforced here - never only in the app):
-- Approval gate: the watcher only ever touches threads the app sent
-  in the watch list (selected candidates). An inbox row with no
-  matching approved thread is ignored entirely - never read, never
-  replied to.
+- Approval gate: hunted threads must be in the app watch list.
+  Owner rule (12 Dec 2026): a NEW client who views the profile and
+  messages first is adopted automatically - unread, their message is
+  last, and we have never written in that thread - then engaged with
+  the same script/topic/end-goal pattern toward the end goal.
 - Daily cap: outbound agent messages per account per day, from the
   account-age bands (see ``DAILY_CAP_BANDS``). The cap is checked
   before EVERY send, against the agent's own DB count.
@@ -440,6 +441,8 @@ _WATCH: dict = {
     "model": DEFAULT_MODEL,
     "ollama_url": "",
     "daily_cap": 0,
+    "topic": "",
+    "end_goal": "",
 }
 _STOP = threading.Event()
 _WAKE = threading.Event()  # new work for the drafter
@@ -462,6 +465,8 @@ def _persist_watch_locked() -> None:
             "ollamaUrl": _WATCH.get("ollama_url") or "",
             "dailyCap": int(_WATCH.get("daily_cap") or 0),
             "reviewReplies": bool(_WATCH.get("review", REVIEW_DEFAULT)),
+            "topic": str(_WATCH.get("topic") or ""),
+            "endGoal": str(_WATCH.get("end_goal") or ""),
         }))
     except Exception:
         pass
@@ -484,6 +489,8 @@ def set_watch(config: dict) -> None:
                 "ollama_url": config.get("ollamaUrl") or "",
                 "daily_cap": int(config.get("dailyCap") or 0),
                 "review": bool(config.get("reviewReplies", REVIEW_DEFAULT)),
+                "topic": str(config.get("topic") or ""),
+                "end_goal": str(config.get("endGoal") or ""),
             }
         )
         _persist_watch_locked()
@@ -511,6 +518,8 @@ def persist_watch_config(config: dict) -> bool:
             "ollamaUrl": config.get("ollamaUrl") or "",
             "dailyCap": int(config.get("dailyCap") or 0),
             "reviewReplies": bool(config.get("reviewReplies", REVIEW_DEFAULT)),
+            "topic": str(config.get("topic") or ""),
+            "endGoal": str(config.get("endGoal") or ""),
         }))
         return True
     except Exception:
@@ -558,6 +567,8 @@ def clear_watch() -> None:
                 "model": DEFAULT_MODEL,
                 "ollama_url": "",
                 "daily_cap": 0,
+                "topic": "",
+                "end_goal": "",
             }
         )
     if account_id:
@@ -797,6 +808,8 @@ def _watch_snapshot() -> dict:
             "ollama_url": _WATCH.get("ollama_url") or "",
             "daily_cap": int(_WATCH.get("daily_cap") or 0),
             "review": bool(_WATCH.get("review", REVIEW_DEFAULT)),
+            "topic": str(_WATCH.get("topic") or ""),
+            "end_goal": str(_WATCH.get("end_goal") or ""),
         }
 
 
@@ -1003,12 +1016,17 @@ def restore_queue(account_id: str | None = None) -> int:
         # row for an active thread with a pending message orphaned
         # Nhlaka's send at "Sending" forever (12 Dec).
         with _START_LOCK:
+            if thread_id in _IN_FLIGHT:
+                continue  # popped and sending right now, not lost
             if any(p.get("threadId") == thread_id for p in _START_QUEUE) or any(
                 p.get("threadId") == thread_id for _, p in _RETRY
             ):
                 continue
             payload["checkSent"] = True
-            _RETRY.append((time.monotonic() + 3.0, payload))
+            # Respect the stored due time: cap-deferred / backoff
+            # rows must not restore due in 3s and churn the queue.
+            delay = max(3.0, float(row.get("due_at") or 0) - time.time())
+            _RETRY.append((time.monotonic() + delay, payload))
         db.set_chat_thread(thread_id, status="starting", last_error="", problem="")
         n += 1
     return n
@@ -1778,6 +1796,85 @@ def _send_failed(thread_id, item, detail, note):
     db.defer_reply(thread_id, retry)
 
 
+INBOUND_ADOPT_MAX = 3
+
+
+def _pattern_instructions(cfg):
+    """Topic/end-goal pattern for a brand-new inbound client: the
+    owner's chat defaults from the watch config, else the pattern the
+    existing watched chats already use, else the script goal."""
+    topic = str(cfg.get("topic") or "").strip()
+    end_goal = str(cfg.get("end_goal") or "").strip()
+    if not topic or not end_goal:
+        for t in cfg.get("threads") or []:
+            topic = topic or str(t.get("topic") or "").strip()
+            end_goal = end_goal or str(t.get("endGoal") or "").strip()
+            if topic and end_goal:
+                break
+    if not end_goal:
+        end_goal = str((cfg.get("script") or {}).get("goal") or "").strip()
+    return topic, end_goal
+
+
+def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
+    """Owner rule: a new client who viewed the profile and messaged
+    first is engaged, not ignored. Adopt only a true first contact:
+    unread, their message last, and no message from us in the thread
+    (verified by reading it). The chat then runs the normal pattern
+    (script + topic + end goal) through read/draft/send. Returns
+    [(thread_url, thread_id, row, inbox_row), ...]."""
+    adopted = []
+    account_id = cfg.get("account_id") or ""
+    topic, end_goal = _pattern_instructions(cfg)
+    for r in rows:
+        if len(adopted) >= INBOUND_ADOPT_MAX or stop_requested():
+            break
+        url = r.get("thread_url") or ""
+        name = (r.get("name") or "").strip()
+        text, mine = _row_text(r.get("last_text"))
+        if (not url or url in known_urls or not name or mine
+                or not r.get("unread") or _is_system_text(text)):
+            continue
+        if name.lower() in ("meta ai", "facebook", "messenger"):
+            continue
+        ctx["profile_name"] = name
+        try:
+            real = worker.read_thread_messages(page, url, ctx) or []
+        except Exception:
+            continue
+        sides = [m.get("side") for m in real if (m.get("text") or "").strip()]
+        if not sides or "me" in sides or sides[-1] != "them":
+            continue  # not a first contact from them: never adopt
+        m = re.search(r"/t/(\d+)", url)
+        tid = f"inbound-{account_id}-{m.group(1) if m else _new_id('in')}"
+        if db.get_chat_thread(tid):
+            continue
+        if r.get("source") in ("message_requests", "spam"):
+            try:
+                worker.accept_message_request(page, url, ctx)
+            except Exception:
+                pass
+        db.upsert_chat_thread(tid, account_id, "", name, "inbound", text,
+                              status="active", messenger_thread_url=url)
+        db.set_chat_thread(tid, topic=topic, end_goal=end_goal, channel="messenger")
+        db.add_chat_event(
+            tid, "reply",
+            "New client messaged first (profile view) - agent engaging "
+            "with the usual pattern toward the end goal")
+        add_watch_thread(account_id, {
+            "threadId": tid, "profileName": name, "sourceType": "inbound",
+            "sourceText": text, "topic": topic, "endGoal": end_goal})
+        cfg.setdefault("threads", []).append({
+            "threadId": tid, "profileName": name, "sourceType": "inbound",
+            "sourceText": text, "topic": topic, "endGoal": end_goal})
+        row = db.get_chat_thread(tid) or {}
+        adopted.append((url, tid, row, r))
+        known_urls.add(url)
+        note(f"chat: new inbound client {name} adopted - engaging per pattern")
+    return adopted
+
+
+
 def watch_once(worker, page, note=None) -> dict:
     """One human-like Messenger check: READ what is new and queue it,
     then SEND the replies the drafter has ready. Drafting itself runs
@@ -1816,8 +1913,6 @@ def watch_once(worker, page, note=None) -> dict:
         note(f"chat: link recovery failed: {exc}")
     db.purge_finished_replies()  # nothing is ever written to done / completed chats
     approved = {t.get("threadId"): t for t in cfg["threads"] if t.get("threadId")}
-    if not approved:
-        return summary
     stored = {}
     for thread_id in approved:
         row = db.get_chat_thread(thread_id)
@@ -1827,14 +1922,25 @@ def watch_once(worker, page, note=None) -> dict:
             and row.get("status") not in ("done", "completed")
         ):
             stored[row["messenger_thread_url"]] = (thread_id, row)
-    if not stored:
-        return summary
-    rows = worker.read_messenger_threads(page, ctx, "inbox")
+    rows = worker.read_messenger_threads(page, ctx, "inbox") or []
+    request_rows = worker.read_messenger_threads(page, ctx, "message_requests") or []
     rows_by_url = {r.get("thread_url"): r for r in rows if r.get("thread_url")}
-    if [u for u in stored if u not in rows_by_url]:
-        for r in worker.read_messenger_threads(page, ctx, "message_requests"):
-            if r.get("thread_url") in stored:
-                rows_by_url[r["thread_url"]] = r
+    for r in request_rows:
+        if r.get("thread_url") in stored:
+            rows_by_url[r["thread_url"]] = r
+    # New inbound clients (profile view -> they message first) are
+    # adopted and engaged per pattern, even with no hunted chats.
+    known_urls = set(stored) | {
+        t.get("messenger_thread_url") for t in db.list_chat_threads()
+        if t.get("messenger_thread_url")}
+    try:
+        for url, tid, row, inbox_row in adopt_inbound(
+                worker, page, ctx, cfg, note, rows + request_rows, known_urls):
+            stored[url] = (tid, row)
+            rows_by_url[url] = inbox_row
+            summary["adopted"] = summary.get("adopted", 0) + 1
+    except Exception as exc:  # noqa: BLE001 - adoption never breaks watching
+        note(f"chat: inbound adoption failed: {exc}")
     for su in list(stored):
         if su in rows_by_url:
             continue

@@ -919,6 +919,9 @@ def set_chat_thread(thread_id, **fields):
         "verify_checked_at",
         "outcome",
         "hold_reason",
+        # Cross-account fallback: the thread follows the client to
+        # the account that takes over the first approach.
+        "account_id",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:

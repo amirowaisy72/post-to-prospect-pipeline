@@ -1155,7 +1155,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               {
                 id: newId("lead"), name: t.profileName, profileUrl: t.profileUrl, priority: "other", reason: "Added by you",
                 quotedComment: t.sourceText, sourcePostId: "", sourcePostUrl: t.sourceUrl, accountId, status: "new",
-                quoteWhere: t.sourceType, firstMessageState: "pending",
+                ...(t.sourceType === "inbound" ? {} : { quoteWhere: t.sourceType }), firstMessageState: "pending",
               },
             ],
           };
@@ -1397,6 +1397,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 endGoal: t.endGoal ?? "",
               })),
               script: s.chatScript,
+              topic: s.chatDefaults?.topic ?? "",
+              endGoal: s.chatDefaults?.endGoal ?? "",
               model: s.settings.provider === "ollama" ? s.settings.model : "",
               ollamaUrl: s.settings.ollamaUrl,
               writeModel: s.settings.writeModel ?? "",
