@@ -121,6 +121,27 @@ describe("mergeLiveThreads", () => {
     ...over,
   });
 
+  it("creates an Inbox chat for an agent-adopted inbound new client", () => {
+    const merged = mergeLiveThreads(withAccount(), [
+      live({
+        threadId: "inbound-acc-1-77777",
+        accountId: "acc-1",
+        profileName: "New Client",
+        sourceType: "inbound",
+        sourceText: "Hi, I saw your profile",
+        topic: "ask interest first",
+        endGoal: "Join the WhatsApp group",
+        messages: [
+          { id: "msg-in", role: "candidate" as const, text: "Hi, I saw your profile", delivery: "received" as const, sentAt: NOW },
+        ],
+      }),
+    ]);
+    const t = merged.threads.find((x) => x.id === "inbound-acc-1-77777");
+    expect(t?.status).toBe("active");
+    expect(t?.sourceType).toBe("inbound");
+    expect(t?.endGoal).toBe("Join the WhatsApp group");
+    expect(merged.chatMessages.some((m) => m.id === "msg-in")).toBe(true);
+  });
   it("updates delivery of a known message id", () => {
     const merged = mergeLiveThreads(withThread(), [live()]);
     expect(merged.chatMessages[0]!.delivery).toBe("sent");

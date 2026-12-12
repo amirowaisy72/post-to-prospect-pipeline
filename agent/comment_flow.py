@@ -414,6 +414,12 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         if existing and existing["state"] not in ("failed",):
             rejected.append({"threadId": tid, "reason": "already in the comment flow"})
             continue
+        if existing and (existing.get("last_error") or "").startswith(DECLINED):
+            # Facebook declined this comment text: terminal. A
+            # re-enqueue must never resurrect it (same text would be
+            # declined again / look like spam).
+            rejected.append({"threadId": tid, "reason": DECLINED})
+            continue
         db.upsert_chat_thread(
             tid, it.get("accountId") or "", it.get("profileUrl") or "", it.get("profileName") or "",
             kind, it.get("sourceText") or "", status="commenting",

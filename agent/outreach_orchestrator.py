@@ -100,6 +100,20 @@ def status(thread_id: str) -> dict | None:
     return _load(thread_id)
 
 
+def merged_friend_status(rec: dict) -> str:
+    """One canonical friend state from the two stores (record +
+    friend:{tid}). A decisive outcome from either store wins over
+    a stale sent/pending: acceptance recorded only in friend:{tid}
+    while the record still says 'sent' must start the Messenger
+    approach, not sit hidden forever (Jenix shape)."""
+    recorded = (rec.get("friend_status") or "").strip().lower()
+    stored = (friend_request.status_of(rec.get("thread_id") or "") or "").strip().lower()
+    for decisive in ("friends", "blocked", "unavailable", "follow"):
+        if decisive in (recorded, stored):
+            return decisive
+    return recorded or stored
+
+
 def _event(thread_id: str, kind: str, text: str) -> None:
     try:
         db.add_chat_event(thread_id, kind, text[:300])
@@ -278,7 +292,28 @@ def record_friend_result(thread_id: str, state: str, detail: str = "", account_i
             from datetime import datetime as _dt
 
             rec["friend_failed_at"] = _dt.now(timezone.utc).isoformat()
-        return _save(rec)
+        saved = _save(rec)
+    # Acceptance is immediate: if the first approach was a comment
+    # (pending or posted), Messenger starts now — do not wait for
+    # the reconcile pass to notice. A Messenger contact already
+    # sent is never switched or duplicated.
+    if state == "friends" and saved.get("strategy") == "comment" \
+            and not saved.get("opt_out") \
+            and saved.get("stage") not in TERMINAL_STAGES:
+        sent_msg = any(m.get("role") == "agent"
+                       and m.get("delivery") == "sent"
+                       for m in db.list_chat_messages(thread_id))
+        action = db.get_comment_action(thread_id)
+        replied = bool(action and action.get("state") in (
+            "replied", "they-messaged"))
+        if not sent_msg and not replied:
+            switched = switch_to_messenger_on_acceptance(thread_id)
+            if switched:
+                _event(thread_id, "info",
+                       "Friend request accepted - Messenger approach starts now "
+                       "(comment was first)")
+                return switched
+    return saved
 
 
 def _failed_press_count(thread_id: str, rec: dict) -> int:
@@ -498,6 +533,158 @@ def switch_to_messenger_on_acceptance(thread_id: str) -> dict | None:
         return _save(rec)
 
 
+# ------------------------------------------------- cross-account fallback ---
+# Owner rule (12 Dec 2026): if one account's OWN error prevents the
+# first message / first comment from sending, try the other available
+# accounts until the sending completes. Only account-side failures
+# transfer: a person-side terminal outcome (opted out, cannot be
+# messaged, profile unavailable, Facebook declined the comment text)
+# is never retried from another account — that would double-contact
+# or harass. A maybe-sent outcome never transfers either: the first
+# account must reconcile it first (checkSent), or the person could
+# receive the message twice from two accounts.
+
+_ACCOUNT_ERROR_MARKERS = (
+    "daily limit", "daily cap", "cap reached", "rate limit",
+    "message request limit", "too many", "checkpoint", "captcha",
+    "not signed in", "log in", "login", "pin required",
+    "account restricted", "account is restricted", "restricted from",
+    "temporarily blocked", "action blocked", "browser", "profile unavailable in bitbrowser",
+    "bitbrowser", "not a member", "not joined", "join the group",
+    "group_joined", "comment cap", "friend-request cap",
+    "friend request cap", "paused", "session expired", "session-empty",
+    "no agent linked", "sidecar", "agent is busy", "502",
+)
+_PERSON_TERMINAL_MARKERS = (
+    "cannot be messaged", "can't be messaged", "can not be messaged",
+    "opted out", "opt out", "not interested", "declined the comment",
+    "facebook declined", "profile unavailable", "content isn't available",
+    "content is not available", "blocked you", "unavailable on messenger",
+)
+_MAYBE_SENT_MARKERS = (
+    "maybe sent", "may already be sent", "could not verify",
+    "not found after reload", "still queued", "still running",
+    "will still run", "unverified",
+)
+
+
+def classify_contact_failure(reason: str) -> str:
+    """'account' (transfer to another account), 'person' (terminal,
+    never transfer), 'maybe' (reconcile first, never transfer yet),
+    or 'retry' (same account retries: model/gate/transient)."""
+    low = (reason or "").lower().replace("’", "'")
+    if not low:
+        return "retry"
+    if any(m in low for m in _PERSON_TERMINAL_MARKERS):
+        return "person"
+    if any(m in low for m in _MAYBE_SENT_MARKERS):
+        return "maybe"
+    if any(m in low for m in _ACCOUNT_ERROR_MARKERS):
+        return "account"
+    return "retry"
+
+
+def transfer_to_account(thread_id: str, new_account_id: str,
+                        reason: str = "") -> dict | None:
+    """Move this client's first approach to another available
+    account because the current account's own error prevents
+    sending. The sequence restarts on the new account (friend
+    request first, then the situation decides comment vs
+    Messenger), the queued payload follows, and the tried-accounts
+    list is kept so the pump cycles through every account until
+    the sending completes. Never transfers a delivered contact,
+    an opt-out, or a terminal record."""
+    new_account_id = (new_account_id or "").strip()
+    if not new_account_id:
+        return None
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+            return rec
+        if rec.get("contact_state") == "sent" or _owner_delivered(rec):
+            return rec
+        old_account = rec.get("account_id") or ""
+        if new_account_id == old_account:
+            return rec
+        tried = [str(a) for a in (rec.get("fallback_tried_accounts") or [])]
+        if old_account and old_account not in tried:
+            tried.append(old_account)
+        rec["fallback_tried_accounts"] = tried
+        rec["fallback_count"] = int(rec.get("fallback_count") or 0) + 1
+        rec["fallback_last_reason"] = (reason or "")[:300]
+        rec["fallback_at"] = _now()
+        rec["account_id"] = new_account_id
+        # Friend step restarts on the new account: the old account's
+        # friend state says nothing about this account's relationship.
+        rec["friend_status"] = ""
+        rec["friend_detail"] = ""
+        rec["friend_bypassed"] = False
+        rec["friend_failures"] = 0
+        rec["strategy"] = ""
+        rec["strategy_rationale"] = ""
+        rec["strategy_source"] = ""
+        rec["contact_state"] = ""
+        rec["stage"] = "friend_pending"
+        rec["next_attempt_at"] = ""
+        rec["last_contact_error"] = ""
+        payload = dict(rec.get("pending_payload") or {})
+        if not payload:
+            payload = rebuild_payload(rec)
+        payload["accountId"] = new_account_id
+        payload["threadId"] = thread_id
+        rec["pending_payload"] = payload
+        _save(rec)
+    # Thread + comment action follow the client to the new account;
+    # a failed/queued comment from the old account is reset so the
+    # new account posts it (a posted/pending comment is delivery
+    # truth and is never touched — transfer already refused those
+    # via _owner_delivered, pending stays with its account).
+    try:
+        # Fence the old account: its queued send must never execute
+        # after the move, and its Messenger thread URL must never
+        # open under the new account's identity.
+        db.queue_delete(thread_id)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        db.set_chat_thread(thread_id, account_id=new_account_id,
+                           status="starting", last_error="", problem="",
+                           messenger_thread_url="", first_sent_at="",
+                           unverified=0, link_pending=0, hold_reason="")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        action = db.get_comment_action(thread_id)
+        if action and action.get("state") in ("queued", "review", "approved", "failed"):
+            db.upsert_comment_action(
+                thread_id, account_id=new_account_id, state="failed",
+                last_error="Moved to another account - will be posted from there")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        db.set_setting(f"friend:{thread_id}", "")
+    except Exception:  # noqa: BLE001
+        pass
+    _event(thread_id, "retry",
+           f"Account {old_account or '?'} could not send ({(reason or 'account error')[:120]}) - "
+           f"trying account {new_account_id} instead, until the sending completes")
+    return _load(thread_id)
+
+
+def next_fallback_account(rec: dict, available_accounts) -> str:
+    """The next available account that has not been tried yet for
+    this client, '' when every available account was tried (the
+    caller then waits a cooldown and cycles again — until complete)."""
+    current = rec.get("account_id") or ""
+    tried = {str(a) for a in (rec.get("fallback_tried_accounts") or [])}
+    tried.add(current)
+    for account_id in available_accounts or []:
+        account_id = str(account_id or "").strip()
+        if account_id and account_id not in tried:
+            return account_id
+    return ""
+
+
 def queue_contact(thread_id: str, intended_route: str, payload: dict) -> dict | None:
     """Durably queue the owner's intended contact for dispatch after
     the friend step. Never overwrites a started/sent contact."""
@@ -523,7 +710,7 @@ def pending_dispatch_clients() -> list[dict]:
             continue
         if rec.get("contact_state") in ("started", "sent"):
             continue
-        friend = rec.get("friend_status") or friend_request.status_of(rec["thread_id"])
+        friend = merged_friend_status(rec)
         if friend not in FRIEND_OK and not rec.get("friend_bypassed") \
                 and not _friend_waiting_expired({**rec, "friend_status": friend}):
             continue
@@ -702,7 +889,7 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     thread = db.get_chat_thread(thread_id) or {}
     if thread.get("status") in ("done", "completed"):
         return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
-    friend = rec.get("friend_status") or friend_request.status_of(thread_id)
+    friend = merged_friend_status(rec)
     if friend not in FRIEND_OK and not rec.get("friend_bypassed") \
             and not _friend_waiting_expired({**rec, "friend_status": friend}):
         if friend_request.sent_today(rec.get("account_id") or "") >= friend_request.DAILY_CAP:
@@ -992,11 +1179,13 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
     marks the contact sent here; everything else is reconciled by the
     pump from the message / comment-action truth."""
     rec = _load(thread_id)
-    if rec and rec.get("friend_status") not in FRIEND_OK:
+    if rec:
         # The manual friend button / accept pass may have recorded the
         # outcome only in friend_request; fold it in before planning.
-        known = friend_request.status_of(thread_id)
-        if known:
+        # 'sent' is in FRIEND_OK, so the old check never folded a
+        # sent -> friends acceptance in (Jenix shape).
+        known = merged_friend_status(rec)
+        if known and known != (rec.get("friend_status") or ""):
             rec = record_friend_result(thread_id, known, "", rec.get("account_id") or "") or rec
     if rec and rec.get("friend_status") in FRIEND_OK \
             and rec.get("contact_state") not in ("started", "sent"):
@@ -1069,7 +1258,14 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
             # down) is retried later, never in a tight loop.
             from datetime import timedelta
 
-            delay = min(3600, 300 * (2 ** min(3, rec["contact_attempts"] - 1)))
+            # A retry:True result (first message still being written
+            # in the background) re-dispatches in seconds, not after
+            # the 5-minute failure backoff — acceptance must start
+            # the Messenger approach immediately.
+            if isinstance(result, dict) and result.get("retry"):
+                delay = 20
+            else:
+                delay = min(3600, 300 * (2 ** min(3, rec["contact_attempts"] - 1)))
             rec["next_attempt_at"] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
         _save(rec)
     # A failed dispatch must say WHY it failed: the old line logged

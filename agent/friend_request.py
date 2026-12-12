@@ -558,10 +558,15 @@ def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
             return "failed", "Facebook says friend requests are blocked right now."
         _wait_ready(worker, page, ctx)
         kinds = _poll_kinds(page, slug_name(url), _profile_name_of(ctx), max_polls=20)
-        if "sent" in kinds or _sent_anywhere(page):
-            return "sent", "Friend request sent (Facebook shows Cancel request)."
+        # Friends outranks sent: after acceptance the header shows
+        # Friends while a suggestions card elsewhere can still show
+        # another person's Cancel request — the old order (sent
+        # first, page-wide _sent_anywhere) masked acceptance forever
+        # and the Messenger approach never started (Jenix shape).
         if "friends" in kinds and "add" not in kinds:
             return "friends", "You are already friends."
+        if "sent" in kinds:
+            return "sent", "Friend request sent (Facebook shows Cancel request)."
         if kinds == {"following"}:
             return "sent", "Friend request sent (Facebook shows Following)."
         if "add" in kinds:

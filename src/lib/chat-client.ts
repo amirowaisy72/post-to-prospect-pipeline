@@ -30,7 +30,7 @@ export interface ChatStartInput {
   messageId: string;
   profileUrl: string;
   profileName: string;
-  sourceType: "comment" | "post" | "reaction" | "member" | "reply";
+  sourceType: "comment" | "post" | "reaction" | "member" | "reply" | "inbound";
   sourceText: string;
   firstMessage: string;
   /** Who wrote it ("ai" with its prompt version, or "hand") and the text shown to you. */
@@ -62,7 +62,7 @@ export interface ChatWatchThread {
   threadId: string;
   profileUrl: string;
   profileName: string;
-  sourceType: "comment" | "post" | "reaction" | "member" | "reply";
+  sourceType: "comment" | "post" | "reaction" | "member" | "reply" | "inbound";
   sourceText: string;
   /** Your instructions for this chat. */
   topic?: string;
@@ -79,6 +79,9 @@ export interface ChatWatchInput {
   dailyCap: number;
   writeModel?: string;
   reviewReplies?: boolean;
+  /** Pattern for a new inbound client who messages first. */
+  topic?: string;
+  endGoal?: string;
 }
 
 const AGENT_DOWN = CHAT_AGENT_DOWN;
@@ -616,7 +619,7 @@ export interface CommentStartItem {
   profileName: string;
   commentUrl: string;
   postUrl: string;
-  sourceType: "comment" | "post" | "reaction" | "member" | "reply";
+  sourceType: "comment" | "post" | "reaction" | "member" | "reply" | "inbound";
   sourceText: string;
   topic?: string;
   endGoal?: string;
