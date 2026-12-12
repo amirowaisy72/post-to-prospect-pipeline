@@ -253,9 +253,22 @@ def record_friend_result(thread_id: str, state: str, detail: str = "", account_i
         if rec.get("opt_out"):
             rec["stage"] = "opted_out"
         elif state in FRIEND_OK:
-            if rec.get("stage") in ("friend_pending", "friend_failed", "friend_capped"):
+            if rec.get("stage") in ("friend_pending", "friend_failed", "friend_capped",
+                                    "contact_failed"):
                 rec["stage"] = "friend_done"
             rec["friend_failures"] = 0
+            # Friend step just succeeded: the chosen approach starts
+            # NOW. A stale dispatch backoff / failed contact / lost
+            # payload from earlier attempts must not leave the client
+            # sitting at "Held: route is comment" with nothing running
+            # (Abhijit, 12 Dec: friend sent + proof shot, no approach).
+            if rec.get("contact_state") not in ("started", "sent"):
+                rec["next_attempt_at"] = ""
+                rec["last_contact_error"] = ""
+                if rec.get("contact_state") == "failed":
+                    rec["contact_state"] = ""
+                if rec.get("strategy") in STRATEGIES and not rec.get("pending_payload"):
+                    rec["pending_payload"] = rebuild_payload(rec)
         elif state in FRIEND_SKIP:
             rec["stage"] = state
         elif state == "follow":
