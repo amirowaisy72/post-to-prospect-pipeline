@@ -57,9 +57,15 @@ def paused(now=None, account_id: str = "") -> bool:
     return False
 
 
-def pause(hours: float, account_id: str = "") -> None:
-    key = f"friendAuto.pauseUntil:{account_id}" if account_id else "friendAuto.pauseUntil"
-    db.set_setting(key, (_now() + timedelta(hours=hours)).isoformat())
+def pause(hours: float, account_id: str = "", reason: str = "friend request limit") -> None:
+    if account_id:
+        # A Facebook friend-request block is an ACCOUNT limit: stop every
+        # kind of work on this account and show it in the account status.
+        import account_health
+
+        account_health.rest(account_id, "friend-limit", detail=reason, hours=hours)
+        return
+    db.set_setting("friendAuto.pauseUntil", (_now() + timedelta(hours=hours)).isoformat())
 
 
 def register_inbox_clients(items: list[dict]) -> int:
@@ -225,7 +231,7 @@ def _sent_waiting_recheck() -> list[dict]:
             last = float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0)
         except ValueError:
             last = 0
-        if time.time() - last >= 1800:
+        if time.time() - last >= 900:  # acceptance is noticed within ~15 min (was 30)
             out.append(r)
     return out
 
@@ -250,6 +256,18 @@ def recheck_one(worker, page, row: dict, note=None) -> str:
         db.set_setting(f"friendAuto.tried:{tid}", "")
         note(f"friend recheck {row.get('profile_name') or ''}: {state} - {detail}")
         return state
+    if state == "unavailable" and detail == friend_request.OWN_PROFILE_DETAIL:
+        # One of our own accounts: no friend request, no comment, no message from any account.
+        db.set_setting(f"friend:{tid}", "unavailable")
+        try:
+            import outreach_orchestrator
+
+            outreach_orchestrator.record_friend_result(tid, "unavailable", detail, acct)
+            db.add_chat_event(tid, "info", detail)
+        except Exception:  # noqa: BLE001
+            pass
+        note(f"friend recheck {row.get('profile_name') or ''}: own account - skipped")
+        return "unavailable"
     if state == "add":
         db.set_setting(f"friendAuto.tried:{tid}", "")
         db.set_setting(f"friendAuto.failedAt:{tid}", "")
@@ -711,6 +729,9 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
 
     wait(15)
     next_send: dict = {}  # per account: one gap never delays another account
+    # Natural pacing: automatic profile re-reads (not owner-asked ones) keep a random 4-9 minute gap per
+    # account, so five waiting clients are never opened back to back like a robot would.
+    next_recheck: dict = {}
     next_accept = 0.0
     while True:
         try:
@@ -737,14 +758,21 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                 # a profile that will not load must not hog the browser.
                 stale = [r for r in stale
                          if time.time() - float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0) >= 600]
+                stale = [r for r in stale
+                         if time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)]
                 if stale:
                     run_on_account(stale[0].get("account_id") or "",
                                    lambda page, row=stale[0]: recheck_one(FacebookWorker(), page, row, note))
+                    next_recheck[stale[0].get("account_id") or ""] = \
+                        time.monotonic() + random.uniform(240, 540)
                 waiting = [r for r in _sent_waiting_recheck()
-                           if own is None or (r.get("account_id") or "") in own]
+                           if (own is None or (r.get("account_id") or "") in own)
+                           and time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)]
                 if waiting:
                     run_on_account(waiting[0].get("account_id") or "",
                                    lambda page, row=waiting[0]: recheck_one(FacebookWorker(), page, row, note))
+                    next_recheck[waiting[0].get("account_id") or ""] = \
+                        time.monotonic() + random.uniform(240, 540)
                 row = next_to_send(served=own) if enabled("send") else None
                 if row and not paused(account_id=row.get("account_id") or "") \
                         and time.monotonic() >= next_send.get(row.get("account_id") or "", 0.0):

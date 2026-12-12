@@ -64,6 +64,7 @@ import assist
 import friend_auto
 import friend_request
 import outreach_orchestrator
+import account_health
 import shots
 import browser as _browser_mod
 import help_requests
@@ -121,6 +122,12 @@ def _startup_maintenance() -> None:
             agent_log(f"audit: {n} person(s) now follow the analysis verdict / your decision")
     except Exception as exc:  # noqa: BLE001
         agent_log(f"preparing the audit failed: {exc}")
+    try:
+        n = outreach_orchestrator.revive_all_phantom_done()
+        if n:
+            agent_log(f"restored {n} chat(s) wrongly marked done before their first message")
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"restoring unfinished chats failed: {exc}")
     try:
         import comment_links
 
@@ -1120,7 +1127,7 @@ def _chat_watch_loop():
             BROWSER.run_on_watch_page(account, _pass, priority=PRIORITY_CHAT)
         except Exception as exc:  # noqa: BLE001 - pass failed, loop retries
             agent_log(f"chat watch pass failed: {exc}")
-        for _ in range(chat.WATCH_POLL_SECONDS):
+        for _ in range(int(chat.next_watch_delay())):
             if not chat.is_watching() or chat.stop_requested():
                 return
             time.sleep(1)
@@ -1327,6 +1334,7 @@ def _start_queue_loop():
             chat.set_send_stage(message_id, "queued", "waiting for you (see the banner)")
         elif step["action"] == "pause":
             selfheal.pause_new_chats()
+            account_health.rest(account_id, "message-limit", detail=detail)
             chat.schedule_retry(dict(payload, attempt=int(payload.get("attempt") or 0), checkSent=True), 5)
             db.set_chat_thread(thread_id, status="starting", last_error="")
             db.add_chat_event(thread_id, "limit", "Facebook message request limit - new chats paused, will resume automatically")
@@ -2863,6 +2871,8 @@ def _reconcile_outreach_contacts() -> dict:
             continue  # a send is still in the queue — leave it alone
         if strategy == "comment":
             action = db.get_comment_action(tid)
+            if action and action.get("state") in ("pending", comment_flow.VERIFYING):
+                continue  # held by Facebook / being verified: the monitor owns it, never post twice
             if action and action.get("state") in ("approved", "queued", "review"):
                 _escalate_stuck_comment(tid, rec, action)
                 continue  # the comment loop owns this now (backoff/posting)
@@ -2957,7 +2967,10 @@ def _cross_account_fallback_once() -> int:
         # 3. Comment action failure (first comment).
         if not reason:
             action = db.get_comment_action(tid)
-            if action and action.get("state") == "failed":
+            # "failed" is terminal; "approved" with repeated failures is the retry loop that used to
+            # keep a comment on a broken account forever (Rk Smart Investor, 14 tries).
+            if action and (action.get("state") == "failed"
+                           or (action.get("state") == "approved" and int(action.get("attempts") or 0) >= 3)):
                 err = action.get("last_error") or ""
                 if outreach_orchestrator.classify_contact_failure(err) == "account":
                     reason = err
@@ -3232,6 +3245,14 @@ def _outreach_pump_once(generate=None) -> dict:
                 messenger_cap_remaining=remaining)
             if step.get("action") in outreach_orchestrator.STRATEGIES:
                 summary["dispatched"] += 1
+            elif step.get("action") in ("wait", "skip") and step.get("reason"):
+                # Say WHY nothing is happening (once per reason, never every 15 s): a client sitting at
+                # "Held: queued" with no reason anywhere is the fault the owner reported on 12 Dec.
+                reason = str(step["reason"])[:240]
+                tid_ = rec["thread_id"]
+                if db.get_setting(f"holdNote:{tid_}", "") != reason:
+                    db.set_setting(f"holdNote:{tid_}", reason)
+                    db.add_chat_event(tid_, "info", f"Waiting: {reason}")
         except Exception as exc:  # noqa: BLE001 - one poison client
             agent_log(f"outreach dispatch failed for {rec.get('thread_id')}: {exc}")
     for row in db.list_chat_threads():
@@ -3668,6 +3689,15 @@ def _apply_chat_watch(body: dict):
     watched_ids = {t["threadId"] for t in clean_threads}
     for row in db.list_chat_threads(account_id):
         if row["id"] not in watched_ids and row.get("status") in ("active", "starting"):
+            # A client whose first approach has not been delivered yet is
+            # NOT finished just because the app's watch list left it out
+            # (live fault 12 Dec: Abhijit / Nhlaka / Jenix were marked
+            # done here and never contacted).
+            try:
+                if outreach_orchestrator.has_unmade_contact(row["id"]):
+                    continue
+            except Exception:  # noqa: BLE001 - never block the watch sync
+                pass
             db.set_chat_thread(row["id"], status="done")
     url = (body.get("ollamaUrl") or "").strip()
     analysis_model = (body.get("model") or "").strip() if (body.get("provider") or "ollama") == "ollama" else ""
@@ -4885,6 +4915,9 @@ def agent_status_endpoint(accountId: str = ""):
         "sendsToday": chat.count_sent_today(account_id),
         "sendsTodayDate": today,
         "stableMode": stable_mode.status_view(account_id),
+        # Account health: a limit (Facebook or safety) stops work on this account;
+        # says which limit and when work starts again, naturally.
+        "rest": account_health.view(account_id),
     }
 
 

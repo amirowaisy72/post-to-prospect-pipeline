@@ -415,6 +415,19 @@ export interface SessionCheckRecord {
   detail: SessionDiagnostic;
 }
 
+/** Account health: a limit stopped work on this account (which limit, when it starts again). */
+export interface AccountRest {
+  resting: boolean;
+  kind?: string;
+  label?: string;
+  detail?: string;
+  /** Plain sentence for the owner: which limit, and when work starts again naturally. */
+  text?: string;
+  since?: string;
+  until?: string;
+  minutesLeft?: number;
+}
+
 export interface AgentStatus {
   online: boolean;
   profile: string;
@@ -428,6 +441,7 @@ export interface AgentStatus {
   sendsToday: number;
   sendsTodayDate: string;
   stableMode?: StableModeView | null;
+  rest?: AccountRest | null;
 }
 
 export interface SessionCheckResult {
@@ -868,6 +882,7 @@ export interface AgentEntry {
   startedAt: string | null;
   logFile: string;
   stableMode?: StableModeView | null;
+  rest?: AccountRest | null;
 }
 
 export interface AgentsView {

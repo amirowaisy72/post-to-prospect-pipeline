@@ -170,7 +170,7 @@ class CommentWorker:
 
     def post_comment(self, page, url, text, name, is_author, ctx):
         self.posted.append((url, text, name, is_author))
-        return True, "comment posted"
+        return {"ok": True, "detail": "comment posted", "posted_url": "https://www.facebook.com/groups/1/posts/9/?comment_id=77"}
 
     def read_messenger_threads(self, page, ctx, source="inbox"):
         return list(self.folders.get(source, []))
@@ -318,7 +318,7 @@ def test_existing_comment_is_never_duplicated():
     comment_flow.enqueue([_item(1)], review=False)
     comment_flow.draft_pass(generate=_gen(["Try a clear thumbnail first. Message me in Inbox!"]))
     w = CommentWorker()
-    w.activity = {"ours_found": True, "replies": [], "reactions": 0}
+    w.activity = {"ours_found": True, "posted_url": "https://www.facebook.com/groups/1/posts/9/?comment_id=77", "replies": [], "reactions": 0}
     comment_flow.post_pass(w, None, sleep=lambda s: None)
     assert w.posted == [] and db.get_comment_action("t1")["state"] == "posted"
 

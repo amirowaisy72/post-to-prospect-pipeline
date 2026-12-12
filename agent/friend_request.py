@@ -219,6 +219,32 @@ _STATE_JS = r"""() => {
 }"""
 
 
+# The profile that is open belongs to the logged-in account itself (it shows "Edit profile" / "Add to
+# story"). Live fault 12 Dec: a member scan "matched" one of our own accounts (Priya Sharma, BT 2); the
+# friend step then pressed "Add friend" on a "People you may know" card of that page and a stranger
+# (Sintu Singh) got the request, recorded as "Friend request sent" for Priya.
+_OWN_PROFILE_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  for (const b of document.querySelectorAll('[role="button"], button, a[role="link"]')) {
+    if (!seen(b)) continue;
+    const l = norm(b.innerText) || norm(b.getAttribute('aria-label'));
+    if (l === 'edit profile' || l === 'add to story') return true;
+  }
+  return false;
+}"""
+
+OWN_PROFILE_DETAIL = ("This profile belongs to one of your own accounts - no friend request is sent "
+                      "and nobody is contacted from it.")
+
+
+def is_own_profile(page) -> bool:
+    try:
+        return bool(page.evaluate(_OWN_PROFILE_JS))
+    except Exception:
+        return False
+
+
 def page_state(page) -> str:
     """'' | 'blocked' | 'unavailable' from what the profile page itself says."""
     try:
@@ -557,6 +583,8 @@ def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         if shown == "blocked":
             return "failed", "Facebook says friend requests are blocked right now."
         _wait_ready(worker, page, ctx)
+        if is_own_profile(page):
+            return "unavailable", OWN_PROFILE_DETAIL
         kinds = _poll_kinds(page, slug_name(url), _profile_name_of(ctx), max_polls=20)
         # Friends outranks sent: after acceptance the header shows
         # Friends while a suggestions card elsewhere can still show
@@ -633,6 +661,8 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         if shown == "blocked":
             return "blocked", "Facebook says friend requests are blocked right now. Nothing was sent."
         _wait_ready(worker, page, ctx)
+        if is_own_profile(page):
+            return "unavailable", OWN_PROFILE_DETAIL
         slug, profile_name = slug_name(url), _profile_name_of(ctx)
         # Poll until decisive/stable: Follow often renders first
         # and Add friend swaps in right after — the first reading

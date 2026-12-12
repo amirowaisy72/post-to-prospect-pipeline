@@ -163,7 +163,8 @@ def test_comment_posting_is_held_until_friend_step_done(tmp_path):
 
         def post_comment(self, *a):
             W.posted = True
-            return True, "ok"
+            return {"ok": True, "detail": "ok",
+                    "posted_url": "https://www.facebook.com/groups/1/posts/2/?comment_id=55"}
 
     assert comment_flow.post_pass(W(), None, sleep=lambda s: None) == 0 and not W.posted
     oo.record_friend_result("t1", "sent", "sent", "acc-a")

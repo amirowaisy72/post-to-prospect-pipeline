@@ -186,7 +186,7 @@ class _CommentWorker:
 
 def test_comment_posted_carries_screenshot(tmp_path):
     _comment_row(tmp_path)
-    assert comment_flow.post_pass(_CommentWorker((True, "comment posted")),
+    assert comment_flow.post_pass(_CommentWorker({"ok": True, "detail": "comment posted", "posted_url": POST_URL + "?comment_id=7001"}),
                                   _ShotPage(), account_id="acc-1") == 1
     ev = _shot_events("t1", "comment")
     assert ev and ("Commented" in ev[0]["text"] or "Replied" in ev[0]["text"]), db.list_chat_events("t1")

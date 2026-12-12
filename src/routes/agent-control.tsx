@@ -424,6 +424,13 @@ function AgentControl() {
                   {status.profileExists ? "exists" : "missing"}
                 </Badge>
               </DiagnosticRow>
+              {status.rest?.resting && (
+                <DiagnosticRow label={tr("Account health")}>
+                  <span className="text-amber-500">
+                    {status.rest.text}
+                  </span>
+                </DiagnosticRow>
+              )}
               <DiagnosticRow label={tr("Browser window")}>
                 {status.headed ? "Headed (visible window)" : "Headless (silent)"} ·{" "}
                 <Badge

@@ -32,6 +32,8 @@ function box(parent, label, target) {
     if (MODE === 'vanish') return;
     const a = document.createElement('div'); a.setAttribute('role', 'article');
     a.setAttribute('aria-label', target); a.textContent = 'My Name ' + text;
+    const l = document.createElement('a'); l.href = '?comment_id=9001&reply_comment_id=9002';
+    l.textContent = 'Just now'; a.appendChild(l);
     document.getElementById('list').appendChild(a);
   });
   parent.appendChild(b); b.focus();

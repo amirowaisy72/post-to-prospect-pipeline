@@ -325,6 +325,7 @@ def _new_entry(account_id: str, port: int, role_name: str) -> dict:
         "startedAt": None,
         "logFile": str(_log_path(account_id)) if role_name == "sidecar" else "",
         "stableMode": None,
+        "rest": {"resting": False},
     }
 
 
@@ -709,6 +710,8 @@ def probe(entry: dict) -> dict:
     entry["browser"] = str(agent_status.get("browser") or "not-started")
     stable = agent_status.get("stableMode")
     entry["stableMode"] = stable if isinstance(stable, dict) else None
+    rest = agent_status.get("rest")
+    entry["rest"] = rest if isinstance(rest, dict) else {"resting": False}
     try:
         entry["sendsToday"] = int(agent_status.get("sendsToday") or 0)
     except (TypeError, ValueError):

@@ -54,6 +54,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import random
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -94,7 +95,31 @@ __all__ = [
 ]
 
 DEFAULT_MODEL = local_llm.DEFAULT_CHAT_MODEL
-WATCH_POLL_SECONDS = 10
+WATCH_POLL_SECONDS = 10  # legacy name; the real wait is next_watch_delay()
+# Natural pacing (owner, 12 Dec 2026: a pass every 10 s, two page loads each, looked like a robot to
+# Facebook): the watcher looks at Messenger every 75-170 s (random), and the Message Requests folder
+# only every ~6 minutes. A person does not refresh Messenger six times a minute.
+WATCH_POLL_RANGE = (75, 170)
+REQUESTS_EVERY_SECONDS = 360
+_LAST_REQUESTS_READ: dict = {}
+
+
+def next_watch_delay(rng=None) -> float:
+    import random as _random
+
+    return (rng or _random).uniform(*WATCH_POLL_RANGE)
+
+
+def requests_folder_due(account_id: str, now: float | None = None) -> bool:
+    """True when the Message Requests folder should be read this pass (first pass, then every ~6 min)."""
+    import random as _random
+
+    now = time.time() if now is None else now
+    last = _LAST_REQUESTS_READ.get(account_id or "", 0.0)
+    if now - last >= REQUESTS_EVERY_SECONDS * _random.uniform(0.85, 1.25):
+        _LAST_REQUESTS_READ[account_id or ""] = now
+        return True
+    return False
 # After the model fails to answer, wait before trying that chat again
 # (so a stopped Ollama cannot make the queue spin).
 DRAFT_RETRY_SECONDS = 60
@@ -1834,6 +1859,25 @@ def _row_age_seconds(raw):
 INBOUND_RECENT_SECONDS = 2 * 86400
 
 
+def _we_contacted_before(account_id: str, name: str) -> bool:
+    """True when this account already contacted a person with this name (a message of ours, a posted /
+    pending comment): the monitor handles their reply, it is not a NEW inbound client."""
+    want = (name or "").strip().lower()
+    if not want:
+        return True
+    for t in db.list_chat_threads(account_id or None):
+        if (t.get("profile_name") or "").strip().lower() != want:
+            continue
+        if any(m.get("role") == "agent" and m.get("delivery") in ("sent", "maybe-sent")
+               for m in db.list_chat_messages(t["id"])):
+            return True
+        action = db.get_comment_action(t["id"])
+        if action and action.get("state") in ("posted", "followed-up", "replied", "pending", "verifying",
+                                              "they-messaged", "no-response"):
+            return True
+    return False
+
+
 def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
     """Owner rule: a new client who viewed the profile and messaged
     first is engaged, not ignored. Adopt only a true first contact:
@@ -1865,8 +1909,15 @@ def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
         except Exception:
             continue
         sides = [m.get("side") for m in real if (m.get("text") or "").strip()]
-        if not sides or "me" in sides or sides[-1] != "them":
+        if sides and ("me" in sides or sides[-1] != "them"):
             continue  # not a first contact from them: never adopt
+        if not sides:
+            # The thread could not be read (the reader found no message rows on the real Messenger page:
+            # live fault 12 Dec, Rashid Owaisy "Hello" was never adopted). The inbox row itself already
+            # tells us their message is the last one (no "You:"), recent, and we know of no earlier
+            # contact with this person on this account - that is enough for a first contact.
+            if _we_contacted_before(account_id, name):
+                continue
         m = re.search(r"/t/(\d+)", url)
         tid = f"inbound-{account_id}-{m.group(1) if m else _new_id('in')}"
         if db.get_chat_thread(tid):
@@ -1914,7 +1965,7 @@ def watch_once(worker, page, note=None) -> dict:
     note = note or (lambda msg: None)
     ctx = {
         "should_stop": lambda: stop_requested(),
-        "pace": lambda: time.sleep(2.5),
+        "pace": lambda: time.sleep(random.uniform(1.8, 4.2)),
         "note": note,
     }
     try:
@@ -1945,7 +1996,8 @@ def watch_once(worker, page, note=None) -> dict:
         ):
             stored[row["messenger_thread_url"]] = (thread_id, row)
     rows = worker.read_messenger_threads(page, ctx, "inbox") or []
-    request_rows = worker.read_messenger_threads(page, ctx, "message_requests") or []
+    request_rows = (worker.read_messenger_threads(page, ctx, "message_requests") or []
+                    if requests_folder_due(cfg.get("account_id") or "") else [])
     rows_by_url = {r.get("thread_url"): r for r in rows if r.get("thread_url")}
     for r in request_rows:
         if r.get("thread_url") in stored:
@@ -2306,7 +2358,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         return result
     ctx = {
         "should_stop": stopped,
-        "pace": lambda: time.sleep(2.5),
+        "pace": lambda: time.sleep(random.uniform(1.8, 4.2)),
         "note": note,
         "profile_name": payload.get("profileName") or "",
         "thread_id": thread_id,
@@ -2464,6 +2516,12 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
             last_error = detail
             if selfheal.classify_failure(detail) == selfheal.RATE_LIMIT:
                 until = selfheal.pause_new_chats()
+                try:
+                    import account_health
+
+                    account_health.rest(cfg.get("account_id") or "", "message-limit", detail=detail)
+                except Exception:  # noqa: BLE001 - the pause above already protects new chats
+                    pass
                 db.add_chat_event(thread_id, "limit", "Facebook message request limit - new chats paused")
                 note(f"chat: message request limit reached - new chats paused until {until}")
             break

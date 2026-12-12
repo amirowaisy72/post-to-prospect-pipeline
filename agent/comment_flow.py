@@ -120,6 +120,19 @@ def _backoff_for_attempt(attempts: int) -> float:
     return float(min(selfheal.continuous_backoff(max(1, attempts)), RETRY_BACKOFF_CAP_SECONDS))
 
 
+def has_exact_link(*urls: str) -> bool:
+    """True when one of the links is a real comment permalink. The ONLY
+    proof that a comment is published: a Couldn't-post bubble or a
+    Pending comment has no permalink."""
+    import comment_links
+
+    return any(comment_links.has_comment_id(u) for u in urls if u)
+
+
+NOT_PROVEN = ("sent but not confirmed - no exact Facebook comment link seen yet; "
+              "it will be checked again, never posted twice")
+
+
 def _is_unconfirmed(detail: str) -> bool:
     return (detail or "").strip().lower().startswith(UNCONFIRMED)
 
@@ -747,7 +760,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
         kind = effective_kind(a)
         mode = comment_links.target_mode({**a, "source_type": kind})
         target = comment_links.target_url(a)
-        ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(2.0), "profile_name": a.get("profile_name") or "",
+        ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(random.uniform(1.5, 3.4)), "profile_name": a.get("profile_name") or "",
                "their_text": a.get("their_text") or "", "source_kind": kind,
                "target_mode": mode, "article_search_rounds": comment_links.ARTICLE_SEARCH_ROUNDS,
                "fallback_to_post_box": True}
@@ -801,6 +814,9 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             ok, detail, extra = _normalise_result(worker.post_comment(
                 page, target, text, a.get("profile_name") or "", mode == "post", ctx
             ))
+        if ok and not has_exact_link(extra.get("posted_url") or "", extra.get("permalink") or "",
+                                     posted_url_of(a["thread_id"], a)):
+            ok, detail = False, NOT_PROVEN
         if ok:
             _clear_retry(a["thread_id"])
             db.set_setting(f"commentHeld:{a['thread_id']}", "")
@@ -874,6 +890,19 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                     a["thread_id"], attempts=attempts, last_error=detail,
                     state="approved",
                 )
+                # A Facebook limit / security check ends work on the whole
+                # account now (it resumes naturally, see account_health).
+                try:
+                    import account_health
+
+                    kind = account_health.kind_for_failure(detail)
+                    if kind in ("checkpoint", "block", "comment-limit"):
+                        account_health.rest(acct, kind, detail=detail)
+                        db.add_chat_event(a["thread_id"], "limit",
+                                          account_health.view(acct).get("text") or "Account limit - paused")
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
                 shot = shots.save(page, a["thread_id"], "comment-failed")
                 db.add_chat_event(a["thread_id"], "retry",
                                   f"Comment not posted ({selfheal.plain_error(detail)}) - trying again automatically",
@@ -937,7 +966,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
     batch = monitor_batch(active, now, priority)
     if not batch:
         return summary
-    ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(1.5),
+    ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(random.uniform(1.1, 2.6)),
            "tab": tab or ""}
     read_folders = messenger_folders if messenger_folders is not None else (tab != "home")
     folders = {}
@@ -1019,7 +1048,9 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 db.add_chat_event(tid, "retry",
                                   "Facebook could not post the comment (Try again) - retrying automatically",
                                   shot=shot, url=_proof_url(a))
-            elif act.get("ours_found") and not act.get("ours_pending"):
+            elif act.get("ours_found") and not act.get("ours_pending") \
+                    and has_exact_link(act.get("posted_url") or "", act.get("permalink") or "",
+                                       posted_url_of(tid, a)):
                 db.upsert_comment_action(tid, state="posted", last_error="",
                                          commented_at=a.get("commented_at") or _iso(now),
                                          followup_at=_iso(now + timedelta(hours=FOLLOWUP_AFTER_HOURS)))
@@ -1061,6 +1092,38 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
             shot = shots.save(page, tid, "comment-rejected")
             db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot, url=_proof_url(a))
+            continue
+        if a["state"] in ("posted", "followed-up") and not check_url \
+                and not has_exact_link(posted_url_of(tid, a)):
+            # Legacy truth repair (Priya, 12 Dec): "posted" with only a profile link - there was no post
+            # or comment to comment under, so nothing was ever posted. Not sent: the contact goes back
+            # to be planned again (Messenger, as there is no comment target).
+            db.upsert_comment_action(tid, state="failed",
+                                     last_error="No post or comment link existed - nothing was posted")
+            db.add_chat_event(tid, "error",
+                              "Marked as commented by an older version, but there was no post or comment link "
+                              "to comment under - nothing was posted. Using another way.")
+            try:
+                import outreach_orchestrator as _oo
+
+                _oo.reset_contact_for_retry(tid)
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        if a["state"] in ("posted", "followed-up") and check_url \
+                and not act.get("ours_failed") and not act.get("ours_pending") \
+                and not has_exact_link(posted_url_of(tid, a), found_url):
+            # Legacy truth repair (Atharv, Priya, Jenix, 12 Dec): marked "posted" by an older
+            # version with NO comment link. A Couldn't-post bubble or a Pending comment has no
+            # link either, so it is not proven published: back to "verifying" (never re-posted,
+            # never counted as sent) until its exact link is seen.
+            db.upsert_comment_action(tid, state=VERIFYING, last_error=NOT_PROVEN)
+            shot = shots.save(page, tid, "comment-verifying")
+            db.add_chat_event(tid, "comment",
+                              "This comment is not proven published (no exact Facebook comment link) - "
+                              "not counted as sent, checking again",
+                              shot=shot, url=_proof_url(a))
+            summary["verifying"] += 1
             continue
         if act.get("ours_failed") and not act.get("ours_pending"):
             # Legacy truth repair: marked "posted" but Facebook shows
@@ -1131,6 +1194,14 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 if _is_unconfirmed(detail):
                     # Follow-up may be live: do not send another.
                     db.upsert_comment_action(tid, state="followed-up", last_error=detail)
+                elif ok and not has_exact_link((_extra or {}).get("posted_url") or ""):
+                    # No comment link = not proven published (it may be a
+                    # Couldn't-post bubble): never counted as sent.
+                    db.upsert_comment_action(tid, state="followed-up", last_error=NOT_PROVEN)
+                    shot = shots.save(page, tid, "comment-unconfirmed")
+                    db.add_chat_event(tid, "comment",
+                                      "Follow-up comment typed but Facebook shows no comment link - not counted as sent",
+                                      shot=shot, url=_proof_url(a))
                 elif ok:
                     db.upsert_comment_action(tid, state="followed-up", posted_text=a.get("posted_text") or text)
                     shot = shots.save(page, tid, "comment-sent")

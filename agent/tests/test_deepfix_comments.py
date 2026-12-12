@@ -70,7 +70,7 @@ def test_member_and_reaction_use_post_box_not_reply_hunt():
 
 
 class _Worker:
-    def __init__(self, result=(True, "comment posted"), activity=None):
+    def __init__(self, result={"ok": True, "detail": "comment posted", "posted_url": "https://www.facebook.com/groups/1/posts/9/?comment_id=77"}, activity=None):
         self.result, self.activity = result, activity or {"ours_found": False}
         self.posts, self.folder_reads = [], []
 

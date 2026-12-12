@@ -27,6 +27,7 @@ function editor(label) {
   b.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter') return; e.preventDefault();
     const a = document.createElement('div'); a.textContent = b.textContent; b.textContent = '';
+    __LINKJS__
     document.getElementById('list').appendChild(a);
   });
   return b;
@@ -54,9 +55,16 @@ def browser():
     p.stop()
 
 
-def _post(browser, attrs, cid):
+# A published comment on real Facebook carries its own timestamp permalink; a Couldn't-post
+# bubble / Pending comment does not (1.8.40: that link is the only proof of "posted").
+LINK_JS = ("const l = document.createElement('a'); l.href = '?comment_id=9001&reply_comment_id=9002'; "
+           "l.textContent = 'Just now'; a.appendChild(l);")
+
+
+def _post(browser, attrs, cid, with_link=True):
     pg = browser.new_page()
-    html = PAGE.replace("__ATTRS__", attrs).replace("__CID__", cid)
+    html = (PAGE.replace("__ATTRS__", attrs).replace("__CID__", cid)
+            .replace("__LINKJS__", LINK_JS if with_link else ""))
     pg.route("https://www.facebook.com/**", lambda r: r.fulfill(status=200, content_type="text/html", body=html))
     w = facebook.FacebookWorker.__new__(facebook.FacebookWorker)
     w._load = lambda page, url, ctx, label: bool(page.goto(url)) or True
@@ -96,3 +104,10 @@ def test_profile_button_with_the_name_in_its_label(browser):
 def test_raw_browser_log_is_never_shown():
     text = selfheal.plain_error('Locator.click: Element is not visible Call log: - waiting for locator("x")')
     assert "locator" not in text.lower()
+
+
+def test_text_without_a_comment_link_is_not_counted_as_posted(browser):
+    got = _post(browser, 'role="article" aria-label="Comment by Ahmad Sheikh 1d"', "7001", with_link=False)
+    ok, detail = got
+    assert ok is False
+    assert detail.startswith("sent but not confirmed")

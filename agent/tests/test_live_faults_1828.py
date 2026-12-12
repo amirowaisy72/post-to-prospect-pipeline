@@ -277,7 +277,7 @@ class _PostingWorker:
         return {"ours_found": False}
 
     def post_comment(self, page, target, text, name, is_post, ctx):
-        return True, "comment posted"
+        return {"ok": True, "detail": "comment posted", "posted_url": "https://www.facebook.com/groups/1/posts/9/?comment_id=77"}
 
 
 def _register_nhlaka_comment(tmp_path, failures=2, created_minutes_ago=40):
@@ -608,7 +608,7 @@ def test_pending_comment_becomes_posted_once_facebook_publishes_it(tmp_path):
 
     a = _register_pending_comment(tmp_path)
     assert a["state"] == "pending"
-    w = _MonitorWorker({"ours_found": True, "ours_pending": False})
+    w = _MonitorWorker({"ours_found": True, "ours_pending": False, "posted_url": "https://www.facebook.com/groups/1/posts/5/?comment_id=7001"})
     comment_flow.monitor_pass(w, None, account_id="acc-1")
     a = db.get_comment_action("t-nhlaka")
     assert a["state"] == "posted", a

@@ -1824,10 +1824,69 @@ class FacebookWorker:
             return False
         self._wait_ready(page, ctx)
         state = self.check_session_with_retry(page, ctx)
+        if state == "logged_out" and self.auto_login_prefilled(page, ctx):
+            # Facebook showed its login wall with the browser's saved email + password already filled in
+            # (owner, 12 Dec: "press Log In by yourself"). One press, then the page is loaded again.
+            if self._goto(page, url, ctx, label, timeout_ms=timeout_ms):
+                self._wait_ready(page, ctx)
+                state = self.check_session_with_retry(page, ctx)
         if state != "ok":
             _note(ctx, f"session {state} on {label}")
             return False
         return True
+
+    # A login wall whose email and password are ALREADY filled in (the browser / BitBrowser profile saved
+    # them): press its Log In button, once in a while. The agent never types, reads or stores a
+    # credential - it only presses the button of a form that is already complete - and it never tries
+    # again when Facebook answers with a security check.
+    _LOGIN_PRESS_GAP_SECONDS = 20 * 60
+    _last_login_press = 0.0
+
+    _FILLED_LOGIN_JS = r"""() => {
+      const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 8 &&
+        (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})); };
+      for (const pass of document.querySelectorAll('input[type="password"]')) {
+        if (!vis(pass) || !(pass.value || '').length) continue;
+        let root = pass.closest('form') || pass.closest('[role="dialog"]') || pass.parentElement;
+        for (let i = 0; i < 4 && root && !root.querySelector('input[type="text"], input[type="email"], input[name="email"]'); i++) root = root.parentElement;
+        if (!root) continue;
+        const user = Array.from(root.querySelectorAll('input[type="text"], input[type="email"], input[name="email"]'))
+          .find(e => vis(e) && (e.value || '').length);
+        if (!user) continue;
+        const btn = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]'))
+          .find(b => vis(b) && /^log ?in$/i.test(((b.innerText || b.value || '')).trim()));
+        if (!btn) continue;
+        for (const o of document.querySelectorAll('[data-lh-login]')) o.removeAttribute('data-lh-login');
+        btn.setAttribute('data-lh-login', '1');
+        return true;
+      }
+      return false;
+    }"""
+
+    def auto_login_prefilled(self, page: Page, ctx: dict | None = None) -> bool:
+        """Press Log In on a login wall whose email and password are already filled. True when the
+        press was made AND the login wall is gone afterwards. Never raises."""
+        import time as _t
+
+        try:
+            if _t.time() - FacebookWorker._last_login_press < self._LOGIN_PRESS_GAP_SECONDS:
+                return False
+            if not page.evaluate(self._FILLED_LOGIN_JS):
+                return False
+            FacebookWorker._last_login_press = _t.time()
+            _note(ctx, "Facebook showed its login wall with the saved login already filled in - pressing Log In")
+            _pace(ctx)
+            page.locator('[data-lh-login="1"]').first.click(timeout=5000)
+            page.wait_for_timeout(7000)
+            if self.detect_block(page):
+                _note(ctx, "Facebook answered the login with a security check - stopping, nothing more is tried")
+                return False
+            gone = page.locator('input[type="password"]').count() == 0
+            _note(ctx, "logged in again" if gone else "the login wall is still there after pressing Log In")
+            return bool(gone)
+        except Exception as exc:  # noqa: BLE001
+            _note(ctx, f"auto login failed: {exc}")
+            return False
 
     def _wait_for_articles(
         self, page: Page, ctx: dict | None, timeout_s: float = 20.0, poll_ms: int = 500
@@ -2664,6 +2723,19 @@ class FacebookWorker:
             return got
         if not isinstance(got, dict) or got.get("rejected"):
             _note(ctx, f"read thread: not a conversation ({(got or {}).get('rejected') if isinstance(got, dict) else 'no answer'})")
+            # Evidence for the next fix: what the real Messenger page looked like when the reader found
+            # no rows (live fault 12 Dec: the reader failed on every real thread, so a new client who
+            # messaged first was never adopted). At most one snapshot an hour.
+            try:
+                import time as _t
+
+                if _t.time() - getattr(FacebookWorker, "_last_unreadable_snap", 0.0) > 3600:
+                    FacebookWorker._last_unreadable_snap = _t.time()
+                    import sourcing_engine
+
+                    sourcing_engine.snapshot(page, "messenger-thread-unreadable", lambda m: _note(ctx, m))
+            except Exception:
+                pass
             return []
         name = ((ctx or {}).get("profile_name") or "").strip().lower()
         header = str(got.get("header") or "").strip().lower()
@@ -3271,6 +3343,20 @@ class FacebookWorker:
         'div[role="button"][aria-label="Close"]',
     )
 
+    @staticmethod
+    def _is_post_dialog_close(loc) -> bool:
+        """True when a Close button belongs to a dialog that shows a post / comments (Facebook opens a
+        post link as a dialog over the Home feed). Live fault 12 Dec: popup cleanup pressed that X, the
+        post vanished, only the feed was left and every comment said "comment box not found" (the real
+        snapshots show the feed with no dialog)."""
+        try:
+            return bool(loc.evaluate(
+                """e => { const d = e.closest('[role="dialog"]'); if (!d) return false;
+                  if (d.querySelector('[role="article"], article, [contenteditable="true"], [role="textbox"]')) return true;
+                  return /'s (post|photo|video|reel)\\b|write a comment|comment as/i.test((d.innerText || '').slice(0, 400)); }"""))
+        except Exception:
+            return False
+
     def dismiss_known_popups(self, page, ctx=None) -> int:
         """Close harmless popups by themselves (Messenger "Not now",
         restore-chats and notification prompts). Never touches PIN,
@@ -3287,6 +3373,8 @@ class FacebookWorker:
                 try:
                     loc = page.locator(sel).first
                     if loc.count() > 0 and loc.is_visible():
+                        if self._is_post_dialog_close(loc):
+                            continue  # the X of the POST we came to comment on: never close it
                         loc.click(timeout=2000)
                         closed += 1
                         hit = True
@@ -3884,6 +3972,14 @@ class FacebookWorker:
             box = None
             if post_mode:
                 box = self._open_post_box(page, ctx)
+                if box is None and self._why_no_box(page) == "comment box not found":
+                    # The post may have closed (it opens as a dialog over the feed) or not finished
+                    # opening: load it once more and look again before giving up.
+                    snap("comment-box-not-found-first")
+                    _note(ctx, "comment box not found - opening the post again once")
+                    if self._load(page, url, ctx, "post_comment_retry"):
+                        page.wait_for_timeout(3000)
+                        box = self._open_post_box(page, ctx)
                 if box is None:
                     snap("comment-box-not-found")
                     return CommentResult(False, self._why_no_box(page))
@@ -3972,7 +4068,32 @@ class FacebookWorker:
                         snap("comment-pending")
                         return CommentResult(False, PENDING_COMMENT,
                                              posted_url_of(got), pending=True)
-                    return CommentResult(True, "comment posted", posted_url_of(got))
+                    # A published comment ALWAYS has its own permalink
+                    # (timestamp link with comment_id); a Couldn't-post
+                    # bubble or a Pending comment does not (live fault
+                    # 12 Dec, Atharv: "posted" while Facebook showed
+                    # Couldn't post + Pending). No link = not proven.
+                    link = posted_url_of(got)
+                    if not link:
+                        try:
+                            import comment_links
+
+                            seen = comment_links.read_ours(page, text, url)
+                            link = seen.get("posted_url") or ""
+                            if seen.get("ours_failed") and not seen.get("ours_pending"):
+                                snap("comment-couldnt-post")
+                                return CommentResult(False, "Facebook could not post the comment (Try again) - retrying automatically")
+                            if seen.get("ours_pending"):
+                                snap("comment-pending")
+                                return CommentResult(False, PENDING_COMMENT, pending=True)
+                        except Exception:
+                            link = ""
+                    if not link:
+                        snap("comment-unconfirmed")
+                        return CommentResult(
+                            False, "sent but not confirmed - Facebook shows the text but no comment link yet; "
+                                   "it will be checked again, never posted twice")
+                    return CommentResult(True, "comment posted", link)
                 if i == 3 and got.get("inBox"):
                     # Enter left the text in the box (mention
                     # autocomplete swallowed it, or Enter-to-send is

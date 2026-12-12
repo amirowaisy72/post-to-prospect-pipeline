@@ -1574,6 +1574,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                   sendsToday: entry.sendsToday ?? 0,
                   sendsTodayDate: new Date().toISOString().slice(0, 10),
                   stableMode: entry.stableMode ?? null,
+                  rest: entry.rest ?? null,
                 },
               };
             }

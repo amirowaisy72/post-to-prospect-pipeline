@@ -92,9 +92,12 @@ def pause_account(account_id: str, reason: str = "checkpoint",
     account_id = (account_id or "").strip()
     if not account_id:
         return
-    until = datetime.now(timezone.utc) + timedelta(hours=hours)
-    db.set_setting(f"accountPauseUntil:{account_id}", until.isoformat())
-    db.set_setting(f"accountPauseReason:{account_id}", (reason or "checkpoint")[:200])
+    # One entry point for every account limit: stops all work on the
+    # account at once and records WHICH limit and WHEN it resumes
+    # (naturally, slightly random) for the account status.
+    import account_health
+
+    account_health.rest(account_id, account_health.kind_for_failure(reason), detail=reason, hours=hours)
 
 
 def account_paused(account_id: str) -> bool:
@@ -638,6 +641,10 @@ _ACCOUNT_ERROR_MARKERS = (
     "group_joined", "comment cap", "friend-request cap",
     "friend request cap", "paused", "session expired", "session-empty",
     "no agent linked", "sidecar", "agent is busy", "502",
+    # a comment that keeps failing on THIS account's browser (12 Dec: Rk Smart Investor, 14 tries of
+    # "page did not load", never handed to another account)
+    "page did not load", "comment box not found", "must join the group", "session empty",
+    "reply box under their comment did not open",
 )
 _PERSON_TERMINAL_MARKERS = (
     "cannot be messaged", "can't be messaged", "can not be messaged",
@@ -836,7 +843,13 @@ def queued_contact_clients(account_id: str | None = None) -> list[dict]:
 
 def _feasible(rec: dict) -> list[str]:
     out = []
-    if (rec.get("comment_url") or rec.get("post_url")) and rec.get("group_joined") is not False:
+    import comment_links
+
+    # A profile link is NOT a comment target (Priya, 12 Dec: a member-scan match had only her profile
+    # link, so a "comment" was planned and "sent" with nothing to comment under).
+    has_target = bool(comment_links.clean_link(rec.get("comment_url") or "")
+                      or comment_links.clean_link(rec.get("post_url") or ""))
+    if has_target and rec.get("group_joined") is not False:
         out.append("comment")
     if rec.get("profile_url"):
         out.append("messenger")
@@ -1001,6 +1014,68 @@ def choose_strategy(thread_id: str, generate=None, model: str = "", ollama_url: 
 
 # ----------------------------------------------------------------- plan ---
 
+def phantom_done(thread_id: str, rec: dict | None = None) -> bool:
+    """True when a chat is marked done although it never really
+    finished: no agent message was ever sent, the person never replied
+    or declined (no outcome), the client did not opt out, and the
+    outreach record still has a contact to make. Such a 'done' came
+    from a watch-list sync, not from the conversation."""
+    rec = rec if rec is not None else _load(thread_id)
+    if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+        return False
+    if rec.get("contact_state") == "sent":
+        return False
+    thread = db.get_chat_thread(thread_id) or {}
+    if thread.get("status") not in ("done", "completed"):
+        return False
+    if (thread.get("outcome") or "").strip() or thread.get("first_sent_at"):
+        return False
+    try:
+        if any(m.get("role") == "agent" and m.get("delivery") in ("sent", "maybe-sent")
+               for m in db.list_chat_messages(thread_id)):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return not _really_replied(thread_id)
+
+
+def has_unmade_contact(thread_id: str) -> bool:
+    """A registered client whose first approach is not delivered yet."""
+    rec = _load(thread_id)
+    if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+        return False
+    if rec.get("contact_state") == "sent":
+        return False
+    try:
+        if any(m.get("role") == "agent" and m.get("delivery") in ("sent", "maybe-sent")
+               for m in db.list_chat_messages(thread_id)):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def revive_phantom_done(thread_id: str) -> bool:
+    """Put a phantom-done chat back to 'starting' so its approach can run."""
+    try:
+        db.set_chat_thread(thread_id, status="starting")
+        _event(thread_id, "info",
+               "This chat was wrongly marked done before anything was sent - "
+               "restored, the approach continues")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def revive_all_phantom_done() -> int:
+    """Startup repair: every phantom-done chat of a registered client."""
+    n = 0
+    for row in db.list_chat_threads():
+        if row.get("status") in ("done", "completed") and phantom_done(row["id"]):
+            n += revive_phantom_done(row["id"])
+    return n
+
+
 def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
     """The single next action for this client. Pure read; dispatch() acts."""
     rec = _load(thread_id)
@@ -1019,6 +1094,13 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
                 "reason": f"account paused ({account_pause_reason(rec.get('account_id') or '')}) - "
                           "complete the Facebook check; another account will try"}
     thread = db.get_chat_thread(thread_id) or {}
+    if thread.get("status") in ("done", "completed") and phantom_done(thread_id, rec):
+        # A chat that never started was marked done by a watch-list
+        # sync (live fault 12 Dec: Abhijit, Nhlaka, Jenix sat at
+        # "Held: queued" forever because plan() skipped "chat is
+        # done"). Nothing was ever sent and nobody declined: revive it.
+        revive_phantom_done(thread_id)
+        thread = db.get_chat_thread(thread_id) or {}
     if thread.get("status") in ("done", "completed"):
         return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
     friend = merged_friend_status(rec)

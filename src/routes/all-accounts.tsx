@@ -967,6 +967,11 @@ function AllAccounts() {
                         {entry.stableMode.nextDueKind ? ` (${entry.stableMode.nextDueKind})` : ""}
                       </p>
                     )}
+                    {entry?.rest?.resting && (
+                      <p className="mt-1 text-sm text-amber-500">
+                        {tr("Account health")}: {entry.rest.text}
+                      </p>
+                    )}
                     {entry?.lastError && <p className="mt-1 text-sm text-destructive">{entry.lastError}</p>}
                   </li>
                 );
