@@ -3331,7 +3331,7 @@ class FacebookWorker:
       const arts = Array.from(document.querySelectorAll('article, div[role="article"]'));
       const outside = (root) => { const c = root.cloneNode(true);
         c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
-      let target = null, oursFound = false, oursPending = false, replies = [], reactions = 0, hrefs = [];
+      let target = null, oursFound = false, oursPending = false, oursFailed = false, replies = [], reactions = 0, hrefs = [];
       for (const a of arts) {
         const label = (a.getAttribute('aria-label') || '').toLowerCase();
         const text = (a.innerText || '').replace(/\s+/g, ' ').toLowerCase();
@@ -3348,6 +3348,8 @@ class FacebookWorker:
           const markerRe = /^\s*(pending|your comment is pending|waiting for|submitted for approval|pending approval)\b/i;
           oursPending = /\bpending\b|waiting for approval|submitted for approval/i.test(a.innerText || '')
             || sibs.some(t => markerRe.test(t) && t.trim().length <= 80);
+          const failedRe = /couldn['\u2019]?t post your comment|could not post your comment|comment failed to post/i;
+          oursFailed = failedRe.test(a.innerText || '') || sibs.some(t => failedRe.test(t));
           hrefs = Array.from(a.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '');
           const m = text.match(/(\d+)\s*(reaction|like)/);
           if (m) reactions = parseInt(m[1], 10);
@@ -3366,7 +3368,7 @@ class FacebookWorker:
           }
         }
       }
-      return {found: !!target, oursFound: oursFound, oursPending: oursPending, replies: replies, reactions: reactions, hrefs: hrefs};
+      return {found: !!target, oursFound: oursFound, oursPending: oursPending, oursFailed: oursFailed, replies: replies, reactions: reactions, hrefs: hrefs};
     }"""
 
     def read_comment_activity(self, page, url: str, our_text: str, ctx) -> dict:
@@ -3374,7 +3376,7 @@ class FacebookWorker:
         under their comment, reactions on ours. Best effort; never raises.
         ``ours_pending`` means our text is on the page but Facebook is
         holding it for approval — found, NOT published."""
-        out = {"ours_found": False, "ours_pending": False, "replies": [], "reactions": 0,
+        out = {"ours_found": False, "ours_pending": False, "ours_failed": False, "replies": [], "reactions": 0,
                "found": False, "posted_url": "", "permalink": ""}
         try:
             if not url or not self._load(page, url, ctx, "comment_activity"):
@@ -3397,6 +3399,7 @@ class FacebookWorker:
             out["declined"] = self.comment_declined(page, our_text)
             out["ours_found"] = bool(got.get("oursFound"))
             out["ours_pending"] = bool(got.get("oursPending"))
+            out["ours_failed"] = bool(got.get("oursFailed"))
             out["replies"] = got.get("replies") or []
             out["reactions"] = int(got.get("reactions") or 0)
             out["found"] = bool(got.get("found"))
@@ -3659,6 +3662,7 @@ class FacebookWorker:
         shown: !!ours,
         inBox: !!box && norm(box.textContent).indexOf(probe) !== -1,
         pending: /\bpending\b|submitted for approval|waiting for (admin )?approval/i.test(scopedPendingText),
+        failed: !!ours && /couldn['\u2019]?t post your comment|could not post your comment|comment failed to post/i.test((ours.innerText || '') + ' ' + sibs.join(' ')),
         pendingNotice: /your comment is pending|pending (admin )?approval|submitted for approval|waiting for (admin )?approval/i.test(document.body.innerText || ''),
         hrefs: ours ? Array.from(ours.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '') : [],
       };
@@ -3903,6 +3907,24 @@ class FacebookWorker:
                     except Exception:
                         pass
                     got = state()
+                    if got.get("failed"):
+                        # "Couldn't post your comment. Try again" - the
+                        # text showing is a local failure bubble, NOT a
+                        # posted comment (Atharv). Press Facebook's own
+                        # Try again once, then re-read truthfully.
+                        try:
+                            import comment_links
+
+                            if comment_links.click_retry_failed(page, text):
+                                _note(ctx, "Facebook could not post the comment - pressed Try again")
+                                page.wait_for_timeout(4000)
+                                got = state()
+                        except Exception:
+                            pass
+                        if got.get("failed"):
+                            snap("comment-couldnt-post")
+                            return CommentResult(
+                                False, "Facebook could not post the comment (Try again) - retrying automatically")
                     if got.get("pending") or self._ours_pending(page, text, ctx, name):
                         snap("comment-pending")
                         return CommentResult(False, PENDING_COMMENT,

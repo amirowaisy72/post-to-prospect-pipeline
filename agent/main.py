@@ -4412,7 +4412,7 @@ def _hold_code(row: dict, action: dict | None, rec: dict | None = None) -> str:
         if state == "review":
             return "review"
         if state in ("queued", "approved"):
-            return "route-comment"
+            return "queued"  # approach queued/starting, not "held"
     if row.get("unverified"):
         return "verifying"
     if rec:
@@ -4420,7 +4420,7 @@ def _hold_code(row: dict, action: dict | None, rec: dict | None = None) -> str:
         if friend in ("sent", "pending", "already") and not rec.get("strategy"):
             return "wait-acceptance"
         if rec.get("strategy") == "comment" and rec.get("contact_state") not in ("started", "sent"):
-            return "route-comment"
+            return "queued"  # comment approach chosen, dispatch starting
         if rec.get("last_contact_error"):
             return "queued"
         if rec.get("contact_state") in ("started", "sent"):

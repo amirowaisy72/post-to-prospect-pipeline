@@ -178,7 +178,7 @@ const REASON_LABEL: Record<HoldReason, string> = {
   gate: "send gate",
   cap: "daily cap",
   review: "needs your review",
-  "route-comment": "route is comment",
+  "route-comment": "comment approach queued",
   "route-messenger": "route is Messenger",
   "wait-acceptance": "waiting for friend acceptance",
   "wrong-account": "wrong account",

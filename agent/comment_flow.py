@@ -533,6 +533,13 @@ DECLINED = "Facebook declined the comment - open it on Facebook and press See fe
 # Same text as facebook.PENDING_COMMENT.
 PENDING = "comment is pending - waiting for group admin approval"
 
+# Facebook's local failure bubble: "Couldn't post your comment.
+# Try again / Edit / Report bug" (Atharv, 12 Dec). The comment never
+# reached Facebook; a second older comment of ours may sit Pending
+# beside it. Truth: not sent, not pending - retry (Try again first,
+# else re-post after backoff; the failed bubble is not a duplicate).
+COULDNT_POST = "Facebook could not post the comment (Try again) - retrying automatically"
+
 
 def _is_pending(detail: str) -> bool:
     """A pending outcome, from this code or the worker's own wording."""
@@ -710,7 +717,36 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
         except Exception:
             found = None
         extra: dict = {}
-        if found and found.get("declined"):
+        if found and found.get("ours_failed") and not found.get("ours_pending"):
+            # Our text is only a couldn't-post bubble: press Try again
+            # on that exact bubble; if it still fails, fall through to
+            # the retryable-failure path (never "already there").
+            retried = False
+            try:
+                import comment_links
+
+                retried = comment_links.click_retry_failed(page, text)
+            except Exception:
+                retried = False
+            if retried:
+                try:
+                    page.wait_for_timeout(4000)
+                except Exception:
+                    pass
+                try:
+                    found = worker.read_comment_activity(
+                        page, posted_url_of(a["thread_id"], a) or target, text, ctx) or found
+                except Exception:
+                    pass
+            if found.get("ours_pending"):
+                ok, detail = False, PENDING
+                extra = {"posted_url": found.get("posted_url") or found.get("permalink") or ""}
+            elif found.get("ours_found") and not found.get("ours_failed"):
+                ok, detail = True, "already there"
+                extra = {"posted_url": found.get("posted_url") or found.get("permalink") or ""}
+            else:
+                ok, detail = False, COULDNT_POST
+        elif found and found.get("declined"):
             ok, detail = False, DECLINED
         elif found and found.get("ours_pending"):
             # Our text is on the page but Facebook is holding it for
@@ -931,6 +967,16 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
                 shot = shots.save(page, tid, "comment-rejected")
                 db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
+            elif act.get("ours_failed") and not act.get("ours_pending"):
+                # Couldn't-post bubble, not pending and not published:
+                # back to approved so post_pass presses Try again /
+                # re-posts after backoff instead of verifying forever.
+                db.upsert_comment_action(tid, state="approved", last_error=COULDNT_POST)
+                _set_retry_in(tid, _backoff_for_attempt(int(a.get("attempts") or 0) + 1))
+                shot = shots.save(page, tid, "comment-failed")
+                db.add_chat_event(tid, "retry",
+                                  "Facebook could not post the comment (Try again) - retrying automatically",
+                                  shot=shot)
             elif act.get("ours_found") and not act.get("ours_pending"):
                 db.upsert_comment_action(tid, state="posted", last_error="",
                                          commented_at=a.get("commented_at") or _iso(now),
@@ -960,6 +1006,17 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
             shot = shots.save(page, tid, "comment-rejected")
             db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
+            continue
+        if act.get("ours_failed") and not act.get("ours_pending"):
+            # Legacy truth repair: marked "posted" but Facebook shows
+            # only a couldn't-post bubble - not sent. Re-approve so
+            # post_pass retries it (Try again on the bubble first).
+            db.upsert_comment_action(tid, state="approved", last_error=COULDNT_POST)
+            _set_retry_in(tid, _backoff_for_attempt(int(a.get("attempts") or 0) + 1))
+            shot = shots.save(page, tid, "comment-failed")
+            db.add_chat_event(tid, "retry",
+                              "Facebook could not post the comment (Try again) - retrying automatically",
+                              shot=shot)
             continue
         if act.get("ours_pending"):
             # Legacy truth repair (Atharv): an action marked "posted"

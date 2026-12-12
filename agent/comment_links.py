@@ -278,6 +278,22 @@ def pick_box_label(labels, mode: str):
     return blank[-1] if blank else None
 
 
+_FAILED_RE = re.compile(
+    r"couldn'?t post your comment|could not post your comment|"
+    r"comment failed to post|failed to post.*comment", re.I)
+
+
+def failed_near(article_text: str, sibling_texts=()) -> bool:
+    """Facebook's local failure bubble ("Couldn't post your comment.
+    Try again / Edit / Report bug", Atharv 12 Dec): the comment never
+    reached Facebook, yet its text sits in an article looking posted.
+    Scoped to OUR article + adjacent siblings, never page-wide."""
+    if _FAILED_RE.search((article_text or "").replace("\u2019", "'")):
+        return True
+    return any(_FAILED_RE.search((t or "").replace("\u2019", "'"))
+               for t in (sibling_texts or ()))
+
+
 def pending_near(article_text: str, sibling_texts=()) -> bool:
     """Pending marker in OUR article or an adjacent sibling only.
     Never page-wide: another held comment / a post saying 'pending'
@@ -334,7 +350,7 @@ READ_OURS_JS = r"""(arg) => {
   const pendingRe = /\bpending\b|waiting for (the )?(group )?admin|submitted for approval|waiting for approval|pending approval/i;
   const outside = (root) => { const c = root.cloneNode(true);
     c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
-  const out = {found: false, oursFound: false, oursPending: false, permalink: '', hrefs: []};
+  const out = {found: false, oursFound: false, oursPending: false, oursFailed: false, permalink: '', hrefs: []};
   if (!probe) return out;
   for (const a of document.querySelectorAll('article, div[role="article"]')) {
     if (norm(outside(a)).indexOf(probe) === -1) continue;
@@ -345,6 +361,8 @@ READ_OURS_JS = r"""(arg) => {
     const markerRe = /^\s*(pending|your comment is pending|waiting for|submitted for approval|pending approval)\b/i;
     out.oursPending = pendingRe.test(a.innerText || '')
       || sibs.some(t => markerRe.test(t) && t.trim().length <= 80);
+    const failedRe = /couldn['\u2019]?t post your comment|could not post your comment|comment failed to post/i;
+    out.oursFailed = failedRe.test(a.innerText || '') || sibs.some(t => failedRe.test(t));
     out.hrefs = Array.from(a.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '');
     try { a.scrollIntoView({block: 'center'}); } catch (e) {}
     a.setAttribute('data-lh-ours', '1');
@@ -430,8 +448,39 @@ def read_ours(page, our_text: str, base_url: str = "") -> dict:
     url = got.get("permalink") or extract_permalink(got.get("hrefs") or [], base_url)
     return {"ours_found": bool(got.get("oursFound") or got.get("found")),
             "ours_pending": bool(got.get("oursPending")),
+            "ours_failed": bool(got.get("oursFailed")),
             "posted_url": url if has_comment_id(url) else ""}
 
 
 def click_send_button(page) -> bool:
     return _eval(page, SEND_BUTTON_JS) is True
+
+
+# Press Facebook's own "Try again" on OUR failed comment bubble
+# (scoped: the article holding our probe text, or its adjacent
+# sibling carrying the couldn't-post notice). Never a page-wide
+# Try again (another comment's failure is not ours to retry).
+RETRY_FAILED_JS = r"""(arg) => {
+  const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+  const probe = norm(arg && arg.ours).slice(-40);
+  const failedRe = /couldn['\u2019]?t post your comment|could not post your comment/i;
+  const outside = (root) => { const c = root.cloneNode(true);
+    c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
+  for (const a of document.querySelectorAll('article, div[role="article"]')) {
+    if (probe && norm(outside(a)).indexOf(probe) === -1) continue;
+    const roots = [a, a.previousElementSibling, a.nextElementSibling].filter(Boolean);
+    if (!roots.some(r => failedRe.test(r.innerText || ''))) continue;
+    for (const r of roots) {
+      for (const b of r.querySelectorAll('[role="button"], button, a, span')) {
+        if (/^try again$/i.test((b.innerText || '').trim())) { b.click(); return true; }
+      }
+    }
+    return false;
+  }
+  return false;
+}"""
+
+
+def click_retry_failed(page, our_text: str) -> bool:
+    """Press Try again on our couldn't-post bubble. Best effort."""
+    return _eval(page, RETRY_FAILED_JS, {"ours": our_text or ""}) is True
