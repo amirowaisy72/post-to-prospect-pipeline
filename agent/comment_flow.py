@@ -155,12 +155,18 @@ def posted_url_of(thread_id: str, action: dict | None = None) -> str:
     """OUR comment's permalink, once extracted. Stored in settings
     (comment_actions has no posted_url column yet — db integration);
     an action dict carrying the field wins when the column lands."""
-    if action and (action.get("posted_url") or ""):
-        return action["posted_url"]
+    import comment_links
+
+    for cand in ((action or {}).get("posted_url") or "",):
+        if comment_links.has_comment_id(cand):
+            return cand
     try:
-        return db.get_setting(f"commentPostedUrl:{thread_id}", "") or ""
+        stored = db.get_setting(f"commentPostedUrl:{thread_id}", "") or ""
     except Exception:  # noqa: BLE001
-        return ""
+        stored = ""
+    # Legacy rows can hold a profile link here; only a real comment
+    # permalink counts as OUR exact comment link.
+    return stored if comment_links.has_comment_id(stored) else ""
 
 
 def _store_posted_url(thread_id: str, url: str) -> str:
@@ -214,6 +220,11 @@ def acceptable_comment(text: str, previous: list[str] | None = None, approved: b
         return False, "too long"
     if len(re.findall(r"[.!?。！？]+(?:\s|$)", t)) > 4 or t.count("\n") > 2:
         return False, "more than 1-2 short lines"
+    if re.search(r"member scan match\b", t, re.I) or re.match(r"[^.!?]{1,60}\bwrote\s*:", t, re.I):
+        # Internal matcher note echoed as a quote (Priya's posted
+        # comment literally began "Priya Sharma wrote: Member scan
+        # match: ..."). Never postable, whoever approved it.
+        return False, "quotes the member-scan note as their words"
     if _LINK_RE.search(t):
         return False, "contains a link"
     if _PHONE_RE.search(t) or _CONTACT_RE.search(t):
@@ -249,6 +260,10 @@ def build_comment_prompt(
     if (end_goal or "").strip():
         lines.append(f"Goal: {end_goal.strip()[:300]}")
     kind = is_post_author.strip().lower() if isinstance(is_post_author, str) else ("post" if is_post_author else "comment")
+    if re.search(r"member scan match\b", their_text or "", re.I):
+        # Stale rows carry the scan note under post/comment kind too;
+        # it is never their words, whatever the stored kind says.
+        kind = "member"
     if kind in ("reaction", "liker", "reactor"):
         lines.append(
             f"{profile_name} reacted to (liked) a post about: “{(their_text or '').strip()[:400]}”. "
@@ -262,7 +277,7 @@ def build_comment_prompt(
         # echoed "Member scan match: ..." back at them (Priya
         # Sharma). Never quote the scan note as their words; it is
         # only background on what their profile shows.
-        scan_note = re.sub(r"^\s*member scan match\s*:?\s*", "", (their_text or "").strip(), flags=re.I)
+        scan_note = re.sub(r"^.*?member scan match\s*:?\s*", "", (their_text or "").strip(), flags=re.I | re.S)
         lines.append(
             f"{profile_name}'s public profile matched the search — they wrote nothing here, "
             "so never claim they wrote or asked anything, and never quote the scan note as their words."
@@ -580,8 +595,7 @@ def effective_kind(action: dict) -> str:
     import comment_links
 
     kind = comment_links.normalize_kind(action.get("source_type"))
-    if kind == "comment" and re.match(r"\s*member scan match\b",
-                                      action.get("their_text") or "", re.I):
+    if re.search(r"member scan match\b", action.get("their_text") or "", re.I):
         return "member"
     return kind
 
@@ -1019,10 +1033,23 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
         db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing" if read_folders
                           else "Checked the comment on Facebook: nothing yet")
         # (a)(b) replies and reactions under the comment
-        try:
-            act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"), a.get("posted_text") or "", ctx) or {}
-        except Exception:
-            act = {}
+        import comment_links
+
+        check_url = posted_url_of(tid, a) or comment_links.target_url(a)
+        act = {}
+        if check_url:  # legacy profile-only target: never open the profile as "the comment"
+            try:
+                act = worker.read_comment_activity(page, check_url, a.get("posted_text") or "", ctx) or {}
+            except Exception:
+                act = {}
+        found_url = act.get("posted_url") or act.get("permalink") or ""
+        if found_url and not posted_url_of(tid, a):
+            _store_posted_url(tid, found_url)
+            proof = _proof(page, tid, a.get("posted_text") or "", check_url,
+                           "comment-sent", found_url)
+            db.add_chat_event(tid, "comment", "Comment checked on Facebook - exact comment link captured",
+                              shot=proof["proof_link_shot"] or proof["proof_shot"],
+                              url=_proof_url(a, proof["posted_url"], check_url))
         if act.get("declined"):
             db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
             shot = shots.save(page, tid, "comment-rejected")

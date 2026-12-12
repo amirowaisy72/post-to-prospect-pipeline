@@ -3946,20 +3946,33 @@ def _message_view(m):
     }
 
 
+def _event_url(e) -> str:
+    url = e.get("url") or ""
+    if e.get("kind") == "comment":
+        import comment_links
+
+        return comment_links.clean_link(url)
+    return url
+
+
 def _comment_view(a):
     if not a:
         return None
+    import comment_links
+
+    posted = a.get("posted_url") or db.get_setting(
+        f"commentPostedUrl:{a.get('thread_id') or ''}", "") or ""
     return {
         "state": a["state"],
         "draft": a.get("draft") or "",
         "postedText": a.get("posted_text") or "",
         "review": bool(a.get("review")),
-        "commentUrl": a.get("comment_url") or "",
-        # OUR comment's exact permalink once posted (Check on
-        # Facebook must open this, not the target's link).
-        "postedUrl": a.get("posted_url") or db.get_setting(
-            f"commentPostedUrl:{a.get('thread_id') or ''}", "") or "",
-        "postUrl": a.get("post_url") or "",
+        # Legacy rows stored the person's PROFILE as the comment/post
+        # link (Priya): never hand that to the UI as "Check it on
+        # Facebook" - only an exact comment or the real post.
+        "commentUrl": comment_links.clean_link(a.get("comment_url") or ""),
+        "postedUrl": posted if comment_links.has_comment_id(posted) else "",
+        "postUrl": comment_links.clean_link(a.get("post_url") or ""),
         "lastError": a.get("last_error") or "",
         "commentedAt": a.get("commented_at"),
     }
@@ -4627,7 +4640,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60, 
                 "friendStatus": friend_auto.status_for(row)["state"],
                 "friendDetail": friend_auto.status_for(row)["detail"],
                 "events": [
-                    {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "", "url": e.get("url") or "",
+                    {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "", "url": _event_url(e),
                      "resolved": e["id"] in resolved,
                      "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 and e.get("kind") != "check" else "")}
                     for e in events
