@@ -11,9 +11,14 @@ One durable record per client thread, stored in the existing settings table
    by the friend state (final-overview approach order): accepted
    (``friends``) -> a situational first Messenger message; sent/pending
    (not accepted yet) -> situational comment engagement under their
-   comment/post inviting them toward Messenger, never a direct Messenger
-   first message. Pending with no comment/post target waits for
-   acceptance. If acceptance arrives before contact starts, the route
+   comment/post inviting them toward Messenger. Pending with no
+   comment/post target may still get a direct first Messenger message,
+   but only within a small daily per-account quota (Facebook lets a
+   few first messages through to new clients; owner note 12 Dec 2026,
+   Nhlaka held at "waiting for friend acceptance" all day). Once that
+   quota is used, the client waits for acceptance — with Messenger
+   screenshot proof + link on the timeline for double-verification.
+   If acceptance arrives before contact starts, the route
    switches to Messenger; a contact already started is never switched or
    duplicated. The first account to claim a person owns them: no second
    account may friend, comment or message the same person.
@@ -48,6 +53,12 @@ STRATEGIES = ("comment", "messenger")
 FRIEND_OK = ("sent", "pending", "already", "friends")
 FRIEND_ACCEPTED = ("friends",)
 FRIEND_PENDING = ("sent", "pending", "already")
+# Direct first Messenger messages to clients whose friend request is
+# still unaccepted AND who have no comment/post target to engage
+# under: a small quantity per account per day, never unlimited
+# (Facebook message-request limits). Comment-feasible clients still
+# go comment-first; this quota only rescues the wait-only ones.
+PRE_ACCEPTANCE_MESSENGER_DAILY_CAP = 3
 # Friend states that end outreach for this person entirely.
 FRIEND_SKIP = ("blocked", "unavailable")
 TERMINAL_STAGES = ("opted_out", "blocked", "unavailable", "duplicate", "reported")
@@ -771,6 +782,22 @@ def _situation(rec: dict) -> str:
     return "their comment states their situation"
 
 
+def pre_acceptance_messenger_used(account_id: str, exclude_thread_id: str = "") -> int:
+    """Limited pre-acceptance first messages already dispatched today
+    (UTC, like the other daily caps) for this account."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    return sum(
+        1 for rec in list_records(account_id or "")
+        if rec.get("pre_acceptance_messenger_on") == today
+        and (rec.get("thread_id") or "") != (exclude_thread_id or ""))
+
+
+def pre_acceptance_messenger_remaining(rec: dict) -> int:
+    used = pre_acceptance_messenger_used(
+        rec.get("account_id") or "", rec.get("thread_id") or "")
+    return max(0, PRE_ACCEPTANCE_MESSENGER_DAILY_CAP - used)
+
+
 def route_for(rec: dict) -> tuple[str, str]:
     """(route, rationale) from the friend state alone.
 
@@ -836,9 +863,21 @@ def route_for(rec: dict) -> tuple[str, str]:
             return "comment", (f"Friend request sent but not accepted yet, so comment "
                                f"engagement toward Messenger fits (no direct Messenger "
                                f"first): {_situation(rec)}.")
+        if "messenger" in feasible and pre_acceptance_messenger_remaining(rec) > 0:
+            # Some new clients CAN receive a first message before
+            # acceptance, in a small quantity (owner, 12 Dec 2026).
+            # Use that limited quota instead of holding the client
+            # at "waiting for friend acceptance" all day (Nhlaka).
+            return "messenger", (
+                f"Friend request sent but not accepted yet and there is no "
+                f"comment/post target, so a limited first Messenger message "
+                f"fits (small daily quota per account, "
+                f"{pre_acceptance_messenger_remaining(rec)} left today): "
+                f"{_situation(rec)}.")
         return "wait", ("Friend request sent but not accepted yet and there is no "
-                        "comment/post target to engage under - waiting for acceptance "
-                        "before any Messenger message.")
+                        "comment/post target to engage under, and today's limited "
+                        "pre-acceptance Messenger quota for this account is used - "
+                        "waiting for acceptance before any Messenger message.")
     return "", "Friend request goes before any outreach."
 
 
@@ -847,7 +886,7 @@ def choose_strategy(thread_id: str, generate=None, model: str = "", ollama_url: 
 
     ``generate``/``model`` are accepted for caller compatibility; the
     approach order is a fixed safety rule, not a model choice, so no AI
-    answer can send a direct Messenger message to an unaccepted request.
+    answer can widen the limited pre-acceptance Messenger quota.
     A route is re-chosen when acceptance arrives before contact starts;
     a started/sent contact is never switched."""
     with _LOCK:
@@ -1229,6 +1268,13 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
         from datetime import datetime as _dt
 
         rec["contact_queued_at"] = _dt.now(timezone.utc).isoformat()
+        if step["action"] == "messenger" \
+                and merged_friend_status(rec) in FRIEND_PENDING:
+            # Counts against today's small pre-acceptance quota the
+            # moment it is dispatched, success or failure — Facebook
+            # saw the attempt either way.
+            rec["pre_acceptance_messenger_on"] = \
+                _dt.now(timezone.utc).date().isoformat()
         _save(rec)
     try:
         result = callback(_load(thread_id))

@@ -1003,7 +1003,7 @@ function InboxPage() {
   // Messages and small system lines ("Commented on post 10:15") in one timeline.
   type TimelineRow =
     | { kind: "msg"; at: string; m: ChatMessage }
-    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean } }
+    | { kind: "event"; at: string; e: { id: string; kind: string; text: string; createdAt: string; shot?: string; url?: string; resolved?: boolean } }
     | { kind: "comment"; at: string };
   const posted = selLive?.comment?.postedText ? selLive.comment : null;
   // Routine watch checks ("Checked Inbox, Requests and Spam:
@@ -1730,22 +1730,34 @@ function InboxPage() {
                             </>
                           )}
                         </p>
-                        {row.e.shot && (
-                          <div className="flex justify-center py-1">
-                            <button
-                              type="button"
-                              className="overflow-hidden rounded border bg-muted"
-                              onClick={() => setShotOpen(row.e.shot ?? null)}
-                              title={t(proofLabelForEvent(row.e.kind) ?? "Open the screenshot")}
-                            >
-                              <img
-                                src={shotUrl(state.settings.agentUrl, row.e.shot)}
-                                alt={t(proofLabelForEvent(row.e.kind) ?? "Screenshot of the problem")}
-                                data-proof-kind={row.e.kind}
-                                className="h-14 w-24 cursor-zoom-in object-cover object-top"
-                                loading="lazy"
-                              />
-                            </button>
+                        {(row.e.shot || row.e.url) && (
+                          <div className="flex flex-col items-center gap-1 py-1">
+                            {row.e.shot && (
+                              <button
+                                type="button"
+                                className="overflow-hidden rounded border bg-muted"
+                                onClick={() => setShotOpen(row.e.shot ?? null)}
+                                title={t(proofLabelForEvent(row.e.kind) ?? "Open the screenshot")}
+                              >
+                                <img
+                                  src={shotUrl(state.settings.agentUrl, row.e.shot)}
+                                  alt={t(proofLabelForEvent(row.e.kind) ?? "Screenshot of the problem")}
+                                  data-proof-kind={row.e.kind}
+                                  className="h-14 w-24 cursor-zoom-in object-cover object-top"
+                                  loading="lazy"
+                                />
+                              </button>
+                            )}
+                            {/* Proof screenshot + its exact Facebook link,
+                                so the issue can be physically double-verified.
+                                Old events have no stored url: fall back to
+                                this chat's comment/post link. */}
+                            <FbLink
+                              url={row.e.url || posted?.postedUrl || posted?.commentUrl}
+                              fallbackUrl={posted?.postUrl}
+                              label={t("Check it on Facebook")}
+                              stop={false}
+                            />
                           </div>
                         )}
                       </div>

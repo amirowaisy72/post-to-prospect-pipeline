@@ -252,6 +252,7 @@ CREATE TABLE IF NOT EXISTS chat_events (
     text TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     shot TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
     count INTEGER NOT NULL DEFAULT 1
 );
 -- Round 4: bogus messages that were deleted (the app removes them too).
@@ -398,6 +399,10 @@ def init_db(path=None) -> Path:
             conn.execute("ALTER TABLE chat_events ADD COLUMN shot TEXT NOT NULL DEFAULT ''")
         if "count" not in ecols:
             conn.execute("ALTER TABLE chat_events ADD COLUMN count INTEGER NOT NULL DEFAULT 1")
+        if "url" not in ecols:
+            # Proof events carry the exact Facebook link beside the
+            # screenshot so the owner can physically double-verify.
+            conn.execute("ALTER TABLE chat_events ADD COLUMN url TEXT NOT NULL DEFAULT ''")
         scols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
         for col, ddl in (
             ("join_state", "TEXT NOT NULL DEFAULT ''"),
@@ -991,9 +996,11 @@ def list_chat_messages(thread_id):
     return [dict(r) for r in rows]
 
 
-def add_chat_event(thread_id, kind, text, created_at=None, shot=""):
+def add_chat_event(thread_id, kind, text, created_at=None, shot="", url=""):
     """One timeline line of a chat (system line, not a message).
-    ``shot`` = file name of a screenshot taken at that moment (Round 3)."""
+    ``shot`` = file name of a screenshot taken at that moment (Round 3);
+    ``url`` = the exact Facebook link the proof screenshot belongs to,
+    shown clickable beside it for physical double-verification."""
     from datetime import datetime, timezone
 
     created_at = created_at or datetime.now(timezone.utc).isoformat()
@@ -1012,13 +1019,13 @@ def add_chat_event(thread_id, kind, text, created_at=None, shot=""):
                     # no meaningless "(tried N times)" counter.
                     new_count = 1 if kind == "check" else r["count"] + 1
                     conn.execute(
-                        "UPDATE chat_events SET count=?, text=?, created_at=?, shot=CASE WHEN ?='' THEN shot ELSE ? END WHERE id=?",
-                        (new_count, text or "", created_at, shot or "", shot or "", r["id"]),
+                        "UPDATE chat_events SET count=?, text=?, created_at=?, shot=CASE WHEN ?='' THEN shot ELSE ? END, url=CASE WHEN ?='' THEN url ELSE ? END WHERE id=?",
+                        (new_count, text or "", created_at, shot or "", shot or "", url or "", url or "", r["id"]),
                     )
                     return
         conn.execute(
-            "INSERT INTO chat_events (id, thread_id, kind, text, created_at, shot) VALUES (?, ?, ?, ?, ?, ?)",
-            (_new_id(), thread_id, kind, text or "", created_at, shot or ""),
+            "INSERT INTO chat_events (id, thread_id, kind, text, created_at, shot, url) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (_new_id(), thread_id, kind, text or "", created_at, shot or "", url or ""),
         )
 
 

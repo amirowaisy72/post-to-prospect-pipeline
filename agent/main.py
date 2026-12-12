@@ -3012,6 +3012,127 @@ def _cross_account_fallback_once() -> int:
     return moved
 
 
+# ------------------------------------------------ held-waiting proof ---
+# A client held at "waiting for friend acceptance" (today's limited
+# pre-acceptance Messenger quota used, no comment target) must still
+# leave Messenger screenshot proof + a clickable Facebook link on the
+# timeline, so the hold can be double-verified physically (owner,
+# 12 Dec 2026, Nhlaka: the hold reason showed with no Messenger
+# screenshot at all). One capture per client per few hours, on the
+# Messenger tab, never blocking dispatch.
+_HELD_PROOF_EVERY_SECONDS = 6 * 3600
+_held_proof_in_flight: set[str] = set()
+_held_proof_lock = threading.Lock()
+
+
+def _held_waiting_clients() -> list[dict]:
+    """Clients honestly held waiting for friend acceptance right now."""
+    out = []
+    for rec in outreach_orchestrator.list_records():
+        if not rec.get("pending_payload") or not rec.get("profile_url"):
+            continue
+        if rec.get("opt_out") or rec.get("stage") in outreach_orchestrator.TERMINAL_STAGES:
+            continue
+        if rec.get("contact_state") in ("started", "sent"):
+            continue
+        friend = outreach_orchestrator.merged_friend_status(rec)
+        if friend not in outreach_orchestrator.FRIEND_PENDING:
+            continue
+        route = outreach_orchestrator.route_for({**rec, "friend_status": friend})[0]
+        if route != "wait":
+            continue
+        out.append(rec)
+    return out
+
+
+def _capture_held_waiting_proof(rec: dict, runner=None) -> dict:
+    """Open this client's Messenger chat on the Messenger tab, save a
+    proof screenshot, and put it on the timeline with the Facebook
+    link. ``runner(account_id, fn(page))`` is injectable for tests."""
+    tid = rec.get("thread_id") or ""
+    acct = rec.get("account_id") or ""
+    profile_url = rec.get("profile_url") or ""
+    row = db.get_chat_thread(tid) or {}
+    known_url = row.get("messenger_thread_url") or ""
+
+    def _cap(page):
+        worker = FacebookWorker()
+        ctx = {"note": agent_log, "should_stop": lambda: False,
+               "profile_name": rec.get("profile_name") or row.get("profile_name") or "",
+               "thread_id": tid}
+        url, detail = known_url, "known chat"
+        if known_url:
+            if not worker._goto(page, known_url, ctx, "held_waiting_proof"):
+                url, detail = "", "chat thread page did not load"
+        if not url:
+            opened, detail = worker.open_chat_with_profile(page, profile_url, ctx)
+            url = opened or ""
+        shot = shots.save(page, tid, "held-waiting-messenger")
+        return {"shot": shot, "url": url or profile_url, "detail": detail}
+
+    if runner is None:
+        def runner(account_id, fn):
+            return BROWSER.run_with_page(
+                _browser_account(account_id), False, fn, tab=TAB_MESSENGER,
+                priority=PRIORITY_BACKGROUND, timeout=120,
+                label=f"held-waiting proof {tid}",
+                dedupe_key=f"held-proof:{tid}")
+    result = runner(acct, _cap) or {}
+    if result.get("shot"):
+        db.add_chat_event(
+            tid, "info",
+            "Held: waiting for friend acceptance - first message not sent yet "
+            "(today's limited pre-acceptance Messenger quota for this account "
+            "is used). Messenger proof screenshot attached; check it on Facebook.",
+            shot=result["shot"], url=result.get("url") or profile_url)
+    return result
+
+
+def _held_waiting_proof_once(runner=None) -> int:
+    """Capture proof for at most one held client per pass (throttled
+    per client), only for accounts this process serves."""
+    for rec in _held_waiting_clients():
+        if not _serves_account(rec.get("account_id") or ""):
+            continue
+        tid = rec.get("thread_id") or ""
+        try:
+            last = float(db.get_setting(f"heldProofAt:{tid}", "0") or 0)
+        except ValueError:
+            last = 0
+        if time.time() - last < _HELD_PROOF_EVERY_SECONDS:
+            continue
+        # Stamp the attempt first: a failing capture must not retry
+        # every pump pass and hog the Messenger tab.
+        db.set_setting(f"heldProofAt:{tid}", str(time.time()))
+        try:
+            result = _capture_held_waiting_proof(rec, runner=runner)
+        except Exception as exc:  # noqa: BLE001 - proof never blocks outreach
+            agent_log(f"held-waiting proof failed for {tid}: {exc}")
+            return 0
+        return 1 if result.get("shot") else 0
+    return 0
+
+
+def _ensure_held_waiting_proof() -> None:
+    """Background proof capture: the pump must never wait on the
+    browser queue for a screenshot."""
+    with _held_proof_lock:
+        if _held_proof_in_flight:
+            return
+        _held_proof_in_flight.add("running")
+
+    def _run():
+        try:
+            _held_waiting_proof_once()
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"held-waiting proof failed: {exc}")
+        finally:
+            with _held_proof_lock:
+                _held_proof_in_flight.discard("running")
+
+    threading.Thread(target=_run, name="held-waiting-proof", daemon=True).start()
+
+
 def _outreach_pump_once(generate=None) -> dict:
     """One integration pass: dispatch queued contacts whose friend
     step succeeded (AI strategy inside dispatch), keep the friend /
@@ -3054,6 +3175,12 @@ def _outreach_pump_once(generate=None) -> dict:
         summary["fallbackMoved"] = _cross_account_fallback_once()
     except Exception as exc:  # noqa: BLE001 - fallback must never stop outreach
         agent_log(f"cross-account fallback failed: {exc}")
+    try:
+        # Held waiting for acceptance: Messenger proof + link on the
+        # timeline (background, throttled, Messenger tab only).
+        _ensure_held_waiting_proof()
+    except Exception as exc:  # noqa: BLE001 - proof must never stop outreach
+        agent_log(f"held-waiting proof failed: {exc}")
     if outreach_orchestrator.pending_friend_clients():
         _ensure_friend_thread()
         summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
@@ -4421,6 +4548,16 @@ def _hold_code(row: dict, action: dict | None, rec: dict | None = None) -> str:
             return "wait-acceptance"
         if rec.get("strategy") == "comment" and rec.get("contact_state") not in ("started", "sent"):
             return "queued"  # comment approach chosen, dispatch starting
+        if rec.get("strategy") == "messenger" and rec.get("contact_state") not in ("started", "sent"):
+            # Limited pre-acceptance Messenger chosen: queued while
+            # today's small quota remains, honestly held once it is used.
+            try:
+                if outreach_orchestrator.route_for(
+                        {**rec, "friend_status": outreach_orchestrator.merged_friend_status(rec)})[0] == "wait":
+                    return "wait-acceptance"
+            except Exception:  # noqa: BLE001 - badge never breaks the poll
+                pass
+            return "queued"
         if rec.get("last_contact_error"):
             return "queued"
         if rec.get("contact_state") in ("started", "sent"):
@@ -4490,7 +4627,7 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60, 
                 "friendStatus": friend_auto.status_for(row)["state"],
                 "friendDetail": friend_auto.status_for(row)["detail"],
                 "events": [
-                    {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "",
+                    {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "", "url": e.get("url") or "",
                      "resolved": e["id"] in resolved,
                      "text": e["text"] + (f" (tried {e['count']} times)" if (e.get("count") or 1) > 1 and e.get("kind") != "check" else "")}
                     for e in events

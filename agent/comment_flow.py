@@ -638,6 +638,26 @@ def _normalise_result(res) -> tuple[bool, str, dict]:
     return bool(ok), str(detail or ""), {}
 
 
+def _proof_url(action: dict, *urls: str) -> str:
+    """Exact Facebook link to show clickable beside a proof/problem
+    screenshot (Rk, 12 Dec: the shot alone was unclear - the owner
+    must be able to open the post/comment and double-verify).
+    Our permalink first, then their comment, then the post."""
+    import comment_links
+
+    cands = [u for u in urls if u]
+    a = action or {}
+    cands += [a.get("posted_url") or "", a.get("comment_url") or "",
+              a.get("post_url") or ""]
+    for u in cands:
+        if u and comment_links.has_comment_id(u):
+            return u
+    for u in cands:
+        if u and not comment_links.is_profile_url(u):
+            return u
+    return ""
+
+
 def _proof(page, thread_id: str, text: str, base_url: str, label: str,
            known_url: str = "") -> dict:
     """Scroll OUR comment into view, extract its permalink, screenshot
@@ -774,7 +794,8 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                            extra.get("posted_url") or extra.get("permalink") or "")
             link = f" {proof['posted_url']}" if proof["posted_url"] else ""
             db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}{link}",
-                              shot=proof["proof_link_shot"] or proof["proof_shot"])
+                              shot=proof["proof_link_shot"] or proof["proof_shot"],
+                              url=_proof_url(a, proof["posted_url"], target))
             LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": True, "detail": detail,
                                       "state": "posted", **proof})
             posted += 1
@@ -791,7 +812,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                            extra.get("posted_url") or extra.get("permalink") or "")
             db.add_chat_event(a["thread_id"], "comment",
                               f"Comment is pending approval on Facebook {_now().strftime('%H:%M')} - will show as sent once Facebook publishes it",
-                              shot=proof["proof_shot"])
+                              shot=proof["proof_shot"], url=_proof_url(a, proof["posted_url"], target))
             LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": False, "detail": detail,
                                       "state": "pending", **proof})
         elif _is_unconfirmed(detail):
@@ -807,7 +828,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                            extra.get("posted_url") or extra.get("permalink") or "")
             db.add_chat_event(a["thread_id"], "comment",
                               "Comment sent but not confirmed yet - checking Facebook before any retry, it will not be posted twice",
-                              shot=proof["proof_shot"])
+                              shot=proof["proof_shot"], url=_proof_url(a, proof["posted_url"], target))
             LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": False, "detail": detail,
                                       "state": VERIFYING, **proof})
         else:
@@ -825,7 +846,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                 )
                 shot = shots.save(page, a["thread_id"], "comment-rejected")
                 db.add_chat_event(a["thread_id"], "error",
-                                  f"Comment not posted ({DECLINED})", shot=shot)
+                                  f"Comment not posted ({DECLINED})", shot=shot, url=_proof_url(a, target))
             else:
                 _set_retry_in(a["thread_id"], _backoff_for_attempt(attempts))
                 db.upsert_comment_action(
@@ -835,7 +856,7 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                 shot = shots.save(page, a["thread_id"], "comment-failed")
                 db.add_chat_event(a["thread_id"], "retry",
                                   f"Comment not posted ({selfheal.plain_error(detail)}) - trying again automatically",
-                                  shot=shot)
+                                  shot=shot, url=_proof_url(a, target))
     return posted
 
 
@@ -966,7 +987,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             if act.get("declined"):
                 db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
                 shot = shots.save(page, tid, "comment-rejected")
-                db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
+                db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot, url=_proof_url(a))
             elif act.get("ours_failed") and not act.get("ours_pending"):
                 # Couldn't-post bubble, not pending and not published:
                 # back to approved so post_pass presses Try again /
@@ -976,7 +997,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 shot = shots.save(page, tid, "comment-failed")
                 db.add_chat_event(tid, "retry",
                                   "Facebook could not post the comment (Try again) - retrying automatically",
-                                  shot=shot)
+                                  shot=shot, url=_proof_url(a))
             elif act.get("ours_found") and not act.get("ours_pending"):
                 db.upsert_comment_action(tid, state="posted", last_error="",
                                          commented_at=a.get("commented_at") or _iso(now),
@@ -984,14 +1005,14 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 proof = _proof(page, tid, a.get("posted_text") or a.get("draft") or "",
                                check_url, "comment-sent", posted_url_of(tid, a))
                 db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}",
-                                  shot=proof["proof_link_shot"] or proof["proof_shot"])
+                                  shot=proof["proof_link_shot"] or proof["proof_shot"], url=_proof_url(a, proof["posted_url"], check_url))
             elif act.get("ours_pending"):
                 if a["state"] != "pending":
                     db.upsert_comment_action(tid, state="pending", last_error=PENDING)
                     shot = shots.save(page, tid, "comment-pending")
                     db.add_chat_event(tid, "comment",
                                       "Comment is pending approval on Facebook - will show as sent once Facebook publishes it",
-                                      shot=shot)
+                                      shot=shot, url=_proof_url(a))
             else:
                 summary["verifying"] += 1  # still unconfirmed: wait, never repost
             continue
@@ -1005,7 +1026,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
         if act.get("declined"):
             db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
             shot = shots.save(page, tid, "comment-rejected")
-            db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
+            db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot, url=_proof_url(a))
             continue
         if act.get("ours_failed") and not act.get("ours_pending"):
             # Legacy truth repair: marked "posted" but Facebook shows
@@ -1016,7 +1037,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             shot = shots.save(page, tid, "comment-failed")
             db.add_chat_event(tid, "retry",
                               "Facebook could not post the comment (Try again) - retrying automatically",
-                              shot=shot)
+                              shot=shot, url=_proof_url(a))
             continue
         if act.get("ours_pending"):
             # Legacy truth repair (Atharv): an action marked "posted"
@@ -1030,7 +1051,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 shot = shots.save(page, tid, "comment-pending")
                 db.add_chat_event(tid, "comment",
                                   "Comment is pending approval on Facebook - will show as sent once Facebook publishes it",
-                                  shot=shot)
+                                  shot=shot, url=_proof_url(a))
             continue
         replies = act.get("replies") or []
         if len(replies) > int(a.get("seen_replies") or 0):
@@ -1079,7 +1100,7 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                 elif ok:
                     db.upsert_comment_action(tid, state="followed-up", posted_text=a.get("posted_text") or text)
                     shot = shots.save(page, tid, "comment-sent")
-                    db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}", shot=shot)
+                    db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}", shot=shot, url=_proof_url(a, (_extra or {}).get("posted_url") or ""))
                     summary["followups"] += 1
         elif silent and a["state"] == "followed-up" and age_h >= NO_RESPONSE_AFTER_HOURS:
             db.upsert_comment_action(tid, state="no-response")

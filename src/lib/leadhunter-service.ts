@@ -2040,7 +2040,7 @@ export interface LiveChatThread {
   /** Sent, but its Messenger link is not visible yet (recovered in the background). */
   linkPending?: boolean;
   /** Timeline lines: "Commented on post 10:15", "Reply received" ... (shot = screenshot file of a problem). */
-  events?: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean }[];
+  events?: { id: string; kind: string; text: string; createdAt: string; shot?: string; url?: string; resolved?: boolean }[];
   /** Round 3: what is wrong with this chat ('' = nothing), a plain sentence, and browser-help state. */
   problem?: string;
   problemText?: string;
