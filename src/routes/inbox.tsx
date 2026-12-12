@@ -96,6 +96,270 @@ const dayKey = (iso: string) => {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 };
 
+/* ------------------------------------------------------------------ */
+/* Hold badges: every wait says WHY, by name.                          */
+/*                                                                     */
+/* Live fault: every hold rendered as "Comment: sending" or            */
+/* "Sending to Messenger" with no reason, so a gate hold, a daily     */
+/* cap, a review, a comment route, waiting for friend acceptance, a   */
+/* wrong account, pending approval, verifying and plain queued all   */
+/* looked identical — and "sending" was claimed when nothing was      */
+/* being sent. These pure functions map whatever status fields exist  */
+/* (thread hold, comment state/lastError, friend status, problem,     */
+/* message send stage, review/duplicate/audit) to a named badge.      */
+/* They also read defensive future fields (holdCode, holdReason,      */
+/* route, stage, waitingFor, gateReason, capState, accountMismatch,   */
+/* comment.holdCode) so the badge sharpens as soon as the backend     */
+/* sends them, with no UI change. "sending" is only returned when a   */
+/* real sending/posting stage is present.                             */
+/* ------------------------------------------------------------------ */
+
+export type HoldReason =
+  | "gate"
+  | "cap"
+  | "review"
+  | "route-comment"
+  | "route-messenger"
+  | "wait-acceptance"
+  | "wrong-account"
+  | "pending-approval"
+  | "verifying"
+  | "queued"
+  | "sending"
+  | "failed"
+  | "sent";
+
+export interface HoldBadge {
+  reason: HoldReason;
+  /** English source label; the component passes it through t(). */
+  label: string;
+  variant: "info" | "success" | "danger" | "warning" | "neutral";
+  /** Full plain reason for the tooltip ('' when the label says it all). */
+  title: string;
+}
+
+export interface HoldBadgeInput {
+  [key: string]: unknown;
+  hold?: string | undefined;
+  channel?: string | undefined;
+  accountId?: string;
+  activeAccountId?: string;
+  workingAsAll?: boolean;
+  friendStatus?: string;
+  friendDetail?: string;
+  problem?: string;
+  problemText?: string;
+  unverified?: boolean;
+  linkPending?: boolean;
+  review?: { reason?: string } | null;
+  duplicateReview?: { pointReached?: string } | null;
+  audit?: { reason?: string } | null;
+  comment?: {
+    state?: string;
+    lastError?: string;
+    [key: string]: unknown;
+  } | null;
+  lastMessage?: {
+    delivery?: string;
+    sendStage?: string | null;
+    sendStageDetail?: string | null;
+  } | null;
+}
+
+const fieldStr = (o: Record<string, unknown> | null | undefined, ...keys: string[]): string => {
+  for (const k of keys) {
+    const v = o?.[k];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+};
+
+const REASON_LABEL: Record<HoldReason, string> = {
+  gate: "send gate",
+  cap: "daily cap",
+  review: "needs your review",
+  "route-comment": "route is comment",
+  "route-messenger": "route is Messenger",
+  "wait-acceptance": "waiting for friend acceptance",
+  "wrong-account": "wrong account",
+  "pending-approval": "pending approval",
+  verifying: "verifying sent",
+  queued: "queued",
+  sending: "sending",
+  failed: "failed",
+  sent: "sent",
+};
+
+const REASON_VARIANT: Record<HoldReason, HoldBadge["variant"]> = {
+  gate: "warning",
+  cap: "warning",
+  review: "warning",
+  "route-comment": "info",
+  "route-messenger": "info",
+  "wait-acceptance": "info",
+  "wrong-account": "warning",
+  "pending-approval": "warning",
+  verifying: "info",
+  queued: "neutral",
+  sending: "info",
+  failed: "danger",
+  sent: "success",
+};
+
+/** Classify a plain hold/error sentence into a named reason. */
+export function classifyHoldText(text: string): HoldReason | null {
+  const s = ` ${(text || "").toLowerCase()} `;
+  if (!s.trim()) return null;
+  if (/pending[^.]*approv|waiting for[^.]*(group )?admin|admin approval/.test(s)) return "pending-approval";
+  if (/wrong account|another account|already (tried|contacted) by|handled by another|duplicate/.test(s)) return "wrong-account";
+  if (/daily[^.]*\b(cap|limit)\b|cap reached|limit reached|message request limit|new chats paused/.test(s)) return "cap";
+  if (/route is not comment|strategy is messenger|route[^.]*messenger/.test(s)) return "route-messenger";
+  if (/route is not messenger|strategy is comment|route[^.]*comment/.test(s)) return "route-comment";
+  if (/waiting for (friend )?acceptance|not accepted yet|friend request[^.]*waiting|wait[^.]*accept/.test(s)) return "wait-acceptance";
+  if (/send gate|pre-send|does not belong|written again|origin|forbidden|gate (refused|said|held)|held by the gate|friend request goes before|friend-first|before any outreach/.test(s)) return "gate";
+  if (/unverified|not verified|verifying|maybe[- ]sent|link (will appear|pending)/.test(s)) return "verifying";
+  if (/needs your review|waiting approval|your approval|review/.test(s)) return "review";
+  if (/queued|in queue|waiting its turn|waiting: |contact already|paused/.test(s)) return "queued";
+  return null;
+}
+
+const badge = (reason: HoldReason, prefix: string, title = ""): HoldBadge => ({
+  reason,
+  label: `${prefix}${REASON_LABEL[reason]}`,
+  variant: REASON_VARIANT[reason],
+  title,
+});
+
+/** Structured future fields win over text classification. */
+function structuredReason(input: HoldBadgeInput): HoldReason | null {
+  const code = fieldStr(input, "holdCode", "hold_code", "waitingFor", "waiting_for", "capState", "gateReason")
+    .toLowerCase()
+    .replace(/[_\s]+/g, "-");
+  const known: HoldReason[] = [
+    "gate", "cap", "review", "route-comment", "route-messenger", "wait-acceptance",
+    "wrong-account", "pending-approval", "verifying", "queued",
+  ];
+  if ((known as string[]).includes(code)) return code as HoldReason;
+  if (code === "friend-acceptance" || code === "acceptance") return "wait-acceptance";
+  if (input["accountMismatch"] === true) return "wrong-account";
+  const route = fieldStr(input, "route", "strategy").toLowerCase();
+  const stage = fieldStr(input, "stage").toLowerCase();
+  if (route === "wait" || stage.includes("waiting")) return "wait-acceptance";
+  return null;
+}
+
+function holdTextOf(input: HoldBadgeInput): string {
+  return (
+    fieldStr(input, "hold", "holdReason", "hold_reason", "reason", "gateReason") ||
+    input.comment?.lastError?.trim() ||
+    fieldStr(input.comment ?? undefined, "holdReason", "hold_reason") ||
+    input.problemText?.trim() ||
+    input.friendDetail?.trim() ||
+    ""
+  );
+}
+
+/** The comment approach badge: named reason, never a bare "sending"
+ * for a comment that is only queued/held. */
+export function commentBadgeFor(input: HoldBadgeInput): HoldBadge | null {
+  const c = input.comment ?? null;
+  const channel = input.channel ?? "";
+  if (!c && channel !== "comment") return null;
+  const state = (c?.state ?? "").toLowerCase();
+  const heldText = c?.lastError?.trim() || holdTextOf(input);
+  const held = structuredReason(input) ?? classifyHoldText(heldText);
+  switch (state) {
+    case "posted":
+    case "followed-up":
+    case "replied":
+    case "no-response":
+    case "they-messaged":
+      return { reason: "sent", label: "Comment: sent", variant: "success", title: "" };
+    case "failed":
+      return held && held !== "queued"
+        ? badge(held, "Comment held: ", heldText)
+        : { reason: "failed", label: "Comment: failed", variant: "danger", title: heldText };
+    case "review":
+      return { reason: "review", label: "Comment: waiting approval", variant: "warning", title: heldText };
+    case "pending":
+      // Facebook is holding the comment for approval: not sent yet.
+      return { reason: "pending-approval", label: "Comment: pending approval", variant: "warning", title: heldText };
+    case "sending":
+    case "posting":
+      return { reason: "sending", label: "Comment: sending", variant: "info", title: "" };
+    case "approved":
+      return held
+        ? badge(held, "Comment held: ", heldText)
+        : { reason: "queued", label: "Comment: approved, queued", variant: "info", title: "" };
+    case "queued":
+      return held && held !== "queued"
+        ? badge(held, "Comment held: ", heldText)
+        : { reason: "queued", label: "Comment: queued", variant: "info", title: heldText };
+    default:
+      // Channel is comment but no comment action exists yet: it is
+      // waiting to be drafted/queued, or held for a named reason.
+      if (held) return badge(held, "Comment held: ", heldText);
+      if (input.friendStatus === "sent") return badge("wait-acceptance", "Comment: ");
+      return { reason: "queued", label: "Comment: queued", variant: "info", title: "" };
+  }
+}
+
+/** The Messenger first-message badge from the message's real stage. */
+export function messengerBadgeFor(input: HoldBadgeInput): HoldBadge | null {
+  const m = input.lastMessage;
+  if (!m || m.delivery !== "pending-messenger") return null;
+  const stage = (m.sendStage ?? "").toLowerCase();
+  const detail = (m.sendStageDetail ?? "").trim();
+  const held = structuredReason(input) ?? classifyHoldText(detail) ?? classifyHoldText(holdTextOf(input));
+  if (/verif/.test(stage)) return badge("verifying", "Messenger: ", detail);
+  if (stage && stage !== "queued") return badge("sending", "Messenger: ", detail);
+  if (held && held !== "queued") return badge(held, "Messenger held: ", detail || holdTextOf(input));
+  // Pending with no live stage is queued with the agent — it is
+  // not being sent yet, and must not claim "Sending to Messenger".
+  return { reason: "queued", label: "Messenger: queued", variant: "neutral", title: detail };
+}
+
+/** The overall named hold for a chat row/header, or null when
+ * nothing is held. Comment-specific holds are left to
+ * commentBadgeFor unless there is no comment badge to show them. */
+export function holdBadgeFor(input: HoldBadgeInput): HoldBadge | null {
+  if (input.audit?.reason) return badge("review", "Held: ", input.audit.reason);
+  if (input.duplicateReview) {
+    return badge("wrong-account", "Held: ", input.duplicateReview.pointReached ?? "");
+  }
+  if (!input.workingAsAll && input.accountId && input.activeAccountId && input.accountId !== input.activeAccountId) {
+    return badge("wrong-account", "Held: ");
+  }
+  if (input.review) return badge("review", "Held: ", input.review.reason ?? "");
+  const structured = structuredReason(input);
+  const text = holdTextOf(input);
+  const classified = structured ?? classifyHoldText(text);
+  if (classified && classified !== "queued") return badge(classified, "Held: ", text);
+  if (input.problem) {
+    const r = classifyHoldText(input.problemText ?? "") ?? classifyHoldText(input.problem);
+    return r ? badge(r, "Held: ", input.problemText ?? "") : { reason: "failed", label: "Held: problem", variant: "danger", title: input.problemText ?? "" };
+  }
+  if (input.unverified || input.linkPending) return badge("verifying", "Held: ");
+  if (input.friendStatus === "capped") return badge("cap", "Held: friend ", input.friendDetail ?? "");
+  if (input.friendStatus === "waiting") {
+    const r = classifyHoldText(input.friendDetail ?? "") ?? "wrong-account";
+    return badge(r, "Held: ", input.friendDetail ?? "");
+  }
+  const messenger = messengerBadgeFor(input);
+  if (messenger) return messenger;
+  if (classified === "queued") return badge("queued", "Held: ", text);
+  return null;
+}
+
+/** Timeline proof thumbnails: message/comment/friend events carry
+ * proof screenshots; problem/error events carry problem shots. */
+export function proofLabelForEvent(kind: string): string | null {
+  if (["friend", "comment", "sent", "message", "reply", "info"].includes(kind)) return "Proof screenshot";
+  if (["problem", "error"].includes(kind)) return "Screenshot of the problem";
+  return null;
+}
+
+
 function Avatar({ name, size = "md" }: { name: string; size?: "md" | "lg" }) {
   return (
     <span
@@ -340,25 +604,43 @@ function InboxPage() {
   const selLive = selected ? liveInfo[selected.id] : undefined;
   const selLead = selected ? leadForThread(state, selected) : undefined;
   // Automatic friend request position (queued by itself on Inbox add).
+  // Every hold badge names its reason (gate / cap / review / route /
+  // waiting for acceptance / wrong account / pending approval /
+  // verifying / queued) from whatever fields exist; defensive reads
+  // pick up structured backend fields as soon as they are sent.
+  const holdInputOf = (th: ChatThread): HoldBadgeInput => {
+    const live = liveInfo[th.id] as (typeof liveInfo)[string] & Record<string, unknown> | undefined;
+    const last = lastOf(th.id);
+    return {
+      ...th,
+      ...(live ?? {}),
+      hold: th.hold ?? (live?.["hold"] as string) ?? (live?.["holdReason"] as string) ?? "",
+      channel: live?.channel ?? th.channel,
+      comment: live?.comment ?? null,
+      review: live?.review ?? null,
+      friendStatus: live?.friendStatus ?? "",
+      friendDetail: live?.friendDetail ?? "",
+      problem: live?.problem ?? "",
+      problemText: live?.problemText ?? "",
+      unverified: !!live?.unverified,
+      linkPending: !!live?.linkPending,
+      activeAccountId: accountId,
+      workingAsAll,
+      lastMessage: last
+        ? { delivery: last.delivery, sendStage: last.sendStage ?? null, sendStageDetail: last.sendStageDetail ?? null }
+        : null,
+    };
+  };
+  const withT = (b: HoldBadge | null) =>
+    b ? { ...b, label: t(b.label), title: b.title ? tAgent(b.title) : "" } : null;
   // Comment-first approach position, always visible in list + chat.
-  const commentStatusOf = (th: ChatThread): { label: string; variant: "info" | "success" | "danger" | "warning" } | null => {
-    const c = liveInfo[th.id]?.comment;
-    const channel = liveInfo[th.id]?.channel ?? th.channel;
-    if (!c && channel !== "comment") return null;
-    switch (c?.state) {
-      case "posted": case "followed-up": case "replied": case "no-response": case "they-messaged":
-        return { label: t("Comment: sent"), variant: "success" };
-      case "failed":
-        return { label: t("Comment: failed"), variant: "danger" };
-      case "review":
-        return { label: t("Comment: waiting approval"), variant: "warning" };
-      case "pending":
-        // Facebook is holding the comment for approval: it shows
-        // "Pending" there, so it is not "sent" yet.
-        return { label: t("Comment: pending approval"), variant: "warning" };
-      default:
-        return { label: t("Comment: sending"), variant: "info" };
-    }
+  const commentStatusOf = (th: ChatThread) => withT(commentBadgeFor(holdInputOf(th)));
+  // Named hold badge; hidden when it would repeat the comment badge.
+  const holdStatusOf = (th: ChatThread) => {
+    const hold = holdBadgeFor(holdInputOf(th));
+    const comment = commentBadgeFor(holdInputOf(th));
+    if (!hold || (comment && hold.label === comment.label)) return null;
+    return withT(hold);
   };
   const friendStatusOf = (th: ChatThread) => {
     const live = liveInfo[th.id];
@@ -583,10 +865,18 @@ function InboxPage() {
     setShown((n) => n + PAGE_OF_MESSAGES);
   };
 
-  const captionOf = (m: ChatMessage) =>
-    m.role === "agent" && m.delivery === "failed" && m.sendStageDetail
-      ? `${t("Failed to send to Messenger")} — ${tAgent(m.sendStageDetail)}`
-      : t(sendStatusCaption(m, nowMs));
+  const captionOf = (m: ChatMessage) => {
+    if (m.role === "agent" && m.delivery === "failed" && m.sendStageDetail)
+      return `${t("Failed to send to Messenger")} — ${tAgent(m.sendStageDetail)}`;
+    // A pending message with a known hold names the hold instead
+    // of the identical "Sending to Messenger…" every hold wore.
+    if (selected && m.role === "agent" && m.delivery === "pending-messenger" && !m.sendStage) {
+      const hold = holdBadgeFor({ ...holdInputOf(selected), lastMessage: { delivery: m.delivery, sendStage: m.sendStage ?? null, sendStageDetail: m.sendStageDetail ?? null } });
+      if (hold && hold.reason !== "queued") return hold.title ? `${t(hold.label)} — ${tAgent(hold.title)}` : t(hold.label);
+      if (m.sendStageDetail) return `${t("Messenger: queued")} — ${tAgent(m.sendStageDetail)}`;
+    }
+    return t(sendStatusCaption(m, nowMs));
+  };
   const timeOf = (iso: string) =>
     new Date(iso).toLocaleTimeString(lang === "zh" ? "zh-CN" : [], { hour: "2-digit", minute: "2-digit" });
   const dateLabel = (iso: string) => {
@@ -951,15 +1241,18 @@ function InboxPage() {
                               <UserPlus className="size-3" />
                               {friendShortOf(th)}
                             </Badge>
-                            {needsApproval(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
                             {commentStatusOf(th) && (
-                              <Badge variant={commentStatusOf(th)!.variant}>{commentStatusOf(th)!.label}</Badge>
+                              <Badge variant={commentStatusOf(th)!.variant} title={commentStatusOf(th)!.title}>{commentStatusOf(th)!.label}</Badge>
                             )}
+                            {holdStatusOf(th) && (
+                              <Badge variant={holdStatusOf(th)!.variant} title={holdStatusOf(th)!.title}>{holdStatusOf(th)!.label}</Badge>
+                            )}
+                            {needsApproval(th) && !holdStatusOf(th) && !commentStatusOf(th) && <Badge variant="warning">{t("Needs approval")}</Badge>}
                             {th.status !== "active" && (
                               <Badge variant={statusVariant(th.status)}>{doneLabel(th)}</Badge>
                             )}
                             {flagOf(th) && <Badge variant="danger">{t("Wrong lead")}</Badge>}
-                            {(reviewOf(th) || holdOf(th)) && <Badge variant="warning">{t("Needs your review")}</Badge>}
+                            {(reviewOf(th) || holdOf(th)) && !holdStatusOf(th) && <Badge variant="warning">{t("Needs your review")}</Badge>}
                             {th.status === "not-started" && leadForThread(state, th)?.firstMessageState === "pending" && (
                               <Badge variant="info">{t("Preparing message")}</Badge>
                             )}
@@ -1062,8 +1355,13 @@ function InboxPage() {
                   </div>
                 </div>
                 {commentStatusOf(selected) && (
-                  <Badge variant={commentStatusOf(selected)!.variant} className="hidden shrink-0 sm:inline-flex">
+                  <Badge variant={commentStatusOf(selected)!.variant} className="hidden shrink-0 sm:inline-flex" title={commentStatusOf(selected)!.title}>
                     {commentStatusOf(selected)!.label}
+                  </Badge>
+                )}
+                {holdStatusOf(selected) && (
+                  <Badge variant={holdStatusOf(selected)!.variant} className="hidden shrink-0 sm:inline-flex" title={holdStatusOf(selected)!.title}>
+                    {holdStatusOf(selected)!.label}
                   </Badge>
                 )}
                 <Badge variant="outline" className="shrink-0 gap-1" title={t(friendStatusOf(selected))}>
@@ -1303,9 +1601,15 @@ function InboxPage() {
                     </div>
                   </div>
                 )}
-                {(selLive?.comment?.state === "queued" || (!selLive?.comment && selected.channel === "comment" && selected.status === "active")) && (
+                {(selLive?.comment?.state === "queued" || selLive?.comment?.state === "approved" || (!selLive?.comment && selected.channel === "comment" && selected.status === "active")) && (
                   <div className="mx-auto max-w-xl rounded-xl border border-dashed p-3 text-sm" role="status">
-                    <p className="font-semibold">{t("Comment is being sent — the agent posts it under their comment/post shortly.")}</p>
+                    <p className="font-semibold">
+                      {commentStatusOf(selected)?.label ?? t("Comment: queued")}
+                      {" — "}
+                      {commentStatusOf(selected)?.title
+                        ? tAgent(commentStatusOf(selected)!.title)
+                        : t("the agent posts it under their comment/post when its turn comes. It has not been sent yet.")}
+                    </p>
                   </div>
                 )}
                 {selLive?.comment && ["posted", "followed-up", "replied", "no-response", "they-messaged"].includes(selLive.comment.state) && (
@@ -1326,9 +1630,8 @@ function InboxPage() {
                     </div>
                   </div>
                 )}
-                {selLive?.comment?.state === "approved" && (
+                {selLive?.comment?.state === "approved" && selLive.comment.draft && (
                   <div className="mx-auto max-w-xl space-y-1 rounded-xl border border-dashed border-violet-500/60 bg-violet-500/10 p-3 text-sm" role="status">
-                    <p className="font-semibold">{t("Approved — not posted yet. The agent posts it shortly.")}</p>
                     <p className="whitespace-pre-wrap break-words">{selLive.comment.draft}</p>
                   </div>
                 )}
@@ -1389,7 +1692,15 @@ function InboxPage() {
                               {selected.sourceType === "post" ? t("Public comment on their post") : t("Public reply to their comment")} · {timeOf(row.at)}
                             </p>
                             <p className="whitespace-pre-wrap break-words">{posted?.postedText}</p>
-                            <FbLink url={posted?.commentUrl} fallbackUrl={posted?.postUrl} label={t("Check it on Facebook")} stop={false} />
+                            {(() => {
+                              const proof = [...(selLive?.events ?? [])].reverse().find((e) => e.kind === "comment" && e.shot);
+                              return proof?.shot ? (
+                                <button type="button" className="block overflow-hidden rounded border bg-muted" onClick={() => setShotOpen(proof.shot ?? null)} title={t("Open the proof screenshot")}>
+                                  <img src={shotUrl(state.settings.agentUrl, proof.shot)} alt={t("Proof screenshot")} data-proof-kind="comment" className="h-14 w-24 cursor-zoom-in object-cover object-top" loading="lazy" />
+                                </button>
+                              ) : null;
+                            })()}
+                            <FbLink url={posted?.postedUrl || posted?.commentUrl} fallbackUrl={posted?.postUrl} label={t("Check it on Facebook")} stop={false} />
                           </div>
                         </div>
                       </div>
@@ -1423,11 +1734,12 @@ function InboxPage() {
                               type="button"
                               className="overflow-hidden rounded border bg-muted"
                               onClick={() => setShotOpen(row.e.shot ?? null)}
-                              title={t("Open the screenshot")}
+                              title={t(proofLabelForEvent(row.e.kind) ?? "Open the screenshot")}
                             >
                               <img
                                 src={shotUrl(state.settings.agentUrl, row.e.shot)}
-                                alt={t("Screenshot of the problem")}
+                                alt={t(proofLabelForEvent(row.e.kind) ?? "Screenshot of the problem")}
+                                data-proof-kind={row.e.kind}
                                 className="h-14 w-24 cursor-zoom-in object-cover object-top"
                                 loading="lazy"
                               />

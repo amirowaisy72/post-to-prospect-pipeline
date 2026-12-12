@@ -40,16 +40,25 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def paused(now=None) -> bool:
-    until = db.get_setting("friendAuto.pauseUntil", "")
-    try:
-        return bool(until) and (now or _now()) < datetime.fromisoformat(until)
-    except ValueError:
-        return False
+def paused(now=None, account_id: str = "") -> bool:
+    """Global pause, or this account's own pause. One account's
+    block must never pause friend work for every account."""
+    keys = ["friendAuto.pauseUntil"]
+    if account_id:
+        keys.append(f"friendAuto.pauseUntil:{account_id}")
+    for key in keys:
+        until = db.get_setting(key, "")
+        try:
+            if until and (now or _now()) < datetime.fromisoformat(until):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
-def pause(hours: float) -> None:
-    db.set_setting("friendAuto.pauseUntil", (_now() + timedelta(hours=hours)).isoformat())
+def pause(hours: float, account_id: str = "") -> None:
+    key = f"friendAuto.pauseUntil:{account_id}" if account_id else "friendAuto.pauseUntil"
+    db.set_setting(key, (_now() + timedelta(hours=hours)).isoformat())
 
 
 def register_inbox_clients(items: list[dict]) -> int:
@@ -107,7 +116,7 @@ def status_for(row: dict) -> dict:
     if not enabled("send"):
         return {"state": "off", "detail": "Friend request: auto off"}
     if paused():
-        return {"state": "waiting", "detail": "Friend request: waiting"}
+        return {"state": "waiting", "detail": "Friend request: waiting (paused)"}
     if friend_request.sent_today(row.get("account_id") or "") >= friend_request.DAILY_CAP:
         return {"state": "capped", "detail": "Friend request: daily limit, queued"}
     if _person_handled_elsewhere(row):
@@ -273,7 +282,7 @@ def send_one(worker, page, row: dict, note=None) -> str:
     note(f"auto friend request {row.get('profile_name') or ''}: {state} - {detail}")
     if state == "blocked" or (state == "failed" and "block" in detail.lower()):
         db.set_setting(f"friendAuto.failedAt:{tid}", str(time.time()))
-        pause(24)
+        pause(24, acct)
         db.set_setting("friendAuto.fails", "0")
     elif state == "unavailable":
         db.set_setting("friendAuto.fails", "0")  # their profile, not our failure
@@ -330,46 +339,262 @@ def find_chat(chats: list[dict], href: str, name: str) -> dict | None:
     return same[0] if other and other.isdigit() != pid.isdigit() else None
 
 
-# Each visible "Confirm" button with the person on its card. Marks the buttons.
-_REQUESTS_JS = r"""() => {
-  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !e.closest('[aria-hidden="true"]'); };
-  const isConfirm = (b) => (b.innerText || '').trim() === 'Confirm';
-  const all = Array.from(document.querySelectorAll('[role="button"], button')).filter(b => isConfirm(b) && seen(b));
+# Confirm/Accept buttons on the Requests page, with the person on
+# each card. Facebook labels these several ways ("Confirm",
+# "Accept", "Confirm request", aria "Confirm Priya Sharma",
+# "Accept friend request from Priya Sharma") — the old scan only
+# accepted innerText exactly "Confirm", climbed at most 10 levels,
+# and took the first link it found (often a "mutual friends" link),
+# so real requests sat un-Confirmed. This scan: aria+text variants,
+# a deep climb that stops before a container holding a second
+# Confirm, and profile links only (mutual-friends / group / post
+# links are rejected). Marks buttons data-lh-accept=<i>.
+_CONFIRM_SCAN_JS = r"""
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  const isConfirm = (b) => {
+    const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+    return labels.some(l =>
+      ['confirm', 'accept', 'confirm request', 'accept request',
+       'confirm friend request', 'accept friend request'].includes(l) ||
+      /^(confirm|accept) (friend request )?(from )?\p{L}/u.test(l) &&
+        !/^(confirm|accept) (delete|remove|cancel)\b/.test(l));
+  };
+  const RESERVED = new Set(['friends', 'groups', 'pages', 'me', 'watch', 'marketplace',
+    'gaming', 'notifications', 'messages', 'stories', 'events', 'photo', 'photos',
+    'posts', 'permalink.php', 'login', 'help', 'settings', 'bookmarks']);
+  const profileOf = (a) => {
+    let u;
+    try { u = new URL(a.href); } catch (e) { return null; }
+    if (!/(^|\.)facebook\.com$/.test(u.hostname)) return null;
+    const path = u.pathname.replace(/\/+$/, '');
+    if (/mutual|friend.?suggestions|\/friends(\/|$)/.test(path + u.search)) return null;
+    const parts = path.split('/').filter(Boolean);
+    let id = '';
+    if (parts[0] === 'profile.php') id = u.searchParams.get('id') || '';
+    else if (parts[0] === 'people' && parts.length >= 3) id = parts[2];
+    else if (parts.length === 1 && !RESERVED.has(parts[0].toLowerCase())) id = parts[0].toLowerCase();
+    else return null;
+    if (!id) return null;
+    let name = ((a.innerText || '').trim().split('\n')[0] || '').trim();
+    if (!name) name = (a.getAttribute('aria-label') || '').trim();
+    if (/mutual/i.test(name) || /^\d/.test(name)) name = '';
+    return {href: a.href, id: String(id).toLowerCase(), name: name};
+  };
+  const confirmButtons = () =>
+    Array.from(document.querySelectorAll('[role="button"], button')).filter(b => isConfirm(b) && seen(b));
+  const personOf = (btn, all) => {
+    let best = null;
+    let c = btn;
+    for (let k = 0; k < 25 && c.parentElement; k++) {
+      c = c.parentElement;
+      // A container holding a second Confirm is the list, not the
+      // card: whatever was found below it is this person's card.
+      if (all.filter(x => c.contains(x)).length > 1) break;
+      for (const a of c.querySelectorAll('a[href]')) {
+        const p = profileOf(a);
+        if (!p) continue;
+        if (p.name) return p;  // a named profile link settles it
+        if (!best) best = p;
+      }
+      if (best && k > 6) break;
+    }
+    if (best) return best;
+    // No profile link on the card: fall back to the card's first
+    // text line as the name (verify-by-name still works).
+    let card = btn;
+    for (let k = 0; k < 8 && card.parentElement; k++) {
+      card = card.parentElement;
+      if (all.filter(x => card.contains(x)).length > 1) break;
+      const lines = (card.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+      const name = lines.find(s => !/^(confirm|accept|delete|remove|mutual|\d)/i.test(s) && s.length > 1);
+      if (name) return {href: '', id: '', name: name};
+    }
+    return {href: '', id: '', name: ''};
+  };
+"""
+
+_REQUESTS_JS = "() => {" + _CONFIRM_SCAN_JS + r"""
+  const all = confirmButtons();
   const out = [];
   all.forEach((btn, i) => {
-    let c = btn;
-    for (let k = 0; k < 10 && c.parentElement; k++) {
-      c = c.parentElement;
-      if (all.filter(x => c.contains(x)).length > 1) return;
-      const a = c.matches('a[href]') ? c : c.querySelector('a[href]');
-      if (!a) continue;
-      const name = ((a.innerText || '').trim() || (c.innerText || '').trim()).split('\n')[0];
-      btn.setAttribute('data-lh-accept', String(i));
-      out.push({i: i, href: a.href, name: name});
-      return;
-    }
+    const p = personOf(btn, all);
+    btn.setAttribute('data-lh-accept', String(i));
+    out.push({i: i, href: p.href, id: p.id, name: p.name});
   });
   return out;
 }"""
+
+# Verify by PERSON, not by marked node: after a click Facebook
+# re-renders the list, so the marked node can vanish while the
+# person's Confirm is still there (or stay as a different card).
+# True = a Confirm for this person is still on the page.
+_VERIFY_ACCEPT_JS = "(arg) => {" + _CONFIRM_SCAN_JS + r"""
+  const wantId = String((arg || {}).id || '').toLowerCase();
+  const wantName = norm((arg || {}).name || '');
+  const all = confirmButtons();
+  for (const btn of all) {
+    const p = personOf(btn, all);
+    if (wantId && p.id && p.id === wantId) return true;
+    if (!wantId && wantName && norm(p.name) === wantName) return true;
+    if (wantId && !p.id && wantName && norm(p.name) === wantName) return true;
+  }
+  // No Confirm for this person remains (data-lh-accept marks are
+  // deliberately not trusted: the list re-renders after a click).
+  return false;
+}"""
+
+_SCROLL_JS = "() => { window.scrollBy(0, Math.max(400, window.innerHeight * 0.8)); return true; }"
+
+ACCEPT_POLL_POLLS = 40  # ~20s of 500ms polls for a slow render
 
 
 def _count_key(account_id: str) -> str:
     return f"friendAccepts:{account_id}:{_now().date().isoformat()}"
 
 
+def _person_key(item: dict) -> str:
+    return (person_id(item.get("href") or "") or str(item.get("id") or "")
+            or chat_open.plain_name(item.get("name") or "")).lower()
+
+
+def _collect_requests(page, attempted: set) -> list[dict]:
+    """Poll the Requests page until Confirm cards appear and the
+    set is stable, scrolling so requests below the fold load too.
+    One fixed evaluate after 4s missed every slow render. Returns
+    unattempted requesters, deduped by person."""
+    found: dict[str, dict] = {}
+    stable = 0
+    last_keys: tuple = ()
+    scrolled = False
+    for i in range(ACCEPT_POLL_POLLS):
+        try:
+            items = page.evaluate(_REQUESTS_JS) or []
+        except Exception:
+            items = []
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    key = _person_key(item)
+                    if key and key not in found:
+                        found[key] = item
+        keys = tuple(sorted(found))
+        fresh = [v for k, v in found.items() if k not in attempted]
+        if keys == last_keys and found:
+            stable += 1
+            # Stable only counts after a scroll had its chance to
+            # load cards below the fold (and, when everything
+            # visible was already tried, after scrolling for more).
+            if (stable >= 3 and scrolled) or len(fresh) >= ACCEPT_PER_PASS:
+                return fresh
+            if not fresh and stable >= 6:
+                return []
+        else:
+            stable = 0
+            last_keys = keys
+        if i % 3 == 1:  # scroll early and often: more cards load below
+            scrolled = True
+            try:
+                page.evaluate(_SCROLL_JS)
+            except Exception:
+                pass
+        try:
+            page.wait_for_timeout(500)
+        except Exception:
+            pass
+    return [v for k, v in found.items() if k not in attempted]
+
+
+def _click_accept(page, item: dict) -> bool:
+    """Click this person's marked Confirm: first visible match,
+    normal then forced, then a JS click. A plain .first click
+    with no fallback silently failed on overlays/hidden copies."""
+    selector = f'[data-lh-accept="{int(item.get("i") or 0)}"]'
+    try:
+        loc = page.locator(selector)
+        count = loc.count()
+    except Exception:
+        count = 0
+    for force in (False, True):
+        for i in range(count):
+            try:
+                el = loc.nth(i)
+                if not el.is_visible():
+                    continue
+                if not force:
+                    try:
+                        el.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                el.click(timeout=5000, force=force)
+                return True
+            except Exception:
+                continue
+    if count == 0:
+        try:
+            page.locator(selector).first.click(timeout=5000)
+            return True
+        except Exception:
+            pass
+    try:
+        return page.evaluate(
+            "(sel) => { for (const b of document.querySelectorAll(sel)) {"
+            " const r = b.getBoundingClientRect();"
+            " if (r.width > 0 && r.height > 0 && !b.closest('[aria-hidden=\"true\"]'))"
+            " { b.click(); return true; } } return false; }",
+            selector) is True
+    except Exception:
+        return False
+
+
+def _confirm_still_there(page, item: dict):
+    """True: this person's Confirm is still up. False: gone (the
+    accept landed). None: could not verify. Legacy page fakes that
+    answer with a non-bool are read as 'gone', as before."""
+    arg = {"id": person_id(item.get("href") or "") or str(item.get("id") or ""),
+           "name": item.get("name") or "", "i": item.get("i")}
+    try:
+        still = page.evaluate(_VERIFY_ACCEPT_JS, arg)
+    except TypeError:
+        try:
+            still = page.evaluate(_VERIFY_ACCEPT_JS)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if still is True or still is False:
+        return still
+    return False
+
+
+def _verify_accepted(page, item: dict) -> bool:
+    """Poll until this person's Confirm is gone (~3s)."""
+    for i in range(6):
+        still = _confirm_still_there(page, item)
+        if still is False:
+            return True
+        if still is None and i >= 2:
+            return False  # unverifiable is not accepted
+        try:
+            page.wait_for_timeout(500)
+        except Exception:
+            pass
+    return _confirm_still_there(page, item) is False
+
+
 def accept_pass(worker, page, account_id: str, note=None) -> int:
     """Accept incoming friend requests on the Requests page.
 
     Owner instruction (12 Dec live fault): requests sitting on
-    facebook.com/friends/requests were never Confirm-ed. The old
-    pass only accepted people already contacted (first_sent_at /
-    posted comment) and returned before even opening the page when
-    none matched, so hunted/Inbox clients and every other incoming
-    request waited forever. Now every visible Confirm is accepted
-    (same per-pass/daily caps, same Work tab supplied by caller);
-    a request from a known chat also records friends + proof.
-    A click is only counted when the Confirm button is gone after
-    it — Facebook keeping the button is a failure, not an accept.
+    facebook.com/friends/requests were never Confirm-ed. Every
+    visible Confirm/Accept is accepted (same per-pass/daily caps,
+    same Work tab supplied by caller); a request from a known chat
+    also records friends + proof. The page is polled and scrolled
+    (a single evaluate after a fixed wait missed slow renders),
+    each click uses a visible/force/JS ladder, an accept is only
+    counted when THAT PERSON's Confirm is gone afterwards, the
+    daily counter is written per verified accept, and before+after
+    proof shots are saved for every requester — known chat or not.
     """
     note = note or (lambda m: None)
     ctx = {"note": note, "should_stop": lambda: False}
@@ -381,34 +606,47 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
     if not worker._goto(page, REQUESTS_URL, ctx, "friend_requests"):
         return 0
     if worker._check_block(page, ctx):
-        pause(24)
+        pause(24, account_id)
         return 0
-    page.wait_for_timeout(4000)
-    items = page.evaluate(_REQUESTS_JS) or []
     accepted = 0
-    for item in items:
-        if accepted >= ACCEPT_PER_PASS or done + accepted >= ACCEPT_CAP:
+    attempted: set[str] = set()
+    seen_total = 0
+    while accepted < ACCEPT_PER_PASS and done + accepted < ACCEPT_CAP:
+        items = _collect_requests(page, attempted)
+        if not items:
             break
+        seen_total = max(seen_total, len(attempted) + len(items))
+        item = items[0]
+        key = _person_key(item)
+        attempted.add(key)
         chat = find_chat(chats, item.get("href") or "", item.get("name") or "")
-        try:
-            page.locator(f'[data-lh-accept="{int(item["i"])}"]').first.click(timeout=5000)
-        except Exception:
-            friend_request._snap(page, "friend-accept-failed", ctx)
+        owner = chat["id"] if chat else f"friend-accept-{shots.owner_key(item.get('href') or item.get('name') or key)}"
+        before = shots.save_for(page, owner, "friend-accept-before")
+        if not _click_accept(page, item):
+            after = shots.save_for(page, owner, "friend-accept-failed")
+            note(f"friend request of {item.get('name') or ''} could not be pressed "
+                 f"(proof {before} / {after}) - will try again")
             continue
-        page.wait_for_timeout(random.randint(3000, 6000))
-        # Verify: the marked Confirm must be gone/changed.
-        try:
-            still = page.evaluate(
-                "(i) => { const b = document.querySelector('[data-lh-accept=\"' + i + '\"]');"
-                " return !!b && (b.innerText || '').trim() === 'Confirm'; }",
-                int(item["i"]))
-        except Exception:
-            still = None
-        if still is True:
-            friend_request._snap(page, "friend-accept-failed", ctx)
-            note(f"friend request of {item.get('name') or ''} was not confirmed by Facebook - will try again")
+        page.wait_for_timeout(random.randint(2000, 4000))
+        verified = _verify_accepted(page, item)
+        if not verified:
+            # The click may not have landed (overlay): re-scan to
+            # re-mark this person and press once more.
+            retry_items = _collect_requests(page, attempted - {key})
+            again = next((x for x in retry_items if _person_key(x) == key), None)
+            if again is not None and _click_accept(page, again):
+                page.wait_for_timeout(random.randint(2000, 4000))
+                verified = _verify_accepted(page, item)
+        if not verified:
+            after = shots.save_for(page, owner, "friend-accept-failed")
+            note(f"friend request of {item.get('name') or ''} was not confirmed by Facebook "
+                 f"(proof {before} / {after}) - will try again")
             continue
         accepted += 1
+        # Counter per verified accept, written at once: a crash
+        # later in the pass must not lose or double-count it.
+        db.set_setting(_count_key(account_id), str(done + accepted))
+        after = shots.save_for(page, owner, "friend-accept-after")
         if chat:
             db.set_setting(f"friend:{chat['id']}", "friends")
             try:
@@ -417,17 +655,17 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
                 outreach_orchestrator.record_friend_result(chat["id"], "friends", "Their friend request was accepted.", account_id)
             except Exception:  # noqa: BLE001
                 pass
-            try:
-                shot = shots.save(page, chat["id"], "friend-accepted")
-            except Exception:  # noqa: BLE001
-                shot = ""
-            db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.", shot=shot)
-        note(f"accepted the friend request of {(chat or {}).get('profile_name') or item.get('name') or ''}")
-    if items:
-        note(f"friend requests: {len(items)} seen, {accepted} accepted")
-    if accepted:
-        db.set_setting(_count_key(account_id), str(done + accepted))
+            if before:
+                db.add_chat_event(chat["id"], "info",
+                                  "Their friend request was on the Requests page - accepting it.",
+                                  shot=before)
+            db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.", shot=after)
+        note(f"accepted the friend request of {(chat or {}).get('profile_name') or item.get('name') or ''} "
+             f"(proof {before} / {after})")
+    if seen_total or attempted:
+        note(f"friend requests: {max(seen_total, len(attempted))} seen, {accepted} accepted")
     return accepted
+
 
 def accounts(served: set[str] | None = None) -> list[str]:
     accts = {r.get("account_id") or "" for r in [*_contacted(), *_inbox_clients()]}
@@ -448,7 +686,8 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
     from facebook import FacebookWorker
 
     wait(15)
-    next_send = next_accept = 0.0
+    next_send: dict = {}  # per account: one gap never delays another account
+    next_accept = 0.0
     while True:
         try:
             if not stopped() and not paused():
@@ -478,10 +717,12 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                     run_on_account(stale[0].get("account_id") or "",
                                    lambda page, row=stale[0]: recheck_one(FacebookWorker(), page, row, note))
                 row = next_to_send(served=own) if enabled("send") else None
-                if row and time.monotonic() >= next_send:
+                if row and not paused(account_id=row.get("account_id") or "") \
+                        and time.monotonic() >= next_send.get(row.get("account_id") or "", 0.0):
                     run_on_account(row.get("account_id") or "",
                                    lambda page, row=row: send_one(FacebookWorker(), page, row, note))
-                    next_send = time.monotonic() + random.uniform(*SEND_GAP)
+                    next_send[row.get("account_id") or ""] = \
+                        time.monotonic() + random.uniform(*SEND_GAP)
                 if enabled("accept") and time.monotonic() >= next_accept:
                     next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS
                     # Every served account gets an accept pass even

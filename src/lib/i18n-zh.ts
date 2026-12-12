@@ -1106,4 +1106,9 @@ export const ZH: Record<string, string> = {
   "Comment: waiting approval": "评论：等待批准",
   "Comment is being sent — the agent posts it under their comment/post shortly.": "评论正在发送，代理稍后会发布在对方的评论/帖子下。",
   "Comment sent — waiting for them to message you.": "评论已发送，等待对方给你发消息。",
+  "Comment: queued": "评论：排队中",
+  "Messenger: queued": "Messenger：排队中",
+  "Open the proof screenshot": "打开证明截图",
+  "Proof screenshot": "证明截图",
+  "the agent posts it under their comment/post when its turn comes. It has not been sent yet.": "代理会在轮到时发布在对方的评论/帖子下。尚未发送。",
 };

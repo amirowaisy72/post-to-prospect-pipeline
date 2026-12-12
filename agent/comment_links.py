@@ -9,6 +9,7 @@ fallback only when the comment really cannot be found.
 from __future__ import annotations
 
 import re
+from urllib.parse import urljoin
 
 import chat_open
 
@@ -121,7 +122,10 @@ def find(db, profile_url: str = "", name: str = "", post_url: str = "", post_id:
 
 def enrich_match(db, m: dict) -> bool:
     """Give one analysis match its exact comment link + id. True when it changed."""
-    if (m.get("where") or "") == "post":
+    # post/member/reaction matches wrote no comment: there is no
+    # comment permalink to find, and inventing one from the post
+    # would send the reply hunt after a nonexistent article.
+    if normalize_kind(m.get("role")) in ("member", "reaction") or normalize_kind(m.get("where")) in ("post", "member", "reaction"):
         return False
     ref = m.get("reference") if isinstance(m.get("reference"), dict) else {}
     current = m.get("commentUrl") or ref.get("commentUrl") or ""
@@ -158,7 +162,7 @@ def backfill_agent(db) -> dict:
                 conn.execute("UPDATE analysis_runs SET matches=? WHERE id=?", (json.dumps(matches), run["id"]))
             done["matches"] += n
     for a in db.list_comment_actions():
-        if has_comment_id(a.get("comment_url") or "") or a.get("source_type") == "post":
+        if has_comment_id(a.get("comment_url") or "") or normalize_kind(a.get("source_type")) in ("post", "member", "reaction"):
             continue
         # A profile URL stored as the comment target sends the owner
         # to the profile, never the comment/post: drop it so the post
@@ -178,3 +182,256 @@ def backfill_agent(db) -> dict:
             db.upsert_comment_action(a["thread_id"], comment_url=url)
             done["chats"] += 1
     return done
+
+
+# ---- deep-fix: kind, target mode, and DOM read/verify helpers ---------
+# The live failure: a member/reaction match was stored as source_type
+# "comment", so post_comment hunted for an article the person never
+# wrote (8 rounds, forever) and never opened the post's comment box.
+# The posting decision is by TARGET, not by label alone: a real
+# comment_id means reply under that comment; anything else (post,
+# member, reaction, or a comment whose id was never captured) means
+# the post's own comment box, after at most a bounded article search.
+
+_KIND_ALIASES = {
+    "post": "post", "poster": "post", "author": "post",
+    "comment": "comment", "commenter": "comment",
+    "reply": "reply", "replier": "reply",
+    "reaction": "reaction", "reactor": "reaction", "liker": "reaction",
+    "member": "member", "member-scan": "member", "memberscan": "member",
+}
+
+#: Bounded article search before the post-box fallback (was 8 rounds
+#: of hunting a comment a member/reactor never wrote).
+ARTICLE_SEARCH_ROUNDS = 3
+
+
+def normalize_kind(value) -> str:
+    """post|comment|reply|reaction|member; unknown/empty -> comment
+    only as the legacy default (callers that know better pass kind)."""
+    return _KIND_ALIASES.get(str(value or "").strip().lower(), "comment")
+
+
+def kind_of(action_or_item: dict) -> str:
+    a = action_or_item or {}
+    raw = (a.get("source_type") or a.get("sourceType") or a.get("quoteWhere")
+           or a.get("where") or a.get("role") or "")
+    return normalize_kind(raw)
+
+
+def target_mode(action_or_item: dict) -> str:
+    """'reply' only when a real comment_id target exists; else 'post'
+    (the post's comment box). Member/reaction/post always 'post'
+    unless a genuine comment permalink was captured for them."""
+    a = action_or_item or {}
+    if kind_of(a) in ("post", "member", "reaction"):
+        # They wrote no comment to reply under; a stray comment_id on
+        # the row is not theirs and must not trigger a reply hunt.
+        return "post"
+    url = a.get("comment_url") or a.get("commentUrl") or ""
+    if has_comment_id(url):
+        return "reply"
+    return "post"
+
+
+def target_url(action_or_item: dict) -> str:
+    a = action_or_item or {}
+    if target_mode(a) == "reply":
+        return a.get("comment_url") or a.get("commentUrl") or ""
+    return (a.get("post_url") or a.get("postUrl")
+            or a.get("comment_url") or a.get("commentUrl") or "")
+
+
+# -- pure label/text classifiers (unit-testable without a browser) ----
+_COMPOSER_RE = re.compile(
+    r"what'?s on your mind|create (a )?post|write something|"
+    r"share (an? )?(update|photo|post)|add a caption", re.I)
+_PENDING_RE = re.compile(
+    r"\bpending\b|waiting for (the )?(group )?admin|submitted for approval|"
+    r"waiting for approval|pending approval", re.I)
+
+
+def is_post_composer_label(label: str) -> bool:
+    """The feed/group 'What's on your mind?' composer is never a
+    comment box; picking it posts to the timeline, not the thread."""
+    return bool(_COMPOSER_RE.search(label or ""))
+
+
+def pick_box_label(labels, mode: str):
+    """Index of the box to type in, or None. Composer/message/search
+    boxes are excluded outright; post mode wants a comment/answer
+    box, reply mode a reply box; a label-less box is last resort."""
+    cands = []
+    for i, raw in enumerate(labels or []):
+        lab = (raw or "").strip().lower()
+        if is_post_composer_label(lab) or re.match(r"(message|search)\b", lab):
+            continue
+        cands.append((i, lab))
+    if mode == "reply":
+        hits = [i for i, lab in cands if lab.startswith("reply")]
+    else:
+        hits = [i for i, lab in cands
+                if re.search(r"\b(comment|answer)\b", lab) and not lab.startswith("reply")]
+    if hits:
+        return hits[-1]
+    blank = [i for i, lab in cands if not lab]
+    return blank[-1] if blank else None
+
+
+def pending_near(article_text: str, sibling_texts=()) -> bool:
+    """Pending marker in OUR article or an adjacent sibling only.
+    Never page-wide: another held comment / a post saying 'pending'
+    elsewhere must not condemn (or falsely hold) ours, and a marker
+    Facebook renders as a sibling of the article must not be missed
+    (that miss reported a held comment as sent)."""
+    if _PENDING_RE.search(article_text or ""):
+        return True
+    # Sibling must LOOK like the marker itself (anchored, short), not
+    # merely mention pending in passing ("pending approval is slow").
+    marker = re.compile(r"^\s*(pending|your comment is pending|waiting for|"
+                        r"submitted for approval|pending approval)\b", re.I)
+    return any(marker.search(t or "") and len((t or "").strip()) <= 80
+               for t in (sibling_texts or ()))
+
+
+def extract_permalink(hrefs, base_url: str = "") -> str:
+    """Our comment's own permalink from hrefs inside its article.
+    Prefer a reply permalink (reply_comment_id) over the parent."""
+    best = ""
+    for h in hrefs or []:
+        if not h or not has_comment_id(h):
+            continue
+        full = urljoin(base_url or "https://www.facebook.com/", h)
+        if "reply_comment_id=" in full:
+            return full
+        best = best or full
+    return best
+
+
+# -- DOM scripts (facebook.py integration: use these verbatim) --------
+# Both article forms: Facebook renders some comments as a bare
+# <article> tag, others as div[role="article"]; the old selector saw
+# only the div form, so collapsed/tag-form replies read as missing.
+ARTICLE_SELECTOR = 'article, div[role="article"]'
+
+EXPAND_REPLIES_JS = r"""() => {
+  let n = 0;
+  const re = /^(view|see|show)( all)?( \d+)?( more| previous| earlier)? (replies|reply|comments?)\b/i;
+  for (const b of document.querySelectorAll('div[role="button"], span[role="button"], button, a')) {
+    const t = (b.innerText || '').trim();
+    if (t.length < 60 && re.test(t)) { try { b.click(); n++; } catch (e) {} }
+    if (n >= 12) break;
+  }
+  return n;
+}"""
+
+# Read OUR comment: expand first (caller), then match probe text in an
+# article (outside any typing box), pending in article+adjacent
+# siblings only, extract its permalink, scroll it into view for proof.
+READ_OURS_JS = r"""(arg) => {
+  const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+  const probe = norm(arg && arg.ours).slice(-40);
+  const pendingRe = /\bpending\b|waiting for (the )?(group )?admin|submitted for approval|waiting for approval|pending approval/i;
+  const outside = (root) => { const c = root.cloneNode(true);
+    c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
+  const out = {found: false, oursFound: false, oursPending: false, permalink: '', hrefs: []};
+  if (!probe) return out;
+  for (const a of document.querySelectorAll('article, div[role="article"]')) {
+    if (norm(outside(a)).indexOf(probe) === -1) continue;
+    out.found = true; out.oursFound = true;
+    const sibs = [a.previousElementSibling, a.nextElementSibling]
+      .filter(s => s && !s.querySelector('article, div[role="article"]'))
+      .map(s => s.innerText || '');
+    const markerRe = /^\s*(pending|your comment is pending|waiting for|submitted for approval|pending approval)\b/i;
+    out.oursPending = pendingRe.test(a.innerText || '')
+      || sibs.some(t => markerRe.test(t) && t.trim().length <= 80);
+    out.hrefs = Array.from(a.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '');
+    try { a.scrollIntoView({block: 'center'}); } catch (e) {}
+    a.setAttribute('data-lh-ours', '1');
+    return out;
+  }
+  return out;
+}"""
+
+# Pick the typing box, excluding the post composer. Marks data-lh-box.
+PICK_BOX_JS = r"""(mode) => {
+  const visible = (e) => { const r = e.getBoundingClientRect();
+    return r.width > 40 && r.height > 8 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true}))
+      && !e.closest('[aria-hidden="true"]'); };
+  const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' +
+    (e.getAttribute('aria-placeholder') || e.getAttribute('placeholder') || '')).toLowerCase().trim();
+  const composer = /what'?s on your mind|create (a )?post|write something|share (an? )?(update|photo|post)|add a caption/;
+  const boxes = Array.from(document.querySelectorAll('[contenteditable="true"]'))
+    .filter(e => visible(e) && !composer.test(label(e)) && !/^(message|search)\b/.test(label(e)));
+  let hit = null;
+  if (mode === 'reply') {
+    hit = boxes.filter(e => /^reply/.test(label(e))).pop()
+       || boxes.filter(e => !e.hasAttribute('data-lh-old') && !label(e)).pop() || null;
+  } else {
+    hit = boxes.filter(e => /\b(comment|answer)\b/.test(label(e)) && !/^reply/.test(label(e))).pop()
+       || boxes.filter(e => !label(e)).pop() || null;
+  }
+  if (!hit) return false;
+  for (const b of document.querySelectorAll('[data-lh-box]')) b.removeAttribute('data-lh-box');
+  hit.setAttribute('data-lh-box', '1');
+  return true;
+}"""
+
+# Send-button fallback: Enter is swallowed by the mention autocomplete
+# (it picks the mention instead of sending). Click the box's own
+# Comment/Reply/Post button, searching outward from the marked box.
+SEND_BUTTON_JS = r"""() => {
+  const box = document.querySelector('[data-lh-box="1"]');
+  const ok = (b) => { const r = b.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && b.getAttribute('aria-disabled') !== 'true' && !b.disabled; };
+  const named = (b) => /^(comment|reply|post|send)$/i.test(
+    ((b.getAttribute('aria-label') || '') || (b.innerText || '')).trim());
+  let root = box;
+  for (let i = 0; i < 8 && root; i++) {
+    const btns = Array.from(root.querySelectorAll('[role="button"], button')).filter(b => ok(b) && named(b));
+    if (btns.length) { btns[btns.length - 1].click(); return true; }
+    root = root.parentElement;
+  }
+  const any = Array.from(document.querySelectorAll('[role="button"][aria-label], button[aria-label]'))
+    .filter(b => ok(b) && /^(comment|reply)$/i.test((b.getAttribute('aria-label') || '').trim()));
+  if (any.length) { any[any.length - 1].click(); return true; }
+  return false;
+}"""
+
+
+def _eval(page, script, arg=None):
+    if page is None or not hasattr(page, "evaluate"):
+        return None
+    try:
+        return page.evaluate(script, arg) if arg is not None else page.evaluate(script)
+    except TypeError:
+        try:
+            return page.evaluate(script)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def expand_replies(page) -> int:
+    """Click View/See replies expanders (bounded in the script)."""
+    got = _eval(page, EXPAND_REPLIES_JS)
+    return int(got) if isinstance(got, (int, float)) else 0
+
+
+def read_ours(page, our_text: str, base_url: str = "") -> dict:
+    """{ours_found, ours_pending, posted_url} for OUR comment on the
+    open page; scrolls it into view (proof shot follows). Expands
+    collapsed replies first. Never raises; {} when unreadable."""
+    expand_replies(page)
+    got = _eval(page, READ_OURS_JS, {"ours": our_text or ""})
+    if not isinstance(got, dict):
+        return {}
+    url = got.get("permalink") or extract_permalink(got.get("hrefs") or [], base_url)
+    return {"ours_found": bool(got.get("oursFound") or got.get("found")),
+            "ours_pending": bool(got.get("oursPending")),
+            "posted_url": url if has_comment_id(url) else ""}
+
+
+def click_send_button(page) -> bool:
+    return _eval(page, SEND_BUTTON_JS) is True

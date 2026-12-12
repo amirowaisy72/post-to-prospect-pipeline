@@ -855,7 +855,18 @@ def enqueue_starts(payloads: list[dict]) -> int:
         if not thread_id or thread_forgotten(thread_id):
             continue
         with _START_LOCK:
-            if any(p.get("threadId") == thread_id for p in _START_QUEUE):
+            existing = next((p for p in _START_QUEUE
+                             if p.get("threadId") == thread_id), None)
+            if existing is not None:
+                # Dedupe keeps the queue slot but must not keep a
+                # STALE payload: refresh text/flags in place so the
+                # send that runs is the newest intended one.
+                existing.update({k: v for k, v in payload.items()
+                                 if v not in (None, "")})
+                try:
+                    db.queue_put(thread_id, existing, time.time())
+                except Exception:
+                    pass
                 continue
             _START_QUEUE.append(payload)
         try:
@@ -2112,6 +2123,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
         "pace": lambda: time.sleep(2.5),
         "note": note,
         "profile_name": payload.get("profileName") or "",
+        "thread_id": thread_id,
         # Stage callback for the browser steps the send runs through
         # (facebook.py reports "verifying sent" through it); the
         # watcher builds its own ctx without one, so it stays silent.
@@ -2286,7 +2298,7 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     note(f"chat: first message to {payload.get('profileName') or ''} sent {int((time.time() - t_open) * 1000)} ms after the chat open started")
     now_iso = _now_iso()
     db.set_chat_thread(thread_id, first_sent_at=now_iso, channel="messenger")
-    db.add_chat_event(thread_id, "sent", "First message sent on Messenger")
+    db.add_chat_event(thread_id, "sent", "First message sent on Messenger", shot=ctx.get("proof_shot") or "")
     if ctx.get("link_pending") and not ctx.get("new_thread_url"):
         # Sent for real; the chat just is not listed yet. Recover later.
         db.set_chat_thread(thread_id, link_pending=1, status="active", last_error="")

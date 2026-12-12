@@ -73,6 +73,10 @@ import jobs
 import sourcing_engine
 from browser import (BROWSER, PRIORITY_BACKGROUND, PRIORITY_CHAT,
                      TAB_HOME, TAB_MESSENGER, TAB_WORK, profile_dir)
+try:
+    from browser import PRIORITY_FIRST_SEND
+except ImportError:  # older browser module: first sends share chat priority
+    PRIORITY_FIRST_SEND = PRIORITY_CHAT
 from fastapi import Body, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -1392,13 +1396,18 @@ def _run_chat_start(payload):
         # "Sending to Messenger" forever. The retry checks whether
         # the text already went out before typing anything again.
         BROWSER.run_with_page(
-            account, False, _start, tab=TAB_MESSENGER, priority=PRIORITY_CHAT,
-            timeout=150,
+            account, False, _start, tab=TAB_MESSENGER,
+            priority=PRIORITY_FIRST_SEND, timeout=150,
+            label=f"first send {payload.get('threadId') or ''}",
+            dedupe_key=f"first-send:{payload.get('threadId') or ''}",
         )
     except Exception as exc:  # noqa: BLE001 - start failure, not a crash
         detail = str(exc)
-        if isinstance(exc, TimeoutError):
+        if isinstance(exc, TimeoutError) and not detail:
             detail = "Messenger navigation timed out - page did not load"
+        # BrowserQueueTimeout/BrowserRunTimeout detail must survive:
+        # selfheal classifies it maybe-sent + checkSent, so the retry
+        # reads the thread first and never types twice.
         chat.set_send_stage(message_id, "failed", detail)
         try:
             if message_id:
@@ -1448,7 +1457,7 @@ def health():
     _ensure_friend_thread()
     _ensure_outreach_thread()
     _ensure_stable_thread()
-    if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
+    if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review", "pending", "verifying")):
         _ensure_comment_thread()
     return {
         "ok": True,
@@ -2257,6 +2266,60 @@ def _outreach_comment_enqueue(rec: dict) -> dict:
             "reason": str((rejected[0] or {}).get("reason") or "comment was not queued") if rejected else "comment was not queued"}
 
 
+_rewrite_lock = threading.Lock()
+_rewrite_busy: set = set()
+
+
+def _generate_first_message_cached(thread_id: str, kwargs: dict,
+                                   wait_seconds: float = 90.0) -> dict | None:
+    """first_message.generate with cache + bounded wait. Returns the
+    result dict, or None while generation continues in background
+    (cached to a setting for the next dispatch)."""
+    import json as _json
+
+    key = f"firstMessageRewrite:{thread_id}"
+    try:
+        cached = _json.loads(db.get_setting(key, "") or "{}")
+    except ValueError:
+        cached = {}
+    if isinstance(cached, dict) and cached.get("text"):
+        db.set_setting(key, "")
+        return cached
+    box: dict = {}
+
+    def _run():
+        try:
+            res = first_message.generate(
+                kwargs["name"], kwargs["where"], kwargs["quote"],
+                kwargs.get("script"), kwargs.get("post_text") or "",
+                model=kwargs.get("model") or "", provider="ollama",
+                ollama_url=kwargs.get("ollama_url") or "",
+                topic=kwargs.get("topic") or "",
+                end_goal=kwargs.get("end_goal") or "")
+        except Exception as exc:  # noqa: BLE001
+            res = {"text": "", "source": "none", "error": str(exc)}
+        box["result"] = res
+        if res.get("text"):
+            try:
+                db.set_setting(key, _json.dumps(res))
+            except Exception:
+                pass
+        with _rewrite_lock:
+            _rewrite_busy.discard(thread_id)
+
+    with _rewrite_lock:
+        if thread_id in _rewrite_busy:
+            return None
+        _rewrite_busy.add(thread_id)
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(wait_seconds)
+    if t.is_alive():
+        return None
+    return box.get("result") or {"text": "", "source": "none",
+                                  "error": "writing model gave no message"}
+
+
 def _outreach_messenger_start(rec: dict) -> dict:
     pending = dict(rec.get("pending_payload") or {})
     tid = rec["thread_id"]
@@ -2297,11 +2360,20 @@ def _outreach_messenger_start(rec: dict) -> dict:
         url = str(pending.get("ollamaUrl") or "").strip()
         analysis_model = str(pending.get("model") or "").strip()
         model, _note = ai_roles.write_model(pending.get("writeModel") or "", analysis_model, url)
-        result = first_message.generate(
-            profile_name, rec.get("source_type") or pending.get("sourceType") or "comment",
-            source_text, script, str(pending.get("postText") or ""),
-            model=model, provider="ollama", ollama_url=url,
-            topic=topic, end_goal=end_goal)
+        # Generation runs OFF the pump thread with a bounded wait:
+        # Ollama can take minutes, and the old inline call blocked
+        # reconcile/sweep/dispatch for every other client. A slow
+        # generation finishes in the background and is cached; the
+        # next dispatch picks the cached text up instantly.
+        result = _generate_first_message_cached(tid, dict(
+            name=profile_name,
+            where=rec.get("source_type") or pending.get("sourceType") or "comment",
+            quote=source_text, script=script,
+            post_text=str(pending.get("postText") or ""),
+            model=model, ollama_url=url, topic=topic, end_goal=end_goal))
+        if result is None:
+            return {"ok": False, "retry": True,
+                    "reason": "first message is being written - will send automatically"}
         first = str(result.get("text") or "").strip()
         if not first and original_first:
             # Writing model unavailable: the stored panel text is
@@ -2593,6 +2665,24 @@ def _requeue_stuck_sends() -> int:
         if age < 300:  # under 5 minutes: still a normal send
             continue
         last_error = row.get("last_error") or ""
+        # Terminal classes never resurrect: a blocked / checkpoint /
+        # login / declined contact cycling through the FIFO starved
+        # real sends (queue poison, deep-debug 12 Dec).
+        if any(m in last_error.lower() for m in (
+                "blocked", "checkpoint", "not signed in", "log in",
+                "captcha", "pin required", "declined", "opted out",
+                "unavailable")):
+            continue
+        # Persisted attempt + backoff: each rescue waits longer
+        # (5m, 10m, 20m ... capped 1h) instead of immediate
+        # resurrection on every pump.
+        try:
+            _attempts = int(db.get_setting(f"autoRetry.attempts:{tid}", "0") or 0)
+            _last = float(db.get_setting(f"autoRetry.lastAt:{tid}", "0") or 0)
+        except (TypeError, ValueError):
+            _attempts, _last = 0, 0.0
+        if _last and time.time() - _last < min(300 * (2 ** min(_attempts, 4)), 3600):
+            continue
         if "daily limit" in last_error.lower():
             # Cap: try again only on a new UTC day, once per day.
             today = now.date().isoformat()
@@ -2605,7 +2695,11 @@ def _requeue_stuck_sends() -> int:
             # A queue entry whose due time passed long ago is stale
             # (the queue thread died with it): drop it and requeue.
             # A fresh entry is a live retry — leave it alone.
-            if any((r.get("due_at") or 0) > time.time() - 1800 for r in queued):
+            # Live = due within the next 15 minutes or overdue by
+            # under 30. A row due far in the future (clock skew /
+            # dead thread) must not block rescue for an hour.
+            if any(time.time() - 1800 < (r.get("due_at") or 0) < time.time() + 900
+                   for r in queued):
                 continue
             chat.queue_done(tid)
         stage = chat.get_send_stage(msgs[-1].get("id") or "")
@@ -2627,7 +2721,12 @@ def _requeue_stuck_sends() -> int:
         if not payload:
             continue
         payload["checkSent"] = True
-        payload["attempt"] = int(payload.get("attempt") or 0) + 1
+        payload["attempt"] = max(int(payload.get("attempt") or 0), _attempts) + 1
+        try:
+            db.set_setting(f"autoRetry.attempts:{tid}", str(payload["attempt"]))
+            db.set_setting(f"autoRetry.lastAt:{tid}", str(time.time()))
+        except Exception:
+            pass
         db.set_chat_thread(tid, status="starting", last_error="", problem="")
         newest_msg = max(msgs, key=lambda m: m.get("created_at") or "")
         if newest_msg.get("delivery") == "failed":
@@ -2811,7 +2910,7 @@ def _outreach_pump_once(generate=None) -> dict:
         _ensure_friend_thread()
         summary["waiting_friend"] = len(outreach_orchestrator.pending_friend_clients())
     try:
-        if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review")):
+        if db.list_comment_actions(("queued", "approved", "posted", "followed-up", "replied", "review", "pending", "verifying")):
             _ensure_comment_thread()
     except Exception:
         pass
@@ -3509,6 +3608,10 @@ def _comment_view(a):
         "postedText": a.get("posted_text") or "",
         "review": bool(a.get("review")),
         "commentUrl": a.get("comment_url") or "",
+        # OUR comment's exact permalink once posted (Check on
+        # Facebook must open this, not the target's link).
+        "postedUrl": a.get("posted_url") or db.get_setting(
+            f"commentPostedUrl:{a.get('thread_id') or ''}", "") or "",
         "postUrl": a.get("post_url") or "",
         "lastError": a.get("last_error") or "",
         "commentedAt": a.get("commented_at"),
@@ -3689,72 +3792,76 @@ _comment_thread = None
 
 
 def _comment_pass_once() -> dict:
-    """One comment pass. Reply monitoring is PRIORITY work: every
-    active action is checked now (priority=True, no 30-minute due
-    wait) on the priority browser queue, before approved-comment
-    posting at background priority."""
+    """One comment pass, POSTING FIRST. Deep-debug (12 Dec): the old
+    order draft -> priority monitor (batch 50, every 5s) -> background
+    post starved posting for hours, so approved comments never sent.
+    Now: approved comments post first at first-send priority, reply
+    monitoring is due-based at background priority in small rotating
+    batches (inside comment_flow), and drafting (LLM) runs last."""
     import comment_flow
 
     summary = {"monitored": 0, "posted": 0}
-    # Comments left "failed" by an earlier version are picked up
-    # again by themselves (continuous auto-retry, 1.8.26).
     try:
         summary["revived"] = comment_flow.revive_failed_actions()
     except Exception:
         pass
+    if chat.stopped_by_owner():
+        return summary
+    # 1) Post approved comments first.
+    approved = [a for a in db.list_comment_actions(("approved",))
+                if _serves_account(a.get("account_id") or "")]
+    for acct in {a.get("account_id") or "" for a in approved}:
+        def _post(page, acct=acct):
+            return comment_flow.post_pass(
+                FacebookWorker(), page, note=agent_log, account_id=acct)
+        try:
+            result = BROWSER.run_with_page(
+                _browser_account(acct), False, _post, tab=TAB_HOME,
+                priority=PRIORITY_FIRST_SEND)
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"comment post failed ({acct}): {exc}")
+            continue
+        summary["posted"] += int(result or 0)
+    # 2) Monitor active/pending/verifying, due-based, background.
+    active = [a for a in db.list_comment_actions(
+        comment_flow.ACTIVE_STATES + ("pending", "verifying"))
+        if _serves_account(a.get("account_id") or "")]
+    for acct in {a.get("account_id") or "" for a in active}:
+        def _monitor(page, acct=acct):
+            return comment_flow.monitor_pass(
+                FacebookWorker(), page, note=agent_log, priority=False,
+                account_id=acct, tab="home")
+        try:
+            result = BROWSER.run_with_page(
+                _browser_account(acct), False, _monitor, tab=TAB_HOME,
+                priority=PRIORITY_BACKGROUND)
+        except Exception as exc:  # noqa: BLE001
+            agent_log(f"comment monitor failed ({acct}): {exc}")
+            continue
+        if isinstance(result, dict):
+            summary["monitored"] += int(result.get("checked") or 0)
+    for action in db.list_comment_actions(("they-messaged",)):
+        if not _serves_account(action.get("account_id") or ""):
+            continue
+        row = db.get_chat_thread(action["thread_id"]) or {}
+        _ensure_watch_for(row.get("account_id") or action.get("account_id") or "", {
+            "threadId": action["thread_id"],
+            "profileUrl": row.get("profile_url") or action.get("profile_url") or "",
+            "profileName": row.get("profile_name") or action.get("profile_name") or "",
+            "sourceType": row.get("source_type") or action.get("source_type") or "comment",
+            "sourceText": row.get("source_text") or action.get("their_text") or "",
+            "topic": row.get("topic") or action.get("topic") or "",
+            "endGoal": row.get("end_goal") or action.get("end_goal") or ""})
+    # 3) Draft last: LLM writing must never block posting/monitoring.
     served = None
     if _agents.is_sidecar():
         served = _agents.own_account_id()
     elif _agents.multi_agent_active():
         served = _agents.hub_account_id()
-    comment_flow.draft_pass(note=agent_log, account_id=served)
-    if chat.stopped_by_owner():
-        return summary
-    active = [a for a in db.list_comment_actions(comment_flow.ACTIVE_STATES + ("pending",))
-              if _serves_account(a.get("account_id") or "")]
-    if active:
-        for acct in {a.get("account_id") or "" for a in active}:
-            def _monitor(page, acct=acct):
-                return comment_flow.monitor_pass(
-                    FacebookWorker(), page, note=agent_log, priority=True,
-                    account_id=acct)
-
-            try:
-                result = BROWSER.run_with_page(
-                    _browser_account(acct), False, _monitor, tab=TAB_HOME, priority=PRIORITY_CHAT)
-            except Exception as exc:  # noqa: BLE001 - a failing monitor must not starve posting
-                agent_log(f"comment monitor failed ({acct}): {exc}")
-                continue
-            if isinstance(result, dict):
-                summary["monitored"] += int(result.get("checked") or 0)
-        # They messaged first: make sure the watcher/drafter run.
-        for action in db.list_comment_actions(("they-messaged",)):
-            if not _serves_account(action.get("account_id") or ""):
-                continue
-            row = db.get_chat_thread(action["thread_id"]) or {}
-            _ensure_watch_for(row.get("account_id") or action.get("account_id") or "", {
-                "threadId": action["thread_id"],
-                "profileUrl": row.get("profile_url") or action.get("profile_url") or "",
-                "profileName": row.get("profile_name") or action.get("profile_name") or "",
-                "sourceType": row.get("source_type") or action.get("source_type") or "comment",
-                "sourceText": row.get("source_text") or action.get("their_text") or "",
-                "topic": row.get("topic") or action.get("topic") or "",
-                "endGoal": row.get("end_goal") or action.get("end_goal") or ""})
-    approved = [a for a in db.list_comment_actions(("approved",))
-                if _serves_account(a.get("account_id") or "")]
-    if approved:
-        for acct in {a.get("account_id") or "" for a in approved}:
-            def _post(page, acct=acct):
-                return comment_flow.post_pass(
-                    FacebookWorker(), page, note=agent_log, account_id=acct)
-
-            try:
-                result = BROWSER.run_with_page(
-                    _browser_account(acct), False, _post, tab=TAB_HOME, priority=PRIORITY_BACKGROUND)
-            except Exception as exc:  # noqa: BLE001 - a failing post run must not kill the pass
-                agent_log(f"comment post failed ({acct}): {exc}")
-                continue
-            summary["posted"] += int(result or 0)
+    try:
+        comment_flow.draft_pass(note=agent_log, account_id=served)
+    except Exception as exc:  # noqa: BLE001
+        agent_log(f"comment draft failed: {exc}")
     return summary
 
 
@@ -3771,7 +3878,7 @@ def _comment_loop():
             import comment_flow
 
             active = bool(db.list_comment_actions(
-                ("approved", "pending", *comment_flow.ACTIVE_STATES)))
+                ("approved", "pending", "verifying", *comment_flow.ACTIVE_STATES)))
         except Exception:
             active = False
         threading.Event().wait(5 if active else 15)
@@ -3787,7 +3894,7 @@ def _ensure_friend_thread():
         return
 
     def _run(acct, fn):
-        return BROWSER.run_with_page(_browser_account(acct), False, fn, tab=TAB_WORK, priority=PRIORITY_BACKGROUND)
+        return BROWSER.run_with_page(_browser_account(acct), False, fn, tab=TAB_WORK, priority=PRIORITY_CHAT)
 
     def _served():
         if _agents.is_sidecar():
@@ -3969,7 +4076,7 @@ async def chat_friend_request(request: Request):
         _ensure_outreach_thread()
         return JSONResponse(status_code=429, content={"detail": f"Daily friend request limit reached ({friend_request.DAILY_CAP}). Try tomorrow."})
     account = _browser_account(acct)
-    ctx = {"note": agent_log, "should_stop": lambda: False}
+    ctx = {"note": agent_log, "should_stop": lambda: False, "profile_name": name}
     applied = {"done": False}
 
     def _send(page):
@@ -3988,6 +4095,15 @@ async def chat_friend_request(request: Request):
             BROWSER.run_with_page, account, False, _send, tab=TAB_WORK,
             priority=PRIORITY_CHAT, timeout=30)
     except TimeoutError:
+        # Durable: register with the friend loop so the press is
+        # retried even if this browser job never runs.
+        try:
+            friend_auto.register_inbox_clients([{
+                "threadId": thread_id, "accountId": acct,
+                "profileUrl": profile, "profileName": name}])
+            _ensure_friend_thread()
+        except Exception:
+            pass
         agent_log(f"friend request {name}: browser busy - press queued, status will update by itself")
         return {"state": "queued",
                 "detail": "The agent is busy with another job - the friend request is still being sent and the status will update by itself."}
@@ -4014,7 +4130,7 @@ async def chat_friend_recheck(request: Request):
         return JSONResponse(status_code=404, content={"detail": "This chat has no Facebook profile link."})
     acct = row.get("account_id") or (body.get("accountId") or "")
     account = _browser_account(acct)
-    ctx = {"note": agent_log, "should_stop": lambda: False}
+    ctx = {"note": agent_log, "should_stop": lambda: False, "profile_name": row.get("profile_name") or body.get("profileName") or ""}
     # A profile already known to show a Follow button instead of Add
     # friend takes no requests, ever: answer at once from the recorded
     # state instead of waiting on a busy browser and showing the owner
@@ -4054,6 +4170,32 @@ async def chat_friend_recheck(request: Request):
         _apply_friend_result(thread_id, acct, state, detail, recheck=True)
     agent_log(f"friend recheck {row.get('profile_name') or ''}: {state} - {detail}")
     return {"state": state, "detail": detail}
+
+
+def _hold_code(row: dict, action: dict | None) -> str:
+    """Machine-readable hold reason for the Inbox badge (UI truth):
+    gate|cap|review|route-comment|wait-acceptance|pending-approval|
+    verifying|queued|'' — 'sending' is never a hold."""
+    hold = (row.get("hold_reason") or "").lower()
+    if "daily limit" in hold or "cap" in hold:
+        return "cap"
+    if "review" in hold:
+        return "review"
+    if hold:
+        return "gate"
+    if action:
+        state = action.get("state") or ""
+        if state == "pending":
+            return "pending-approval"
+        if state == "verifying":
+            return "verifying"
+        if state == "review":
+            return "review"
+        if state in ("queued", "approved"):
+            return "route-comment"
+    if row.get("unverified"):
+        return "verifying"
+    return ""
 
 
 @app.get("/chat/threads")
@@ -4119,6 +4261,9 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60):
                 ),
                 "outcome": row.get("outcome") or "",
                 "hold": row.get("hold_reason") or "",
+                "holdReason": row.get("hold_reason") or "",
+                "holdCode": _hold_code(row, actions.get(row["id"])),
+                "route": "comment" if actions.get(row["id"]) else (row.get("channel") or "messenger"),
                 "audit": {"reason": flag["reason"]} if flag else None,
                 "messages": [_message_view(m) for m in messages],
             }

@@ -67,7 +67,6 @@ closed in its ``finally``.
 
 from __future__ import annotations
 
-import heapq
 import itertools
 import json
 import re
@@ -77,20 +76,62 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable
 
-__all__ = ["BrowserManager", "BROWSER", "PRIORITY_CHAT", "PRIORITY_NORMAL", "PRIORITY_BACKGROUND",
+__all__ = ["BrowserManager", "BROWSER", "PRIORITY_FIRST_SEND", "PRIORITY_CHAT",
+           "PRIORITY_NORMAL", "PRIORITY_BACKGROUND",
            "TAB_HOME", "TAB_WORK", "TAB_MESSENGER", "TAB_SLOTS",
-           "PriorityExecutor", "profile_dir", "run_with_page",
+           "PriorityExecutor", "BrowserQueueTimeout", "BrowserRunTimeout",
+           "profile_dir", "run_with_page",
            "open_for_signin", "close", "shutdown", "ProfileInUseError",
            "PROFILE_IN_USE_MESSAGE", "DEFAULT_ACCOUNT"]
 
-# Browser work priorities (lower number runs first). The Inbox (send a
-# reply, first message, read replies) always beats everything else;
-# anything the owner starts by hand comes next; long scraping jobs
-# (Sync All, Scrape, Sync) run in the background and step aside at
-# their next safe point (between two posts) for higher priorities.
+# Browser work priorities (lower number runs first). A first message
+# send is the highest work there is: it must never sit behind the
+# comment monitor / watcher batches (both PRIORITY_CHAT, re-queued
+# every few seconds — the live starvation where first messages,
+# comments and friend accepts never ran). Inbox work (reply sends,
+# reading replies, the watcher) comes next; anything the owner
+# starts by hand after that; long scraping jobs (Sync All, Scrape,
+# Sync), comment posting and friend work run in the background and
+# step aside at their next safe point (between two posts) for higher
+# priorities. Background work AGES (see PriorityExecutor): the longer
+# it waits, the higher it climbs, so a steady stream of chat batches
+# can delay it but never starve it forever. Aged work climbs to just
+# below PRIORITY_FIRST_SEND — it can pass chat batches, never a
+# first-message send.
+PRIORITY_FIRST_SEND = -10
 PRIORITY_CHAT = 0
 PRIORITY_NORMAL = 5
 PRIORITY_BACKGROUND = 10
+
+# Aging: every AGING_INTERVAL_SECONDS spent queued, a task's effective
+# priority improves by AGING_STEP, down to AGING_FLOOR. A background
+# task (10) therefore ties fresh chat work after ~20 s (and wins the
+# tie — it queued first) and passes it after ~30 s.
+AGING_INTERVAL_SECONDS = 10.0
+AGING_STEP = 5
+AGING_FLOOR = PRIORITY_FIRST_SEND + 1
+# Queue waits at least this long are logged when the task finally starts.
+QUEUE_WAIT_LOG_SECONDS = 5.0
+
+
+class BrowserQueueTimeout(TimeoutError):
+    """The caller stopped waiting while the task was still QUEUED.
+
+    The task was NOT cancelled: it stays in the queue and still runs.
+    Whoever retries must check whether it already happened first
+    (checkSent) instead of assuming it never ran — cancelling a
+    queued send on caller timeout was the live fault where a first
+    message sat at "Sending" and then never executed at all.
+    """
+
+
+class BrowserRunTimeout(TimeoutError):
+    """The task started but did not finish inside its run budget.
+
+    It is still running on the browser thread and may yet complete
+    (a send may already have gone out): treat it as maybe-sent and
+    reconcile, never as "nothing happened".
+    """
 
 # The three persistent tabs per account, in window order (see the
 # module docstring). Home = posts / upload / stable posting /
@@ -250,22 +291,70 @@ def _browser_backend() -> str:
         return "chromium"
 
 
+class _TaskFuture(Future):
+    """A Future that knows when it queued and when it started.
+
+    The timeout clock for a task starts when it STARTS RUNNING, not
+    while it waits in the queue — queue-wait is logged, never charged
+    against the task's own budget (a 150 s send budget spent waiting
+    behind monitor batches was the other half of the live fault).
+    """
+
+    def __init__(self, priority: int, label: str = "", dedupe_key: str = "") -> None:
+        super().__init__()
+        self.priority = priority
+        self.label = label or ""
+        self.dedupe_key = dedupe_key or ""
+        self.enqueued_at = time.monotonic()
+        self.started_at: float | None = None
+        self._started = threading.Event()
+
+    @property
+    def queue_wait_seconds(self) -> float:
+        end = self.started_at if self.started_at is not None else time.monotonic()
+        return max(0.0, end - self.enqueued_at)
+
+
 class PriorityExecutor:
     """ONE worker thread running submitted callables by priority
     (lower first, FIFO inside a priority). Same submit / shutdown
     surface as a one-worker ThreadPoolExecutor, plus run_pending():
     called FROM the worker thread (by a long background task at a safe
-    point) to run every queued task whose priority is below a limit
-    right now, inline, so a chat job never waits for a whole scraping job.
+    point) to run queued higher-priority tasks right now, inline, so a
+    chat job never waits for a whole scraping job.
+
+    Anti-starvation aging: a queued task's EFFECTIVE priority improves
+    the longer it waits (see AGING_* above), down to just below
+    PRIORITY_FIRST_SEND. The comment monitor (PRIORITY_CHAT, a fresh
+    batch every few seconds) and the watcher can therefore delay
+    background comment/friend work, but after ~30 s the waiting work
+    passes fresh chat batches and runs. First-message sends
+    (PRIORITY_FIRST_SEND) are never passed by aged work.
+
+    Timeouts: ``wait_result`` / ``run_with_timeout`` charge the budget
+    from when the task STARTS. A caller that stops waiting — queued or
+    running — never cancels the task: it still runs to completion and
+    the caller gets BrowserQueueTimeout / BrowserRunTimeout so it can
+    reconcile (checkSent) instead of blindly re-sending. An optional
+    ``dedupe_key`` makes a re-submit of the same logical job (the
+    retry after such a timeout) return the SAME future while the
+    original is queued or running, so the job can never execute twice.
     """
 
-    def __init__(self, name: str = "leadhunter-browser") -> None:
-        self._heap: list = []
+    def __init__(self, name: str = "leadhunter-browser",
+                 aging_interval: float = AGING_INTERVAL_SECONDS,
+                 aging_step: int = AGING_STEP,
+                 aging_floor: int = AGING_FLOOR) -> None:
+        self._queue: list = []  # (priority, seq, fn, future)
         self._seq = itertools.count()
         self._cv = threading.Condition()
         self._closed = False
         self._current_priority: int | None = None
         self._inline_depth = 0
+        self._aging_interval = max(0.001, float(aging_interval))
+        self._aging_step = int(aging_step)
+        self._aging_floor = int(aging_floor)
+        self._by_dedupe_key: dict[str, _TaskFuture] = {}
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
@@ -276,21 +365,72 @@ class PriorityExecutor:
     def running_inline(self) -> bool:
         return self._inline_depth > 0
 
-    def submit(self, fn: Callable[[], Any], priority: int = PRIORITY_NORMAL) -> Future:
-        fut: Future = Future()
+    def effective_priority(self, priority: int, enqueued_at: float,
+                           now: float | None = None) -> int:
+        """The priority a task queued at ``enqueued_at`` competes with now."""
+        if priority <= PRIORITY_FIRST_SEND:
+            return priority
+        waited = max(0.0, (time.monotonic() if now is None else now) - enqueued_at)
+        steps = int(waited // self._aging_interval)
+        return max(self._aging_floor, priority - steps * self._aging_step)
+
+    def submit(self, fn: Callable[[], Any], priority: int = PRIORITY_NORMAL,
+               label: str = "", dedupe_key: str = "") -> Future:
         with self._cv:
             if self._closed:
                 raise RuntimeError("BrowserManager is shut down")
-            heapq.heappush(self._heap, (priority, next(self._seq), fn, fut))
+            if dedupe_key:
+                existing = self._by_dedupe_key.get(dedupe_key)
+                if existing is not None and not existing.done():
+                    _log(f"browser queue: {label or dedupe_key} is already "
+                         f"queued/running - not queued twice")
+                    return existing
+            fut = _TaskFuture(priority, label=label, dedupe_key=dedupe_key)
+            if dedupe_key:
+                self._by_dedupe_key[dedupe_key] = fut
+            self._queue.append((priority, next(self._seq), fn, fut))
             self._cv.notify()
         return fut
 
     def pending(self, below: int | None = None) -> int:
+        """Queued tasks whose EFFECTIVE priority is below ``below``
+        (aged background work counts: it is about to run)."""
+        now = time.monotonic()
         with self._cv:
-            return sum(1 for h in self._heap if below is None or h[0] < below)
+            return sum(
+                1 for priority, _seq, _fn, fut in self._queue
+                if below is None
+                or self.effective_priority(priority, fut.enqueued_at, now) < below
+            )
+
+    def _pop_best_locked(self, eligible=None):
+        """Remove and return the queued entry that should run next:
+        lowest effective priority, FIFO on a tie. Caller holds _cv.
+        ``eligible(priority, effective)`` optionally filters entries."""
+        now = time.monotonic()
+        best_i = None
+        best_key = None
+        for i, (priority, seq, _fn, fut) in enumerate(self._queue):
+            effective = self.effective_priority(priority, fut.enqueued_at, now)
+            if eligible is not None and not eligible(priority, effective):
+                continue
+            key = (effective, seq)
+            if best_key is None or key < best_key:
+                best_i, best_key = i, key
+        if best_i is None:
+            return None
+        return self._queue.pop(best_i)
 
     def _execute(self, priority: int, fn, fut: Future) -> None:
+        if isinstance(fut, _TaskFuture):
+            fut.started_at = time.monotonic()
+            fut._started.set()
+            waited = fut.queue_wait_seconds
+            if waited >= QUEUE_WAIT_LOG_SECONDS:
+                _log(f"browser queue: {fut.label or 'task'} (priority {priority}) "
+                     f"waited {waited:.0f}s in the queue before starting")
         if not fut.set_running_or_notify_cancel():
+            self._forget_dedupe(fut)
             return
         previous = self._current_priority
         self._current_priority = priority
@@ -300,37 +440,117 @@ class PriorityExecutor:
             fut.set_exception(exc)
         finally:
             self._current_priority = previous
+            self._forget_dedupe(fut)
+
+    def _forget_dedupe(self, fut: Future) -> None:
+        key = getattr(fut, "dedupe_key", "")
+        if not key:
+            return
+        with self._cv:
+            if self._by_dedupe_key.get(key) is fut:
+                del self._by_dedupe_key[key]
 
     def _loop(self) -> None:
         while True:
             with self._cv:
-                while not self._heap and not self._closed:
+                while not self._queue and not self._closed:
                     self._cv.wait()
-                if not self._heap and self._closed:
+                if not self._queue and self._closed:
                     return
-                priority, _seq, fn, fut = heapq.heappop(self._heap)
+                entry = self._pop_best_locked()
+            priority, _seq, fn, fut = entry
             self._execute(priority, fn, fut)
 
-    def run_pending(self, below: int | None = None) -> int:
-        """Run queued tasks with priority < below (default: the running
-        task's own priority) inline. Worker thread only."""
+    def run_pending(self, below: int | None = None,
+                    max_tasks: int | None = None) -> int:
+        """Run queued tasks that outrank ``below`` (default: the running
+        task's own priority) inline. Worker thread only.
+
+        A task outranks the limit when its base priority is below it
+        (a first-message send yields out of ANY running task, chat
+        batches included), or — only when the yielding task is itself
+        below chat priority — when aging has promoted it below the
+        limit. A chat batch therefore yields to first sends, not to a
+        pile of aged background work nested inside it; background work
+        yields to chat, first sends and aged work alike. ``max_tasks``
+        chunks the inline batch so one yield never becomes an
+        unbounded second job.
+        """
         if not self.on_worker_thread():
             return 0
         limit = self._current_priority if below is None else below
         if limit is None:
             return 0
+
+        def eligible(priority: int, effective: int) -> bool:
+            if priority < limit:
+                return True
+            return limit > PRIORITY_CHAT and effective < limit
+
         ran = 0
-        while True:
+        while max_tasks is None or ran < max_tasks:
             with self._cv:
-                if not self._heap or self._heap[0][0] >= limit:
-                    return ran
-                priority, _seq, fn, fut = heapq.heappop(self._heap)
+                entry = self._pop_best_locked(eligible)
+            if entry is None:
+                return ran
+            priority, _seq, fn, fut = entry
             self._inline_depth += 1
             try:
                 self._execute(priority, fn, fut)
             finally:
                 self._inline_depth -= 1
             ran += 1
+        return ran
+
+    def wait_result(self, fut: Future, timeout: float | None = None,
+                    queue_timeout: float | None = None) -> Any:
+        """Wait for ``fut``; ``timeout`` is the RUN budget, charged from
+        when the task starts — queue-wait never eats it.
+
+        ``queue_timeout`` (default: ``timeout``) bounds how long the
+        caller waits for the task to START. Either budget expiring
+        raises BrowserQueueTimeout / BrowserRunTimeout and leaves the
+        task queued/running — it is never cancelled, so a send the
+        caller gave up waiting for still goes out exactly once and
+        the retry reconciles with checkSent instead of duplicating.
+        """
+        if timeout is None and queue_timeout is None:
+            return fut.result()
+        label = getattr(fut, "label", "") or "browser task"
+        started = getattr(fut, "_started", None)
+        if started is not None and not fut.done():
+            q_budget = timeout if queue_timeout is None else queue_timeout
+            if q_budget is not None and not started.wait(q_budget):
+                if not fut.done():
+                    waited = fut.queue_wait_seconds if isinstance(fut, _TaskFuture) else q_budget
+                    _log(f"browser queue: caller stopped waiting for {label} "
+                         f"after {waited:.0f}s queued - it stays queued and will still run")
+                    raise BrowserQueueTimeout(
+                        f"{label} is still queued after {q_budget:.0f}s - "
+                        "it will still run; check whether it already "
+                        "happened before retrying (may already be sent)"
+                    )
+        if timeout is None:
+            return fut.result()
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError:
+            _log(f"browser queue: {label} is still running after {timeout:.0f}s "
+                 f"- it was not cancelled and may already be sent")
+            raise BrowserRunTimeout(
+                f"{label} is still running after {timeout:.0f}s - "
+                "it was not cancelled; check whether it already "
+                "happened before retrying (may already be sent)"
+            ) from None
+
+    def run_with_timeout(self, fn: Callable[[], Any],
+                         priority: int = PRIORITY_NORMAL,
+                         timeout: float | None = None,
+                         queue_timeout: float | None = None,
+                         label: str = "", dedupe_key: str = "") -> Any:
+        """Submit ``fn`` and wait with run-from-start timeout semantics."""
+        fut = self.submit(fn, priority, label=label, dedupe_key=dedupe_key)
+        return self.wait_result(fut, timeout=timeout, queue_timeout=queue_timeout)
 
     def shutdown(self, wait: bool = True) -> None:
         with self._cv:
@@ -779,13 +999,23 @@ class BrowserManager:
     # ------------------------------------------------------------------
     # Public API — callable from any thread.
     # ------------------------------------------------------------------
-    def yield_to_priority(self, below: int = PRIORITY_BACKGROUND) -> int:
-        """A long background task calls this at a SAFE point (between two
-        posts): queued higher-priority browser work (Inbox sends, replies,
-        owner clicks) runs right now, then the task resumes where it
-        stopped. Returns how many tasks ran. No-op off the browser thread."""
+    def yield_to_priority(self, below: int = PRIORITY_BACKGROUND,
+                          max_tasks: int = 3) -> int:
+        """A long task calls this at a SAFE point (between two posts,
+        between two monitor checks): queued higher-priority browser
+        work runs right now, then the task resumes where it stopped.
+        Returns how many tasks ran. No-op off the browser thread.
+
+        ``below`` is the yielding task's own priority: background work
+        yields to first sends, chat and aged work; a chat batch yields
+        to first-message sends (PRIORITY_FIRST_SEND) so a send never
+        waits for a whole monitor batch. The inline batch is chunked
+        (``max_tasks``) so one yield cannot turn into an unbounded
+        second job — the highest-priority task always runs first, so
+        chunking never delays a first send behind lesser work.
+        """
         try:
-            return self._executor.run_pending(below)
+            return self._executor.run_pending(below, max_tasks=max_tasks)
         except Exception as exc:  # noqa: BLE001 - never break the scrape
             _log(f"yield failed: {exc}")
             return 0
@@ -798,7 +1028,9 @@ class BrowserManager:
                       tab: str = TAB_WORK,
                       priority: int = PRIORITY_NORMAL,
                       bypass_pause: bool = False,
-                      timeout: float | None = None) -> Any:
+                      timeout: float | None = None,
+                      queue_timeout: float | None = None,
+                      label: str = "", dedupe_key: str = "") -> Any:
         """Run ``fn(page)`` on the browser thread and return fn's result.
 
         ``fn`` receives the account's live Page for the ``tab`` slot
@@ -812,6 +1044,18 @@ class BrowserManager:
         see the module docstring). Tabs opened during the job that are
         not slot tabs are closed when the job finishes, and tabs from
         before the job are closed when it starts.
+
+        ``timeout`` is the RUN budget, charged from when the task
+        starts on the browser thread — queue-wait is logged, never
+        charged against it. ``queue_timeout`` (default: ``timeout``)
+        bounds how long the caller waits for the task to start. If
+        either budget expires the caller gets BrowserQueueTimeout /
+        BrowserRunTimeout and the task is NOT cancelled: it still
+        runs exactly once, and the caller must reconcile (checkSent)
+        before retrying. ``label`` names the task in queue logs;
+        ``dedupe_key`` makes a re-submit of the same logical job
+        (e.g. ``first-send:<threadId>``) return the in-flight future
+        instead of queueing a second execution.
         """
         if self._closed:
             raise RuntimeError("BrowserManager is shut down")
@@ -844,28 +1088,28 @@ class BrowserManager:
             # Called from a task already on the browser thread: run it now
             # (waiting on our own queue would deadlock).
             return _run()
-        future = self._executor.submit(_run, priority)
-        if timeout is None:
-            return future.result()
-        try:
-            return future.result(timeout=timeout)
-        except TimeoutError:
-            future.cancel()  # never execute a timed-out task later
-            raise TimeoutError(
-                "Messenger navigation timed out - page did not load"
-            ) from None
+        future = self._executor.submit(
+            _run, priority,
+            label=label or f"{tab} work for {account_name}",
+            dedupe_key=dedupe_key)
+        return self._executor.wait_result(
+            future, timeout=timeout, queue_timeout=queue_timeout)
 
     def run_on_watch_page(self, account_name: str,
                           fn: Callable[[Any], Any],
                           priority: int = PRIORITY_NORMAL,
-                          timeout: float | None = None) -> Any:
+                          timeout: float | None = None,
+                          queue_timeout: float | None = None,
+                          label: str = "", dedupe_key: str = "") -> Any:
         """Run ``fn(page)`` on the account's Messenger tab. The
         watcher's tab IS the Messenger slot — the watcher and a
         Messenger send share it, serialised on the same single
         browser thread, so neither can steal the other's tab."""
         return self.run_with_page(
             account_name, False, fn, tab=TAB_MESSENGER,
-            priority=priority, timeout=timeout)
+            priority=priority, timeout=timeout,
+            queue_timeout=queue_timeout, label=label,
+            dedupe_key=dedupe_key)
 
     def open_for_signin(self, account_name: str, login_url: str) -> None:
         """Open a VISIBLE window for the account and go to the login URL.
@@ -986,19 +1230,25 @@ def run_with_page(account_name: str, headed: bool,
                   fn: Callable[[Any], Any], fresh: bool = False,
                   tab: str = TAB_WORK,
                   priority: int = PRIORITY_NORMAL,
-                  timeout: float | None = None) -> Any:
+                  timeout: float | None = None,
+                  queue_timeout: float | None = None,
+                  label: str = "", dedupe_key: str = "") -> Any:
     """Run ``fn(page)`` on the browser thread; see BrowserManager."""
     return BROWSER.run_with_page(
         account_name, headed, fn, fresh=fresh, tab=tab,
-        priority=priority, timeout=timeout)
+        priority=priority, timeout=timeout, queue_timeout=queue_timeout,
+        label=label, dedupe_key=dedupe_key)
 
 
 def run_on_watch_page(account_name: str, fn: Callable[[Any], Any],
                       priority: int = PRIORITY_NORMAL,
-                      timeout: float | None = None) -> Any:
+                      timeout: float | None = None,
+                      queue_timeout: float | None = None,
+                      label: str = "", dedupe_key: str = "") -> Any:
     """Run ``fn(page)`` on the account's dedicated Messenger watch tab."""
     return BROWSER.run_on_watch_page(
-        account_name, fn, priority=priority, timeout=timeout)
+        account_name, fn, priority=priority, timeout=timeout,
+        queue_timeout=queue_timeout, label=label, dedupe_key=dedupe_key)
 
 
 def open_for_signin(account_name: str, login_url: str) -> None:

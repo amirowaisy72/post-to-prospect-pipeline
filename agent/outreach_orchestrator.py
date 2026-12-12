@@ -135,6 +135,7 @@ def register_client(item: dict) -> dict:
                     "profile_url": profile_url,
                     "profile_name": profile_name,
                     "source_text": source_text,
+                    "source_type": str(item.get("sourceType") or item.get("source_type") or ""),
                     "comment_url": str(item.get("commentUrl") or item.get("comment_url") or ""),
                     "post_url": str(item.get("postUrl") or item.get("post_url") or ""),
                     "topic": str(item.get("topic") or ""),
@@ -149,7 +150,9 @@ def register_client(item: dict) -> dict:
                         existing[key] = value
                 joined = item.get("groupJoined", item.get(
                     "group_joined", item.get("sourceJoined", item.get("source_joined"))))
-                if joined is not None and existing.get("group_joined") is None:
+                if joined is not None:
+                    # Newest truth wins: a stale group_joined=False
+                    # kept the route at "wait" forever after joining.
                     existing["group_joined"] = joined
                 pending = item.get("pendingPayload") or item.get("pending_payload")
                 if isinstance(pending, dict) and pending:
