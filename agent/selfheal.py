@@ -32,9 +32,14 @@ _HUMAN_MARKERS = (
     "logged out",
     "log in",
     "checkpoint",
+    "confirm you're human",
+    "confirm you are human",
     "captcha",
     "security check",
     "blocked the agent",
+    "blocked",
+    "verify your identity",
+    "suspicious activity",
 )
 _RATE_MARKERS = (
     "message request limit",
@@ -79,7 +84,7 @@ def human_kind(detail: str) -> str:
     low = (detail or "").lower()
     if "pin" in low:
         return "pin"
-    if "captcha" in low or "checkpoint" in low or "security" in low or "blocked" in low:
+    if "captcha" in low or "checkpoint" in low or "confirm you" in low or "security" in low or "blocked" in low:
         return "checkpoint"
     return "login"
 

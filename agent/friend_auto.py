@@ -19,9 +19,9 @@ import friend_request
 import shots
 
 ACCEPT_CAP = 20  # per account and day
-ACCEPT_PER_PASS = 5
+ACCEPT_PER_PASS = 2
 ACCEPT_EVERY_SECONDS = 30 * 60
-SEND_GAP = (6 * 60, 12 * 60)
+SEND_GAP = (10 * 60, 20 * 60)
 FAILS_BEFORE_PAUSE = 3  # kept for reference: a failed press no longer
 # pauses the whole friend loop (per-client backoff only — see send_one).
 REQUESTS_URL = f"{chat_open.BASE}/friends/requests"
@@ -46,6 +46,7 @@ def paused(now=None, account_id: str = "") -> bool:
     keys = ["friendAuto.pauseUntil"]
     if account_id:
         keys.append(f"friendAuto.pauseUntil:{account_id}")
+        keys.append(f"accountPauseUntil:{account_id}")
     for key in keys:
         until = db.get_setting(key, "")
         try:
@@ -650,7 +651,7 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
             note(f"friend request of {item.get('name') or ''} could not be pressed "
                  f"(proof {before} / {after}) - will try again")
             continue
-        page.wait_for_timeout(random.randint(2000, 4000))
+        page.wait_for_timeout(random.randint(20000, 45000))
         verified = _verify_accepted(page, item)
         if not verified:
             # The click may not have landed (overlay): re-scan to
@@ -658,7 +659,7 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
             retry_items = _collect_requests(page, attempted - {key})
             again = next((x for x in retry_items if _person_key(x) == key), None)
             if again is not None and _click_accept(page, again):
-                page.wait_for_timeout(random.randint(2000, 4000))
+                page.wait_for_timeout(random.randint(20000, 45000))
                 verified = _verify_accepted(page, item)
         if not verified:
             after = shots.save_for(page, owner, "friend-accept-failed")

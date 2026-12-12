@@ -5,7 +5,7 @@ Rules (hard, in code): 1-2 short lines that give a small real answer, then
 invite them to message me in Inbox. No links, no money talk, never the same
 wording twice, the Round-1 safety rules apply. Written by the LOCAL model.
 Review mode (default ON): the AI drafts, the owner approves with one click.
-One browser action at a time, human delays (30-90 s), daily cap.
+One browser action at a time, human delays (2-5 min), daily cap.
 
 Registered hunted clients (outreach_orchestrator) are gated here too: no
 comment is queued or posted before their friend request, when the AI chose
@@ -25,14 +25,15 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
+import chat_noise
 import db
 import local_llm
 import safety
 import selfheal
 import shots
 
-DEFAULT_COMMENT_CAP = 15
-COMMENT_DELAY = (30, 90)
+DEFAULT_COMMENT_CAP = 8
+COMMENT_DELAY = (120, 300)
 FOLLOWUP_AFTER_HOURS = 24
 NO_RESPONSE_AFTER_HOURS = 96
 MONITOR_BATCH = 5
@@ -723,6 +724,12 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             _note_hold(a, gate, note)
             continue
         acct = a.get("account_id") or ""
+        try:
+            import outreach_orchestrator as _oo
+            if _oo.account_paused(acct):
+                continue  # checkpointed account left alone; fallback moves client
+        except Exception:
+            pass
         if comments_today(acct) >= comment_cap():
             db.add_chat_event(a["thread_id"], "limit", f"Daily comment cap reached ({comment_cap()}) - will continue tomorrow")
             break
@@ -1152,6 +1159,6 @@ def find_their_message(rows: list, name: str, our_comment: str) -> dict | None:
         last = (r.get("last_text") or "").strip()
         if not r.get("thread_url") or not rn:
             continue
-        if (nm == rn or nm in rn or rn in nm) and last and not last.lower().startswith("you:"):
+        if (nm == rn or nm in rn or rn in nm) and last and not last.lower().startswith("you:") and not chat_noise.is_ui_noise(last):
             return r
     return None

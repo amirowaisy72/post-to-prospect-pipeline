@@ -1427,7 +1427,7 @@ class FacebookWorker:
         low = body.lower()
         if "/checkpoint" in url or "checkpoint" in url:
             return "checkpoint"
-        if "verify your identity" in low or "checkpoint" in low:
+        if "verify your identity" in low or "checkpoint" in low or "confirm you're human" in low or "confirm you are human" in low:
             return "checkpoint"
         try:
             if page.locator('input[type="password"]').count() > 0:

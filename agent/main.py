@@ -1236,6 +1236,11 @@ def _start_queue_loop():
         if chat.thread_forgotten(thread_id) or chat.cancelled(thread_id):
             continue
         account_id = payload.get("accountId") or ""
+        if outreach_orchestrator.account_paused(account_id):
+            chat.set_send_stage(message_id, "queued",
+                                "account paused (Facebook checkpoint) - another account will try")
+            chat.schedule_retry(dict(payload, checkSent=True), 600)
+            continue
         cap = int(payload.get("dailyCap") or 0) or 45
         if chat.count_sent_today(account_id) >= cap:
             # Defer, never fail: the send goes tomorrow by itself.
@@ -1313,6 +1318,9 @@ def _start_queue_loop():
         detail = row.get("last_error") or ""
         step = selfheal.next_step(detail, int(payload.get("attempt") or 0) + 1)
         if step["action"] == "human":
+            if "checkpoint" in detail.lower() or "confirm you" in detail.lower():
+                outreach_orchestrator.pause_account(
+                    account_id, f"checkpoint: {detail[:120]}")
             # help_requests holds this very send; it resumes when the human
             # has fixed it (detected automatically by _help_watcher_loop).
             db.set_chat_thread(thread_id, status="starting", last_error="")
@@ -2835,9 +2843,7 @@ def _reconcile_outreach_contacts() -> dict:
         # comment is not the end of outreach once they are friends.
         if strategy == "comment" and _serves_account(rec.get("account_id") or ""):
             friend = outreach_orchestrator.merged_friend_status(rec)
-            action = db.get_comment_action(tid)
-            replied = bool(action and action.get("state") in (
-                "replied", "they-messaged"))
+            replied = outreach_orchestrator._really_replied(tid)
             sent_msg = any(m.get("role") == "agent"
                            and m.get("delivery") == "sent"
                            for m in db.list_chat_messages(tid))
@@ -2916,7 +2922,7 @@ def _cross_account_fallback_once() -> int:
     tight loop."""
     if _agents.is_sidecar():
         return 0
-    available = _available_account_ids()
+    available = _available_account_ids()  # paused source must stay listed; candidate pause checked below
     if len(available) < 2:
         return 0
     import comment_flow
@@ -2929,7 +2935,7 @@ def _cross_account_fallback_once() -> int:
             continue
         if rec.get("stage") in outreach_orchestrator.TERMINAL_STAGES:
             continue
-        if rec.get("contact_state") == "sent":
+        if rec.get("contact_state") == "sent" and rec.get("strategy") == "messenger":
             continue
         account_id = rec.get("account_id") or ""
         if account_id not in available:
@@ -2968,6 +2974,12 @@ def _cross_account_fallback_once() -> int:
                         reason = "friend requests paused for this account (account error)"
                 except Exception:  # noqa: BLE001
                     pass
+        # 4b. Checkpoint-paused account: its clients move now, the
+        # checkpointed profile is left alone until the owner checks.
+        if not reason and outreach_orchestrator.account_paused(account_id) \
+                and rec.get("contact_state") != "sent":
+            reason = (f"checkpoint - account paused "
+                      f"({outreach_orchestrator.account_pause_reason(account_id)})")
         # 5. Daily caps plan() is waiting on (Messenger/comment).
         if not reason and rec.get("contact_state") not in ("started", "sent"):
             step = outreach_orchestrator.plan(tid)
@@ -4571,10 +4583,10 @@ def _hold_code(row: dict, action: dict | None, rec: dict | None = None) -> str:
             except Exception:  # noqa: BLE001 - badge never breaks the poll
                 pass
             return "queued"
-        if rec.get("last_contact_error"):
+        if rec.get("last_contact_error") and rec.get("contact_state") != "sent":
             return "queued"
-        if rec.get("contact_state") in ("started", "sent"):
-            return "queued"
+        if rec.get("contact_state") == "started":
+            return "queued"  # sent/delivered is not held (Jenix badge)
     return ""
 
 
