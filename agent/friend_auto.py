@@ -3,8 +3,7 @@ via outreach_orchestrator), then each contacted client; accept theirs.
 
 Safety: one request at a time with minutes in between, the same daily cap as the
 manual button, each person is tried only once by itself, a security check or
-block pauses everything for a day, and only people who are in our chats are
-ever accepted.
+block pauses everything for a day, and incoming requests are accepted up to the caps.
 """
 
 from __future__ import annotations
@@ -133,6 +132,16 @@ def _person_handled_elsewhere(row: dict) -> bool:
     for other in db.list_chat_threads():
         if other["id"] == row["id"] or person_id(other.get("profile_url") or "") != pid:
             continue
+        # Duplicate Continue takeover: the old owner is now the
+        # duplicate OF this thread — its friend history must not
+        # block the takeover account forever (Rashid Owaisy).
+        try:
+            import outreach_orchestrator as oo
+            rec = oo.status(other["id"]) or {}
+            if rec.get("stage") == "duplicate" and rec.get("duplicate_of") == row["id"]:
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         if friend_request.status_of(other["id"]) or db.get_setting(f"friendAuto.tried:{other['id']}", ""):
             return True
     return False
@@ -349,11 +358,25 @@ def _count_key(account_id: str) -> str:
 
 
 def accept_pass(worker, page, account_id: str, note=None) -> int:
+    """Accept incoming friend requests on the Requests page.
+
+    Owner instruction (12 Dec live fault): requests sitting on
+    facebook.com/friends/requests were never Confirm-ed. The old
+    pass only accepted people already contacted (first_sent_at /
+    posted comment) and returned before even opening the page when
+    none matched, so hunted/Inbox clients and every other incoming
+    request waited forever. Now every visible Confirm is accepted
+    (same per-pass/daily caps, same Work tab supplied by caller);
+    a request from a known chat also records friends + proof.
+    A click is only counted when the Confirm button is gone after
+    it — Facebook keeping the button is a failure, not an accept.
+    """
     note = note or (lambda m: None)
     ctx = {"note": note, "should_stop": lambda: False}
-    chats = [r for r in _contacted() if (r.get("account_id") or "") == account_id]
+    chats = [r for r in db.list_chat_threads()
+             if (r.get("account_id") or "") == account_id and r.get("profile_url")]
     done = int(db.get_setting(_count_key(account_id), "0") or 0)
-    if not chats or done >= ACCEPT_CAP:
+    if done >= ACCEPT_CAP:
         return 0
     if not worker._goto(page, REQUESTS_URL, ctx, "friend_requests"):
         return 0
@@ -361,37 +384,50 @@ def accept_pass(worker, page, account_id: str, note=None) -> int:
         pause(24)
         return 0
     page.wait_for_timeout(4000)
+    items = page.evaluate(_REQUESTS_JS) or []
     accepted = 0
-    for item in page.evaluate(_REQUESTS_JS) or []:
+    for item in items:
         if accepted >= ACCEPT_PER_PASS or done + accepted >= ACCEPT_CAP:
             break
         chat = find_chat(chats, item.get("href") or "", item.get("name") or "")
-        if not chat:
-            continue
         try:
             page.locator(f'[data-lh-accept="{int(item["i"])}"]').first.click(timeout=5000)
         except Exception:
             friend_request._snap(page, "friend-accept-failed", ctx)
             continue
         page.wait_for_timeout(random.randint(3000, 6000))
+        # Verify: the marked Confirm must be gone/changed.
+        try:
+            still = page.evaluate(
+                "(i) => { const b = document.querySelector('[data-lh-accept=\"' + i + '\"]');"
+                " return !!b && (b.innerText || '').trim() === 'Confirm'; }",
+                int(item["i"]))
+        except Exception:
+            still = None
+        if still is True:
+            friend_request._snap(page, "friend-accept-failed", ctx)
+            note(f"friend request of {item.get('name') or ''} was not confirmed by Facebook - will try again")
+            continue
         accepted += 1
-        db.set_setting(f"friend:{chat['id']}", "friends")
-        try:
-            import outreach_orchestrator
+        if chat:
+            db.set_setting(f"friend:{chat['id']}", "friends")
+            try:
+                import outreach_orchestrator
 
-            outreach_orchestrator.record_friend_result(chat["id"], "friends", "Their friend request was accepted.", account_id)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            shot = shots.save(page, chat["id"], "friend-accepted")
-        except Exception:  # noqa: BLE001
-            shot = ""
-        db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.", shot=shot)
-        note(f"accepted the friend request of {chat.get('profile_name') or ''}")
+                outreach_orchestrator.record_friend_result(chat["id"], "friends", "Their friend request was accepted.", account_id)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                shot = shots.save(page, chat["id"], "friend-accepted")
+            except Exception:  # noqa: BLE001
+                shot = ""
+            db.add_chat_event(chat["id"], "friend", "Their friend request was accepted.", shot=shot)
+        note(f"accepted the friend request of {(chat or {}).get('profile_name') or item.get('name') or ''}")
+    if items:
+        note(f"friend requests: {len(items)} seen, {accepted} accepted")
     if accepted:
         db.set_setting(_count_key(account_id), str(done + accepted))
     return accepted
-
 
 def accounts(served: set[str] | None = None) -> list[str]:
     accts = {r.get("account_id") or "" for r in [*_contacted(), *_inbox_clients()]}
@@ -446,10 +482,17 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                     run_on_account(row.get("account_id") or "",
                                    lambda page, row=row: send_one(FacebookWorker(), page, row, note))
                     next_send = time.monotonic() + random.uniform(*SEND_GAP)
-                if enabled("accept") and time.monotonic() >= next_accept and accounts(served=own):
+                if enabled("accept") and time.monotonic() >= next_accept:
                     next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS
-                    for acct in accounts(served=own):
-                        run_on_account(acct, lambda page, acct=acct: accept_pass(FacebookWorker(), page, acct, note))
+                    # Every served account gets an accept pass even
+                    # with no chats yet (incoming requests exist
+                    # before any client does); single-agent = "".
+                    accept_accts = sorted(own) if own else (accounts(served=own) or [""])
+                    for acct in accept_accts:
+                        try:
+                            run_on_account(acct, lambda page, acct=acct: accept_pass(FacebookWorker(), page, acct, note))
+                        except Exception as exc:  # noqa: BLE001 - one account must not starve the rest
+                            note(f"friend accept failed for {acct}: {exc}")
         except Exception as exc:  # noqa: BLE001
             note(f"automatic friend requests failed: {exc}")
         wait(30)

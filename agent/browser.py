@@ -850,6 +850,7 @@ class BrowserManager:
         try:
             return future.result(timeout=timeout)
         except TimeoutError:
+            future.cancel()  # never execute a timed-out task later
             raise TimeoutError(
                 "Messenger navigation timed out - page did not load"
             ) from None

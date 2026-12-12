@@ -147,6 +147,20 @@ def check(db, payload: dict) -> str:
     origin = payload.get("origin") or ""
     if origin == "hand":
         return ""
+    # Legacy stuck send (Nhlaka, Sending since 01:25): this exact
+    # text is already saved as this person's unsent first message
+    # from an earlier version whose origin/prompt-version record is
+    # gone or stale. Re-queueing it must send it (checkSent guards
+    # duplicates), not hold it in Needs-your-review forever. The
+    # template/audit/contact/language checks above still apply.
+    for thread in db.list_chat_threads():
+        if person(thread.get("profile_url") or "", thread.get("profile_name") or "") != key:
+            continue
+        for m in db.list_chat_messages(thread["id"]):
+            if (m.get("role") == "agent"
+                    and m.get("delivery") in ("pending-messenger", "failed")
+                    and norm(m.get("text")) == norm(text)):
+                return ""
     if origin != "ai":
         if not origin and not REQUIRE_ORIGIN:
             return ""
