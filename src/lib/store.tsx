@@ -260,7 +260,7 @@ export interface LiveInfo {
   problemText: string;
   assist: boolean;
   unverified: boolean;
-  events: { id: string; kind: string; text: string; createdAt: string; shot?: string; resolved?: boolean }[];
+  events: { id: string; kind: string; text: string; createdAt: string; shot?: string; url?: string; resolved?: boolean }[];
   comment: LiveChatThread["comment"] | null;
   holdCode?: string;
   holdReason?: string;

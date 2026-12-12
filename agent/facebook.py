@@ -3589,7 +3589,7 @@ class FacebookWorker:
     # Mark the text boxes already on the page, so the one "Reply" opens can be told apart.
     _MARK_OLD_BOXES_JS = r"""() => {
       for (const b of document.querySelectorAll('[data-lh-old],[data-lh-box]')) { b.removeAttribute('data-lh-old'); b.removeAttribute('data-lh-box'); }
-      for (const b of document.querySelectorAll('[contenteditable="true"]')) b.setAttribute('data-lh-old', '1');
+      for (const b of document.querySelectorAll('[contenteditable="true"], [contenteditable=""], [role="textbox"], textarea')) b.setAttribute('data-lh-old', '1');
     }"""
 
     # Reply-box fallback when PICK_BOX_JS finds no reply/blank-labelled
@@ -3600,7 +3600,7 @@ class FacebookWorker:
       const visible = (e) => { const r = e.getBoundingClientRect(); return r.width > 40 && r.height > 8 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
       const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('aria-placeholder') || '')).toLowerCase().trim();
       const composer = /what'?s on your mind|create (a )?post|write something|share (an? )?(update|photo|post)|add a caption/;
-      const boxes = Array.from(document.querySelectorAll('[contenteditable="true"]'))
+      const boxes = Array.from(document.querySelectorAll('[contenteditable="true"], [contenteditable=""], [role="textbox"], textarea'))
         .filter(e => visible(e) && !composer.test(label(e)) && !/^(message|search)\b/.test(label(e)));
       const art = document.querySelector('[data-lh-art="1"]');
       const under = (e) => { if (!art) return 1e9; const d = e.getBoundingClientRect().top - art.getBoundingClientRect().bottom; return d > -80 && d < 320 ? Math.abs(d) : 1e9; };
@@ -3619,7 +3619,7 @@ class FacebookWorker:
     # Facebook may swap the box for a new editor when it is clicked: follow the cursor.
     _FOLLOW_CURSOR_JS = r"""() => {
       const a = document.activeElement;
-      if (!a || !a.isContentEditable || /^message\b/i.test(a.getAttribute('aria-label') || '')) return !!document.querySelector('[data-lh-box="1"]');
+      if (!a || !(a.isContentEditable || a.getAttribute('role') === 'textbox' || a.tagName === 'TEXTAREA') || /^message\b/i.test(a.getAttribute('aria-label') || '')) return !!document.querySelector('[data-lh-box="1"]');
       for (const b of document.querySelectorAll('[data-lh-box]')) b.removeAttribute('data-lh-box');
       a.setAttribute('data-lh-box', '1');
       return true;
@@ -3718,25 +3718,48 @@ class FacebookWorker:
         return self._pick_box(page, "reply", ctx)
 
     def _open_post_box(self, page, ctx):
-        """The box for a comment on the post itself; presses "Comment" if none is open."""
+        """The box for a comment on the post itself; opens the
+        collapsed comment area if no editor is in the DOM yet.
+
+        Rk Smart Investor: the post rendered in the feed with only a
+        comment-count icon ("Comment, 1 comment") and no editor, so
+        the exact-"Comment" click never fired and every retry said
+        "comment box not found". Now: pick -> click the comment
+        action / "Comment as <name>" placeholder (comment_links.
+        OPEN_COMMENT_BOX_JS) -> pick again -> scroll/load-more ->
+        open again -> pick. The placeholder click can also be what
+        turns a role="textbox" shell into the real editor."""
+        import comment_links
+
         self._open_reel_comments(page)
         page.evaluate(self._MARK_OLD_BOXES_JS)
         box = self._pick_box(page, "post", ctx, tries=8)
         if box is not None:
             return box
-        self._click_first_visible(page, (
-            'div[role="button"][aria-label="Leave a comment"]',
-            'div[role="button"][aria-label="Comment"]',
-            'div[role="button"]:text-is("Comment")',
-        ))
-        box = self._pick_box(page, "post", ctx, tries=8)
-        if box is not None:
-            return box
-        try:
-            page.evaluate(self._LOAD_MORE_COMMENTS_JS)
-        except Exception:
-            pass
-        return self._pick_box(page, "post", ctx, tries=8)
+        for attempt in range(3):
+            opened = False
+            try:
+                opened = comment_links.open_comment_box(page)
+            except Exception:
+                opened = False
+            if not opened:
+                self._click_first_visible(page, (
+                    'div[role="button"][aria-label="Leave a comment"]',
+                    'div[role="button"][aria-label="Comment"]',
+                    'div[role="button"][aria-label^="Comment,"]',
+                    'div[role="button"]:text-is("Comment")',
+                ))
+            page.wait_for_timeout(1200)
+            box = self._pick_box(page, "post", ctx, tries=8)
+            if box is not None:
+                return box
+            if attempt == 1:
+                try:
+                    page.evaluate(self._LOAD_MORE_COMMENTS_JS)
+                except Exception:
+                    pass
+                page.wait_for_timeout(800)
+        return None
 
     def _why_no_box(self, page) -> str:
         try:
@@ -3763,6 +3786,26 @@ class FacebookWorker:
                 pass
         page.wait_for_timeout(700)
         page.evaluate(self._FOLLOW_CURSOR_JS)
+        try:
+            editable = page.evaluate(
+                "() => { const b = document.querySelector('[data-lh-box=\"1\"]');"
+                " return !!b && (b.isContentEditable || b.tagName === 'TEXTAREA'); }")
+        except Exception:
+            editable = True
+        if not editable:
+            # The picked box was the collapsed "Comment as <name>"
+            # shell; clicking it swaps in the real editor - pick that.
+            import comment_links
+
+            for mode in ("post", "reply"):
+                try:
+                    if page.evaluate(comment_links.PICK_BOX_JS, mode):
+                        page.locator('[data-lh-box="1"]').first.click(timeout=3000)
+                        page.wait_for_timeout(500)
+                        page.evaluate(self._FOLLOW_CURSOR_JS)
+                        break
+                except Exception:
+                    continue
 
     def _ours_pending(self, page, text: str, ctx, name: str = "") -> bool:
         """True when OUR comment's article (or an adjacent sibling)

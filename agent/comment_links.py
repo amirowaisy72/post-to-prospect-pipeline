@@ -372,28 +372,72 @@ READ_OURS_JS = r"""(arg) => {
 }"""
 
 # Pick the typing box, excluding the post composer. Marks data-lh-box.
+# Rk Smart Investor (12 Dec): the post sat in the feed with only a
+# comment-count icon visible - no editor in the DOM at all - and
+# Facebook also renders the collapsed editor as role="textbox" /
+# a "Comment as <name>" placeholder that only becomes contenteditable
+# after a click. The old picker saw contenteditable only, so it
+# reported "comment box not found" 11 times on a commentable post.
 PICK_BOX_JS = r"""(mode) => {
   const visible = (e) => { const r = e.getBoundingClientRect();
     return r.width > 40 && r.height > 8 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true}))
       && !e.closest('[aria-hidden="true"]'); };
   const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' +
-    (e.getAttribute('aria-placeholder') || e.getAttribute('placeholder') || '')).toLowerCase().trim();
+    (e.getAttribute('aria-placeholder') || e.getAttribute('placeholder') || '') + ' ' +
+    (e.getAttribute('data-placeholder') || '') + ' ' +
+    ((e.innerText || '').trim().length <= 60 ? (e.innerText || '') : '')).toLowerCase().trim();
   const composer = /what'?s on your mind|create (a )?post|write something|share (an? )?(update|photo|post)|add a caption/;
-  const boxes = Array.from(document.querySelectorAll('[contenteditable="true"]'))
+  const boxes = Array.from(document.querySelectorAll(
+      '[contenteditable="true"], [contenteditable=""], [role="textbox"], textarea'))
     .filter(e => visible(e) && !composer.test(label(e)) && !/^(message|search)\b/.test(label(e)));
+  const inDialog = (e) => !!e.closest('[role="dialog"]');
+  const prefer = (list) => list.filter(inDialog).pop() || list.pop() || null;
   let hit = null;
   if (mode === 'reply') {
-    hit = boxes.filter(e => /^reply/.test(label(e))).pop()
-       || boxes.filter(e => !e.hasAttribute('data-lh-old') && !label(e)).pop() || null;
+    hit = prefer(boxes.filter(e => /^reply/.test(label(e))))
+       || prefer(boxes.filter(e => !e.hasAttribute('data-lh-old') && !label(e)))
+       || prefer(boxes.filter(e => !label(e))) || null;
   } else {
-    hit = boxes.filter(e => /\b(comment|answer)\b/.test(label(e)) && !/^reply/.test(label(e))).pop()
-       || boxes.filter(e => !label(e)).pop() || null;
+    hit = prefer(boxes.filter(e => /\b(comment|answer)\b/.test(label(e)) && !/^reply/.test(label(e))))
+       || prefer(boxes.filter(e => !label(e)))
+       || prefer(boxes.filter(e => !/^reply/.test(label(e)))) || null;
   }
   if (!hit) return false;
   for (const b of document.querySelectorAll('[data-lh-box]')) b.removeAttribute('data-lh-box');
   hit.setAttribute('data-lh-box', '1');
   return true;
 }"""
+
+# Open the collapsed comment area: the feed/post action bar's comment
+# button (aria-label "Comment, 1 comment" - the exact-"Comment"
+# selector never matched it), a "Leave a comment" button, or the
+# "Comment as <name>" / "Write a comment" placeholder itself.
+OPEN_COMMENT_BOX_JS = r"""() => {
+  const visible = (e) => { const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight
+      && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true}))
+      && !e.closest('[aria-hidden="true"]'); };
+  const rank = (e) => (e.closest('[role="dialog"]') ? 0 : e.closest('[role="main"]') ? 1 : 2);
+  const byRank = (list) => list.sort((a, b) => rank(a) - rank(b));
+  const btnRe = /^(leave a comment|add a comment|write a (public )?comment|comment)(,.*)?$/i;
+  const btns = byRank(Array.from(document.querySelectorAll(
+      '[role="button"][aria-label], button[aria-label], a[aria-label]'))
+    .filter(b => visible(b) && btnRe.test((b.getAttribute('aria-label') || '').trim())));
+  if (btns.length) { btns[0].click(); return true; }
+  const textBtns = byRank(Array.from(document.querySelectorAll('[role="button"], button'))
+    .filter(b => visible(b) && /^comment$/i.test((b.innerText || '').trim())));
+  if (textBtns.length) { textBtns[0].click(); return true; }
+  const phRe = /^(comment as\b.*|write a (public )?comment|add a comment)$/i;
+  const phs = byRank(Array.from(document.querySelectorAll('div, span, [role="textbox"]'))
+    .filter(e => visible(e) && e.childElementCount <= 2 && phRe.test((e.innerText || '').trim())));
+  if (phs.length) { phs[phs.length - 1].click(); return true; }
+  return false;
+}"""
+
+
+def open_comment_box(page) -> bool:
+    """Click the comment action/placeholder so the editor appears."""
+    return _eval(page, OPEN_COMMENT_BOX_JS) is True
 
 # Send-button fallback: Enter is swallowed by the mention autocomplete
 # (it picks the mention instead of sending). Click the box's own

@@ -107,7 +107,7 @@ def test_accepted_friend_gets_messenger_and_rationale_is_recorded(tmp_path):
     assert oo.choose_strategy("t1", generate=_ai("comment"))["strategy"] == "messenger"
 
 
-def test_pending_gets_comment_never_messenger_and_waits_without_target(tmp_path):
+def test_pending_gets_comment_first_and_limited_messenger_without_target(tmp_path):
     _db(tmp_path)
     _client()
     # friend step not done yet: no route at all
@@ -116,12 +116,13 @@ def test_pending_gets_comment_never_messenger_and_waits_without_target(tmp_path)
     got = oo.choose_strategy("t1", generate=_ai("messenger"))
     assert got["strategy"] == "comment" and got["source"] == "rule"
     assert "not accepted yet" in got["rationale"]
-    # pending with no comment/post target waits for acceptance
+    # pending with no comment/post target gets a limited first
+    # Messenger message (small daily quota), not an all-day hold
     _client(tid="t2", url="https://www.facebook.com/sara.k", commentUrl="", postUrl="")
     oo.record_friend_result("t2", "sent", "sent", "acc-a")
     got = oo.choose_strategy("t2", generate=_ai("messenger"))
-    assert got["waiting"] and got["strategy"] == ""
-    assert oo.plan("t2")["action"] == "wait"
+    assert got["strategy"] == "messenger" and "limited" in got["rationale"]
+    assert oo.plan("t2")["action"] == "messenger"
     # acceptance before contact switches the route to Messenger
     oo.record_friend_result("t2", "friends", "accepted", "acc-a")
     assert oo.choose_strategy("t2")["strategy"] == "messenger"
