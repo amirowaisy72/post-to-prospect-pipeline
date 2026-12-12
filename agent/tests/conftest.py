@@ -55,3 +55,11 @@ def _clean_global_agent_state():
     selfheal.clear_pause()
     assist.end()
     _stop_leftover_drafter()
+
+
+@pytest.fixture(autouse=True)
+def _no_bitbrowser_pacing(monkeypatch):
+    """Tests do not wait the real 6 s between two BitBrowser calls (the pacing has its own test)."""
+    import browser
+
+    monkeypatch.setattr(browser, "_BB_MIN_OPEN_GAP", 0.0)

@@ -138,6 +138,23 @@ class BrowserRunTimeout(TimeoutError):
 # comments; Messenger = sends, the watcher, session checks; Work =
 # extra work: sourcing / checking / scraping / hunting / friend
 # requests. Nothing else stays open.
+IDLE_TICK_SECONDS = 20.0   # idle browser thread runs the tab janitor this often
+# Tab-flood breaker: more than this many tab creations for one account
+# inside the window means something is looping; tabs stop being made.
+TAB_OPEN_LIMIT = 12
+TAB_OPEN_WINDOW = 600.0
+
+# BitBrowser open protection (live fault, 12 Dec 2026): after the browser
+# died, every caller (watcher, comment monitor, friend requests, stable
+# mode) asked BitBrowser to open the profile again at once - 385 calls in
+# one run, each answered "Profile launch failed, please try to reduce the
+# interface request frequency". Now: at least _BB_MIN_OPEN_GAP seconds
+# between two Local API open/close calls, and after a refusal NO call is
+# made until a growing cooldown has passed.
+_BB_MIN_OPEN_GAP = 6.0
+_BB_COOLDOWN_START = 30.0
+_BB_COOLDOWN_MAX = 300.0
+
 TAB_HOME = "home"
 TAB_MESSENGER = "messenger"
 TAB_WORK = "work"
@@ -355,6 +372,9 @@ class PriorityExecutor:
         self._aging_step = int(aging_step)
         self._aging_floor = int(aging_floor)
         self._by_dedupe_key: dict[str, _TaskFuture] = {}
+        # Called on the worker thread whenever the queue has been empty
+        # for IDLE_TICK_SECONDS (the tab janitor lives here).
+        self.idle_hook: Callable[[], None] | None = None
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
@@ -452,12 +472,23 @@ class PriorityExecutor:
 
     def _loop(self) -> None:
         while True:
+            entry = None
             with self._cv:
                 while not self._queue and not self._closed:
-                    self._cv.wait()
+                    if not self._cv.wait(timeout=IDLE_TICK_SECONDS):
+                        break  # idle tick: run the janitor below
                 if not self._queue and self._closed:
                     return
-                entry = self._pop_best_locked()
+                if self._queue:
+                    entry = self._pop_best_locked()
+            if entry is None:
+                hook = self.idle_hook
+                if hook is not None:
+                    try:
+                        hook()
+                    except Exception:  # noqa: BLE001 - never kill the loop
+                        pass
+                continue
             priority, _seq, fn, fut = entry
             self._execute(priority, fn, fut)
 
@@ -570,6 +601,9 @@ class BrowserManager:
 
     def __init__(self, bitbrowser_client: Any = None) -> None:
         self._executor = PriorityExecutor("leadhunter-browser")
+        self._executor.idle_hook = self._janitor_tick
+        self._bb_blocked: dict[str, dict] = {}
+        self._bb_last_call = 0.0
         self._lock = threading.Lock()
         # Browser-thread-only state (never touched outside the executor):
         #   account_name -> {"context", "page", "headed", "alive",
@@ -639,6 +673,74 @@ class BrowserManager:
             return True
 
     @staticmethod
+    def _open_tab(session: dict, context: Any) -> Any:
+        """The ONLY place a tab is created for a session. Marks the
+        page as ours (so the guard never treats it as a stray) and
+        enforces the flood breaker: more than TAB_OPEN_LIMIT creations
+        inside TAB_OPEN_WINDOW seconds means something is looping, and
+        no further tab is made (the job fails plainly instead of
+        filling the window with blank tabs)."""
+        now = time.monotonic()
+        opens = [t for t in (session.get("tab_opens") or [])
+                 if now - t < TAB_OPEN_WINDOW]
+        if len(opens) >= TAB_OPEN_LIMIT:
+            session["tab_opens"] = opens
+            raise RuntimeError(
+                "Too many browser tabs were opened in a short time - "
+                "the agent stopped opening tabs to protect the account. "
+                "Close the browser window and try again.")
+        opens.append(now)
+        session["tab_opens"] = opens
+        session["creating"] = True
+        try:
+            page = context.new_page()
+        finally:
+            session["creating"] = False
+        session.setdefault("own_ids", set()).add(id(page))
+        return page
+
+    @staticmethod
+    def _install_tab_guard(session: dict, context: Any) -> None:
+        """Listen for every page the browser opens that the agent did
+        not create itself (popup, target=_blank link, window.open,
+        restored tab). They are recorded in ``session['strays']`` and
+        closed by the janitor - after each job and on every idle tick."""
+        strays = session.setdefault("strays", [])
+
+        def _on_page(page: Any) -> None:
+            if session.get("creating"):
+                return
+            strays.append(page)
+
+        try:
+            context.on("page", _on_page)
+        except Exception:
+            pass
+
+    def _janitor_tick(self) -> None:
+        """Idle tick on the browser thread: every session is trimmed
+        back to its slot tabs. Skipped while the owner has the browser
+        (assist / sign-in pause) so his own tabs are never closed."""
+        try:
+            if PAUSE_CHECK():
+                return
+        except Exception:
+            pass
+        for session in list(self._sessions.values()):
+            try:
+                tabs = [p for p in (session.get("tabs") or {}).values()
+                        if p is not None]
+                if tabs:
+                    try:
+                        tabs[0].evaluate("0")  # pump events so pages is current
+                    except Exception:
+                        pass
+                self._trim_to_slots(session)
+                session["strays"] = []
+            except Exception:
+                continue
+
+    @staticmethod
     def _adopt_first_page_and_trim(session: dict, context: Any) -> None:
         """The context's first page becomes the Home tab; every other
         page it already holds is closed — restored tabs after a
@@ -649,8 +751,9 @@ class BrowserManager:
         pages = list(getattr(context, "pages", []) or [])
         if pages:
             session["tabs"][TAB_HOME] = pages[0]
+            session.setdefault("own_ids", set()).add(id(pages[0]))
         else:
-            session["tabs"][TAB_HOME] = context.new_page()
+            session["tabs"][TAB_HOME] = BrowserManager._open_tab(session, context)
         closed = 0
         for extra in pages[1:]:
             try:
@@ -660,7 +763,8 @@ class BrowserManager:
             except Exception:
                 pass
         for slot in (TAB_MESSENGER, TAB_WORK):
-            session["tabs"][slot] = context.new_page()
+            session["tabs"][slot] = BrowserManager._open_tab(session, context)
+        BrowserManager._install_tab_guard(session, context)
         if closed:
             _log(f"Closed {closed} extra tab(s) — one account keeps "
                  f"exactly {len(TAB_SLOTS)} tabs")
@@ -828,6 +932,35 @@ class BrowserManager:
                      f"only one profile stays open at a time")
                 self._close_session_locked(other)
 
+        blocked = self._bb_blocked.get(account_name)
+        if blocked and time.monotonic() < blocked["until"]:
+            wait = int(blocked["until"] - time.monotonic()) + 1
+            raise RuntimeError(
+                "BitBrowser refused to open this profile a moment ago "
+                f"({blocked['why']}). Not asking again for {wait} s so "
+                "BitBrowser and the account are not hammered; it will "
+                "retry by itself.")
+        try:
+            return self._open_bitbrowser_session(account_name, _bb)
+        except Exception as exc:  # noqa: BLE001 - cooldown, then re-raise
+            fails = (blocked or {}).get("fails", 0) + 1
+            delay = min(_BB_COOLDOWN_MAX,
+                        _BB_COOLDOWN_START * (2 ** (fails - 1)))
+            self._bb_blocked[account_name] = {
+                "until": time.monotonic() + delay, "fails": fails,
+                "why": str(exc)[:160]}
+            _log(f"BitBrowser open failed for {account_name} "
+                 f"({fails} in a row) - cooling down {int(delay)} s")
+            raise
+
+    def _bb_pace(self) -> None:
+        """Keep a minimum gap between two BitBrowser open/close calls."""
+        wait = _BB_MIN_OPEN_GAP - (time.monotonic() - self._bb_last_call)
+        if wait > 0:
+            time.sleep(wait)
+        self._bb_last_call = time.monotonic()
+
+    def _open_bitbrowser_session(self, account_name: str, _bb: Any) -> dict[str, Any]:
         profile_id = _bb.profile_id_for(account_name)
         if not profile_id:
             raise RuntimeError(
@@ -838,14 +971,17 @@ class BrowserManager:
             )
         client = self._bitbrowser_client or _bb.get_client()
         _log(f"BitBrowser: opening profile for {account_name}")
+        self._bb_pace()
         ws = client.open_profile(profile_id)
         if not ws:
             # BitBrowser returns an empty address when the profile is
             # already open: close it and open it once more.
             _log("BitBrowser gave no debugger address — closing the "
                  "profile and opening it again")
+            self._bb_pace()
             client.close_profile(profile_id)
             time.sleep(5)  # BitBrowser: wait at least 5 s before reopening
+            self._bb_pace()
             ws = client.open_profile(profile_id)
         if not ws:
             raise RuntimeError(
@@ -866,6 +1002,7 @@ class BrowserManager:
                 "The BitBrowser profile has no browser context to use."
             )
         context = contexts[0]
+        self._bb_blocked.pop(account_name, None)  # opened fine: no cooldown
         session = {"context": context, "headed": True,
                    "alive": True, "cookies_saved_at": 0.0,
                    "backend": "bitbrowser", "profile_id": profile_id,
@@ -929,8 +1066,15 @@ class BrowserManager:
         if page is not None and not self._page_is_gone(page):
             return self._bound_page_timeouts(page)
         context = session.get("context")
+        if page is not None:
+            try:  # never leave the replaced tab behind
+                page.close()
+            except Exception:
+                pass
         try:
-            page = context.new_page()
+            page = self._open_tab(session, context)
+        except RuntimeError:
+            raise
         except Exception as exc:
             if not _is_dead_connection_error(exc):
                 raise
@@ -943,7 +1087,7 @@ class BrowserManager:
             session = self._ensure_session(account_name, headed)
             page = session["tabs"].get(slot)
             if page is None or self._page_is_gone(page):
-                page = session["context"].new_page()
+                page = self._open_tab(session, session["context"])
         session["tabs"][slot] = page
         session["alive"] = True
         return self._bound_page_timeouts(page)
@@ -968,6 +1112,7 @@ class BrowserManager:
                 import bitbrowser as _bb
 
                 client = self._bitbrowser_client or _bb.get_client()
+                self._bb_pace()
                 if profile_id and not client.close_profile(profile_id):
                     _log(f"Could not close the BitBrowser profile for "
                          f"{account_name} (it may already be closed)")
