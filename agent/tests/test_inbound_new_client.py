@@ -97,6 +97,47 @@ def test_read_or_our_last_message_is_not_adopted():
     assert s.get("adopted", 0) == 0
 
 
+def test_read_but_recent_hello_is_adopted_live_shape():
+    # Live Rashid shape: partner opened Messenger to look, so the row
+    # is read and carries no unread marker - only "Hello · 1m".
+    _watch()
+    page = _page(
+        [(URL_NEW, "Rashid Owaisy", "Hello · 1m", False)],
+        {URL_NEW: [{"text": "Hello", "side": "them"}]})
+    s = chat.watch_once(_worker(), page, note=lambda m: None)
+    assert s["adopted"] == 1
+    tid = f"inbound-{ACCOUNT_ID}-77777"
+    assert db.get_chat_thread(tid)["profile_name"] == "Rashid Owaisy"
+    entry = db.get_reply(tid)
+    assert entry and entry["state"] == "pending"
+
+
+def test_same_person_known_on_other_account_does_not_block():
+    # Messenger thread URL is the person's id - identical from every
+    # account. BT2 already chatting with Rashid must not stop BT1
+    # adopting the first message he sent to BT1.
+    db.upsert_chat_thread("bt2-rashid", "acc-other", "", "Rashid Owaisy",
+                          "comment", "x", status="active",
+                          messenger_thread_url=URL_NEW)
+    _watch()
+    page = _page(
+        [(URL_NEW, "Rashid Owaisy", "Hello · 1m", False)],
+        {URL_NEW: [{"text": "Hello", "side": "them"}]})
+    s = chat.watch_once(_worker(), page, note=lambda m: None)
+    assert s["adopted"] == 1
+    assert db.get_chat_thread(f"inbound-{ACCOUNT_ID}-77777")
+
+
+def test_old_read_chat_is_not_adopted():
+    _watch()
+    page = _page(
+        [(URL_NEW, "Old Contact", "hello · 3w", False)],
+        {URL_NEW: [{"text": "hello", "side": "them"}]})
+    s = chat.watch_once(_worker(), page, note=lambda m: None)
+    assert s.get("adopted", 0) == 0
+    assert db.list_chat_threads() == []
+
+
 def test_pattern_falls_back_to_watched_thread_instructions():
     db.upsert_chat_thread("t1", ACCOUNT_ID, "https://www.facebook.com/t1",
                           "Hunted", "comment", "x", status="active",

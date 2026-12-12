@@ -1818,13 +1818,30 @@ def _pattern_instructions(cfg):
     return topic, end_goal
 
 
+def _row_age_seconds(raw):
+    """Age of an inbox row snippet ("Hello · 1m") in seconds, or
+    None when Facebook shows no relative time (old chats show a
+    date instead). Live rows rarely carry an "unread" marker the
+    parser can see - and the owner opening the chat to look marks
+    it read - so recency, not unread, is the live signal."""
+    m = re.search(r"·\s*(\d+)\s*(s|m|h|d|w)\b", raw or "")
+    if not m:
+        return None
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600,
+                              "d": 86400, "w": 604800}[m.group(2)]
+
+
+INBOUND_RECENT_SECONDS = 2 * 86400
+
+
 def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
     """Owner rule: a new client who viewed the profile and messaged
     first is engaged, not ignored. Adopt only a true first contact:
-    unread, their message last, and no message from us in the thread
-    (verified by reading it). The chat then runs the normal pattern
-    (script + topic + end goal) through read/draft/send. Returns
-    [(thread_url, thread_id, row, inbox_row), ...]."""
+    recent (or unread), their message last, and no message from us
+    in the thread (verified by reading it). The chat then runs the
+    normal pattern (script + topic + end goal) through
+    read/draft/send. Returns [(thread_url, thread_id, row,
+    inbox_row), ...]."""
     adopted = []
     account_id = cfg.get("account_id") or ""
     topic, end_goal = _pattern_instructions(cfg)
@@ -1834,8 +1851,11 @@ def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
         url = r.get("thread_url") or ""
         name = (r.get("name") or "").strip()
         text, mine = _row_text(r.get("last_text"))
+        age = _row_age_seconds(r.get("last_text"))
+        recent = bool(r.get("unread")) or (
+            age is not None and age <= INBOUND_RECENT_SECONDS)
         if (not url or url in known_urls or not name or mine
-                or not r.get("unread") or _is_system_text(text)):
+                or not recent or _is_system_text(text)):
             continue
         if name.lower() in ("meta ai", "facebook", "messenger"):
             continue
@@ -1932,8 +1952,13 @@ def watch_once(worker, page, note=None) -> dict:
             rows_by_url[r["thread_url"]] = r
     # New inbound clients (profile view -> they message first) are
     # adopted and engaged per pattern, even with no hunted chats.
+    # Known URLs are THIS account's only: a Messenger thread URL is
+    # the other person's id, identical from every account, so another
+    # account's chat with the same person (Rashid on BT2) must not
+    # block this account (BT1) adopting their first message here.
     known_urls = set(stored) | {
-        t.get("messenger_thread_url") for t in db.list_chat_threads()
+        t.get("messenger_thread_url")
+        for t in db.list_chat_threads(cfg.get("account_id") or None)
         if t.get("messenger_thread_url")}
     try:
         for url, tid, row, inbox_row in adopt_inbound(
