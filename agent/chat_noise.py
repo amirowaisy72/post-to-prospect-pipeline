@@ -16,7 +16,7 @@ _UI = re.compile(
     r"new message|unread message|to:|suggested|more people|groups|communities|"
     r"active now|active today|active yesterday|active \d+\s*\w+ ago|online|"
     r"messages and calls are (?:now )?(?:secured|end-to-end).*|.*end-to-end encrypt.*|.*secured with end-to-end.*|"
-    r"you can now (?:message|call).*|say hi to .*|you'?re now connected.*|.*waved at .*|"
+    r"you can now (?:message|call).*|say hi to .*|you'?re now (?:connected|friends).*|.*waved at .*|"
     r"you unsent a message|.* unsent a message|(?:.* )?reacted .*to (?:your|a) message|"
     r"seen(?: by .*)?|sent|delivered|sending\.*|you sent|enter|aa|type a message\.*|press enter to send|"
     r"today|yesterday|\d{1,2}:\d{2}(?:\s?[ap]\.?m\.?)?|"

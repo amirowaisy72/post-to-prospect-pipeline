@@ -40,7 +40,7 @@ import hashlib
 import json
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import db
 import friend_request
@@ -77,6 +77,48 @@ def is_opt_out_text(text: str) -> bool:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# Facebook checkpoint ("confirm you're human", Ananya 12 Dec): the
+# account itself is paused at once - no friend/comment/message work
+# from it until the owner completes the check - and its clients move
+# to another available account (cross-account fallback) instead of
+# hammering the checkpointed profile and making it worse.
+CHECKPOINT_PAUSE_HOURS = 24
+
+
+def pause_account(account_id: str, reason: str = "checkpoint",
+                  hours: float = CHECKPOINT_PAUSE_HOURS) -> None:
+    account_id = (account_id or "").strip()
+    if not account_id:
+        return
+    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    db.set_setting(f"accountPauseUntil:{account_id}", until.isoformat())
+    db.set_setting(f"accountPauseReason:{account_id}", (reason or "checkpoint")[:200])
+
+
+def account_paused(account_id: str) -> bool:
+    account_id = (account_id or "").strip()
+    if not account_id:
+        return False
+    until = db.get_setting(f"accountPauseUntil:{account_id}", "")
+    try:
+        return bool(until) and datetime.now(timezone.utc) < datetime.fromisoformat(until)
+    except ValueError:
+        return False
+
+
+def account_pause_reason(account_id: str) -> str:
+    if not account_paused(account_id):
+        return ""
+    return db.get_setting(f"accountPauseReason:{(account_id or '').strip()}", "") or "checkpoint"
+
+
+def clear_account_pause(account_id: str) -> None:
+    account_id = (account_id or "").strip()
+    if account_id:
+        db.set_setting(f"accountPauseUntil:{account_id}", "")
+        db.set_setting(f"accountPauseReason:{account_id}", "")
 
 
 def _key(thread_id: str) -> str:
@@ -251,6 +293,26 @@ def register_client(item: dict) -> dict:
         return {"ok": True, "duplicate": False, "record": rec}
 
 
+def _really_replied(thread_id: str) -> bool:
+    """A real client reply, not a Messenger system notice. Jenix:
+    "You're now friends with..." was ingested as they-messaged, which
+    blocked the acceptance Messenger approach forever."""
+    action = db.get_comment_action(thread_id)
+    if not action or action.get("state") not in ("replied", "they-messaged"):
+        return False
+    if action.get("state") == "replied":
+        return True
+    import chat_noise
+    real = any(m.get("role") == "candidate" and not chat_noise.is_ui_noise(m.get("text") or "")
+               for m in db.list_chat_messages(thread_id))
+    if not real:
+        # Heal persisted false state: system notice is not a reply,
+        # comment truth resumes, drafter must not answer the notice.
+        db.upsert_comment_action(thread_id, state="posted")
+        db.drop_reply(thread_id)
+    return real
+
+
 def record_friend_result(thread_id: str, state: str, detail: str = "", account_id: str = "") -> dict | None:
     """Fold a friend_request outcome into the record (no-op for legacy
     threads that were never registered)."""
@@ -327,9 +389,7 @@ def record_friend_result(thread_id: str, state: str, detail: str = "", account_i
         sent_msg = any(m.get("role") == "agent"
                        and m.get("delivery") == "sent"
                        for m in db.list_chat_messages(thread_id))
-        action = db.get_comment_action(thread_id)
-        replied = bool(action and action.get("state") in (
-            "replied", "they-messaged"))
+        replied = _really_replied(thread_id)
         if not sent_msg and not replied:
             switched = switch_to_messenger_on_acceptance(thread_id)
             if switched:
@@ -570,7 +630,7 @@ def switch_to_messenger_on_acceptance(thread_id: str) -> dict | None:
 
 _ACCOUNT_ERROR_MARKERS = (
     "daily limit", "daily cap", "cap reached", "rate limit",
-    "message request limit", "too many", "checkpoint", "captcha",
+    "message request limit", "too many", "checkpoint", "captcha", "confirm you're human", "confirm you are human", "blocked",
     "not signed in", "log in", "login", "pin required",
     "account restricted", "account is restricted", "restricted from",
     "temporarily blocked", "action blocked", "browser", "profile unavailable in bitbrowser",
@@ -599,12 +659,12 @@ def classify_contact_failure(reason: str) -> str:
     low = (reason or "").lower().replace("’", "'")
     if not low:
         return "retry"
-    if any(m in low for m in _PERSON_TERMINAL_MARKERS):
-        return "person"
     if any(m in low for m in _MAYBE_SENT_MARKERS):
         return "maybe"
     if any(m in low for m in _ACCOUNT_ERROR_MARKERS):
         return "account"
+    if any(m in low for m in _PERSON_TERMINAL_MARKERS):
+        return "person"
     return "retry"
 
 
@@ -625,8 +685,20 @@ def transfer_to_account(thread_id: str, new_account_id: str,
         rec = _load(thread_id)
         if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
             return rec
-        if rec.get("contact_state") == "sent" or _owner_delivered(rec):
+        # Comment delivered + friend accepted but Messenger first
+        # message still owed (Jenix on a checkpointed account): the
+        # Messenger approach may move; a sent Messenger message may not.
+        messenger_owed = (
+            merged_friend_status(rec) == "friends"
+            and not _really_replied(thread_id)
+            and not any(m.get("role") == "agent" and m.get("delivery") == "sent"
+                        for m in db.list_chat_messages(thread_id)))
+        if (rec.get("contact_state") == "sent" or _owner_delivered(rec)) \
+                and not messenger_owed:
             return rec
+        action = db.get_comment_action(thread_id)
+        if action and action.get("state") in ("posted", "followed-up", "pending", "they-messaged", "replied"):
+            rec["comment_delivered"] = True
         old_account = rec.get("account_id") or ""
         if new_account_id == old_account:
             return rec
@@ -859,6 +931,10 @@ def route_for(rec: dict) -> tuple[str, str]:
                                f"comment engagement fits: {_situation(rec)}.")
         return "wait", "Already friends but no profile link and no comment/post target."
     if friend in FRIEND_PENDING:
+        if rec.get("comment_delivered") and "messenger" in feasible:
+            return "messenger", ("First comment already delivered from the previous "
+                                 "account, so no second comment - Messenger approach "
+                                 f"continues from this account: {_situation(rec)}.")
         if "comment" in feasible:
             return "comment", (f"Friend request sent but not accepted yet, so comment "
                                f"engagement toward Messenger fits (no direct Messenger "
@@ -938,6 +1014,10 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
         return {**base, "action": "skip", "reason": f"same person already handled in {rec.get('duplicate_of')}"}
     if rec.get("stage") in FRIEND_SKIP or rec.get("friend_status") in FRIEND_SKIP:
         return {**base, "action": "skip", "reason": f"profile {rec.get('friend_status') or rec.get('stage')}"}
+    if account_paused(rec.get("account_id") or ""):
+        return {**base, "action": "wait",
+                "reason": f"account paused ({account_pause_reason(rec.get('account_id') or '')}) - "
+                          "complete the Facebook check; another account will try"}
     thread = db.get_chat_thread(thread_id) or {}
     if thread.get("status") in ("done", "completed"):
         return {**base, "action": "skip", "reason": f"chat is {thread['status']}"}
@@ -1313,6 +1393,8 @@ def dispatch(thread_id: str, comment_enqueue=None, messenger_start=None, generat
                 if not reason and result.get("rejected"):
                     reason = str((result["rejected"][0] or {}).get("reason") or "")
             rec["last_contact_error"] = reason[:300]
+            if "checkpoint" in reason.lower() or "confirm you" in reason.lower():
+                pause_account(rec.get("account_id") or "", f"checkpoint: {reason[:120]}")
             # Backoff so a failing dispatch (e.g. first-message model
             # down) is retried later, never in a tight loop.
             from datetime import timedelta

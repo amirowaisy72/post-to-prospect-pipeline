@@ -1245,6 +1245,11 @@ def _reply_row(row):
     return d
 
 
+def drop_reply(thread_id):
+    with _connect() as conn:
+        conn.execute("DELETE FROM chat_reply_queue WHERE thread_id=?", (thread_id,))
+
+
 def enqueue_reply(thread_id, batch, last_text, owner_note="", now=None):
     """Add (or extend) the waiting reply for a thread. Newer messages
     merge into the same entry and send it back to 'pending' (an old

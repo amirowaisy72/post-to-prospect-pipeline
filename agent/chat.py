@@ -832,7 +832,7 @@ def _now_iso() -> str:
 # Kept in memory only: a restart forgets it, and the app shows the
 # unsent messages as drafts with a "Send to Messenger now" retry.
 # ----------------------------------------------------------------------
-START_GAP_SECONDS = (25, 60)  # human pause between two chat starts
+START_GAP_SECONDS = (90, 240)  # natural pause between two chat starts (checkpoint pacing, 12 Dec)
 _START_QUEUE: list[dict] = []
 _START_LOCK = threading.Lock()
 
@@ -1243,6 +1243,8 @@ _SYSTEM_PREFIXES = (
     "active today",
     "say hi to",
     "you're now connected",
+    "you're now friends",
+    "you are now friends",
     "waved at",
 )
 # A clear "leave me alone" is closed at once, with no message at all. Softer refusals
