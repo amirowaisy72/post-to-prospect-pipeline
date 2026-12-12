@@ -254,6 +254,8 @@ export interface LiveInfo {
   friend?: string;
   friendStatus?: string;
   friendDetail?: string;
+  /** Why this chat's account is resting (security check / limit); '' when it works. */
+  accountRest?: string;
   channel: "messenger" | "comment";
   linkPending: boolean;
   /** Round 3: '' = fine; otherwise the kind of problem, with a plain sentence. */
@@ -1352,6 +1354,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               friend: t.friend ?? "",
               friendStatus: t.friendStatus ?? "",
               friendDetail: t.friendDetail ?? "",
+              accountRest: t.accountRest ?? "",
               holdCode: t.holdCode ?? "",
               holdReason: t.holdReason ?? t.hold ?? "",
               route: t.route ?? "",

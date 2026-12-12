@@ -4718,6 +4718,9 @@ def chat_threads_endpoint(recent: int = 0, open: str = "", openLimit: int = 60, 
                 "friend": friend_request.status_of(row["id"]),
                 "friendStatus": friend_auto.status_for(row)["state"],
                 "friendDetail": friend_auto.status_for(row)["detail"],
+                # The account is resting (security check / limit): what the Inbox shows instead of a
+                # "Send now" button that can only fail.
+                "accountRest": (account_health.view(row.get("account_id") or "").get("text") or ""),
                 "events": [
                     {"id": e["id"], "kind": e["kind"], "createdAt": e["created_at"], "shot": e.get("shot") or "", "url": _event_url(e),
                      "resolved": e["id"] in resolved,

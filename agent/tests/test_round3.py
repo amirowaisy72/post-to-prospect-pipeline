@@ -300,8 +300,10 @@ def test_retry_schedule_is_saved_too_and_finished_items_leave_the_queue(monkeypa
     assert db.queue_list() == []  # sent -> forgotten
 
 
-def test_restore_skips_chats_that_already_started():
-    db.upsert_chat_thread("t1", "acc", PROFILE, "Luka", "comment", "x", status="active")
+def test_restore_skips_chats_that_are_finished():
+    # "active" proves nothing (12 Dec, Nhlaka: its first message was still pending), so an active chat is
+    # restored with checkSent; only a finished chat with nothing pending leaves the queue.
+    db.upsert_chat_thread("t1", "acc", PROFILE, "Luka", "comment", "x", status="done")
     db.queue_put("t1", _payload(), 0)
     assert chat.restore_queue() == 0 and db.queue_list() == []
 

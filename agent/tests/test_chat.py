@@ -54,6 +54,15 @@ def temp_db(tmp_path):
     chat._FORGOTTEN_THREADS.clear()
     chat._SEND_STAGE.clear()
     chat._SEND_STAGE_HISTORY.clear()
+    # State other tests leave behind in the main module (a send "in flight", a fake browser session).
+    _m = sys.modules.get("main")
+    if _m is not None:
+        _m._chat_start_busy = False
+        _m._chat_start_thread_id = ""
+        try:
+            _m.BROWSER._sessions.clear()
+        except Exception:
+            pass
     yield
     chat.clear_watch()
     chat._STOP.clear()
@@ -541,8 +550,10 @@ def test_watch_ignores_unapproved_threads(monkeypatch):
         inbox_rows=[
             {"thread_url": THREAD_URL, "name": "Sana Mirza",
              "last_text": "yes tell me more", "unread": True},
+            # Not an approved chat and not a new client either (our own message is the last one), so it is
+            # left alone. (A stranger who messages FIRST is adopted as a new inbound client since 12 Dec.)
             {"thread_url": OTHER_URL, "name": "Stranger",
-             "last_text": "hello??", "unread": True},
+             "last_text": "You: Thanks for your time", "unread": False},
         ],
         thread_messages={THREAD_URL: [
             {"text": "Hi Sana!", "side": "me"},
@@ -558,8 +569,9 @@ def test_watch_ignores_unapproved_threads(monkeypatch):
     assert summary["replied"] == 1
     assert first["checked"] == 1  # only the approved thread was checked
     messages = db.list_chat_messages("thread-1")
-    assert [m["text"] for m in messages if m["role"] == "agent"] == [
-        "Great, here is the simple first step."]
+    # (our earlier "Hi Sana!" is imported from the thread; the new reply is the last one sent)
+    agent_texts = [m["text"] for m in messages if m["role"] == "agent"]
+    assert agent_texts[-1:] == ["Great, here is the simple first step."]
     # The stranger's thread was never opened: no messages stored for it.
     assert db.get_chat_thread("thread-1") is not None
 

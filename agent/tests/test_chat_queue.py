@@ -66,7 +66,9 @@ def test_enqueue_records_pending_message_and_queued_stage():
 
 def test_enqueue_ignores_duplicates_and_forgotten():
     chat.enqueue_starts(_payloads(1))
-    assert chat.enqueue_starts(_payloads(1)) == 0
+    # The same chat again refreshes its queue slot in place (12 Dec) - it is never queued twice.
+    chat.enqueue_starts(_payloads(1))
+    assert chat.start_queue_size() == 1 and len(db.queue_list()) == 1
     chat.mark_thread_forgotten("thread-9")
     assert chat.enqueue_starts([_item(9)]) == 0
 
@@ -134,13 +136,22 @@ class TestQueueLoop:
         assert calls == ["thread-1", "thread-2", "thread-3"]
         assert len(gaps) == 2  # a pause BEFORE the 2nd and 3rd, not before the 1st
 
-    def test_cap_zero_sends_nothing(self, monkeypatch):
+    def _record_deferrals(self, monkeypatch):
+        """A send over the daily cap is DEFERRED to tomorrow (never failed, 12 Dec). Record the deferrals
+        and drop them, so the loop ends instead of waiting for tomorrow."""
+        deferred = []
+        monkeypatch.setattr(chat, "schedule_retry",
+                            lambda payload, delay: deferred.append((payload["threadId"], delay)))
+        return deferred
+
+    def test_cap_zero_means_the_default_cap_not_a_block(self, monkeypatch):
+        # dailyCap 0 = "not set by the app": the loop uses the default cap (45), it never silently
+        # blocks every send.
         main, calls, _ = self._main(monkeypatch)
+        deferred = self._record_deferrals(monkeypatch)
         chat.enqueue_starts(_payloads(2, cap=0))
         main._start_queue_loop()
-        assert calls == []
-        assert db.get_chat_thread("thread-1")["status"] == "failed"
-        assert "daily limit" in db.get_chat_thread("thread-2")["last_error"]
+        assert calls == ["thread-1", "thread-2"] and deferred == []
 
     def test_cap_reached_mid_batch_stops_the_rest(self, monkeypatch):
         import main
@@ -161,13 +172,13 @@ class TestQueueLoop:
         monkeypatch.setattr(main, "_run_chat_start", fake_run)
         monkeypatch.setattr(main, "_sleep_interruptible", lambda s: True)
         main._chat_start_busy = False
+        deferred = self._record_deferrals(monkeypatch)
         chat.enqueue_starts(_payloads(4, cap=2))
         main._start_queue_loop()
         assert calls == ["thread-1", "thread-2"]  # cap 2 -> exactly two go out
+        assert [t for t, _ in deferred] == ["thread-3", "thread-4"]  # the rest go tomorrow by themselves
         for n in (3, 4):
-            row = db.get_chat_thread(f"thread-{n}")
-            assert row["status"] == "failed"
-            assert "daily limit" in row["last_error"]
+            assert "daily limit" in chat.get_send_stage(f"msg-{n}")["detail"]
 
     def test_human_only_trouble_waits_for_the_human_instead_of_failing(self, monkeypatch):
         # Round 2: a login / PIN / checkpoint problem does not fail the batch; the send
@@ -195,6 +206,11 @@ class TestQueueLoop:
                 help_requests.resolve()
 
         monkeypatch.setattr(main.threading.Event, "wait", lambda self, t=None: release(t))
+        # No real waiting: a parked send is due at once, and every idle wait counts as time passing.
+        monkeypatch.setattr(main, "_sleep_interruptible", lambda s: (release(s) or True))
+        orig_retry = chat.schedule_retry
+        monkeypatch.setattr(chat, "schedule_retry",
+                            lambda payload, delay: (release(delay), orig_retry(payload, 0))[1])
         chat.enqueue_starts(_payloads(2))
         main._start_queue_loop()
         assert calls[0] == "thread-1" and "thread-2" in calls  # waited, then went on

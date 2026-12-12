@@ -1819,11 +1819,17 @@ function InboxPage() {
                             </div>
                           )}
                           {mine && (m.delivery === "in-app" || m.delivery === "failed") && (
-                            <div className={`flex ${mine ? "justify-end" : ""}`}>
-                              <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
-                                <Send /> {sending ? t("Sending…") : t("Send to Messenger now")}
-                              </Button>
-                            </div>
+                            selLive?.accountRest ? (
+                              <p className="text-right text-[11px] text-amber-600">
+                                {t("This account is resting")}: {tAgent(selLive.accountRest)}
+                              </p>
+                            ) : (
+                              <div className={`flex ${mine ? "justify-end" : ""}`}>
+                                <Button variant="outline" size="sm" onClick={() => retryMessage(m)} disabled={sending}>
+                                  <Send /> {sending ? t("Sending…") : t("Send to Messenger now")}
+                                </Button>
+                              </div>
+                            )
                           )}
                         </div>
                       </div>

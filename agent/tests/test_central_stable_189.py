@@ -244,7 +244,8 @@ def test_natural_rotation_rounds_and_daily_cap():
                  "intervalSeconds": 0.01, "paceSeconds": 0,
                  "dailyCap": 2},
     )
-    run = wait_for("sourcing", lambda r: not r["running"])
+    # (wait for the LAST round: "running" reads False in the short gap between two natural rounds)
+    run = wait_for("sourcing", lambda r: not r["running"] and r.get("completedRounds") == 3)
     # Two full rounds rotate the starting account; the third round
     # hits the daily cap for both and the run ends cleanly.
     assert order == ["A", "B", "B", "A"]

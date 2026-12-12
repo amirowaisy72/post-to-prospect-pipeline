@@ -57,7 +57,7 @@ def test_done_plus_stopped_overall_is_stopped_and_restartable(monkeypatch):
     run = central.view()["sourcing"]
     assert run["running"] is False
     assert run["state"] == "stopped"
-    assert db.get_job(job_b)["status"] == "stopped"
+    assert _wait(lambda: db.get_job(job_b)["status"] == "stopped")  # settles a moment after the run does
     assert central.is_account_stopped("sourcing", "acc-b") is False
     # A fresh run can start the same account again.
     central.start(

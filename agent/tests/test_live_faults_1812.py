@@ -78,12 +78,12 @@ def test_stale_master_matrix_no_409_and_agents_online_count(monkeypatch):
     assert watch.json()["staleAccount"] is True
     assert chat.watch_account_id() == "BT1"  # stale never replaces BT1
 
-    for path in (f"/chat/threads?accountId={stale}",
-                 f"/chat/limits?accountId={stale}",
-                 f"/agent/logs?accountId={stale}"):
-        r = client.get(path)
-        assert r.status_code == 200, path
-        assert r.json()["staleAccount"] is True
+    # /chat/threads and /chat/limits are answered by the hub from the shared DB (12 Dec: no forwarding),
+    # so a stale selection gets a calm 200 there; /agent/logs still reports the stale account.
+    for path in (f"/chat/threads?accountId={stale}", f"/chat/limits?accountId={stale}"):
+        assert client.get(path).status_code == 200, path
+    r = client.get(f"/agent/logs?accountId={stale}")
+    assert r.status_code == 200 and r.json()["staleAccount"] is True
     unwatch = client.post("/agent/unwatch", json={"accountId": stale})
     assert unwatch.status_code == 200 and unwatch.json()["staleAccount"]
 

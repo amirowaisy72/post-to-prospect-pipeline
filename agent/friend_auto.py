@@ -304,6 +304,8 @@ def next_to_send(served: set[str] | None = None) -> dict | None:
         if served is not None and (row.get("account_id") or "") not in served:
             continue  # another account's agent owns this request
         seen.add(row["id"])
+        if paused(account_id=row.get("account_id") or ""):
+            continue  # this account is resting: its clients must not block the other accounts' queue
         if _eligible(row):
             return row
     return None

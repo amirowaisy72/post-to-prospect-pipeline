@@ -28,7 +28,8 @@ def test_acceptance_before_contact_switches_comment_to_messenger(tmp_path):
     oo.record_friend_result("t1", "sent", "sent", "acc-a")
     assert oo.choose_strategy("t1")["strategy"] == "comment"
     oo.record_friend_result("t1", "friends", "accepted", "acc-a")
-    assert oo.plan("t1")["action"] == "choose_strategy"
+    # Accepted before any contact: the Messenger approach starts NOW (1.8.40: no waiting for a re-choose).
+    assert oo.plan("t1")["action"] == "messenger"
     called = []
     step = oo.dispatch("t1", messenger_start=lambda rec: called.append(rec) or {"ok": True},
                        comment_enqueue=lambda rec: (_ for _ in ()).throw(AssertionError))

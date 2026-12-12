@@ -124,7 +124,9 @@ def test_auto_request_goes_once_and_a_block_pauses(fresh, monkeypatch):
     row = friend_auto.next_to_send()
     assert row["id"] == "t1"
     friend_auto.send_one(None, None, row)
-    assert friend_auto.next_to_send() is None and friend_auto.paused()
+    # A block rests THAT account only (account health); its clients wait, other accounts carry on.
+    assert friend_auto.next_to_send() is None and friend_auto.paused(account_id="a")
+    assert not friend_auto.paused(account_id="b")
 
 
 def test_notification_count_is_cut_from_group_names(page):

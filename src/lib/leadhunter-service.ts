@@ -2076,6 +2076,7 @@ export interface LiveChatThread {
   /** Automatic friend-request position: queued | trying | sent | friends | failed | capped | waiting | off | blocked | unavailable. */
   friendStatus?: string;
   friendDetail?: string;
+  accountRest?: string;
   /** The comment flow state of this chat (null for a plain Messenger chat). */
   comment?: {
     state: string;

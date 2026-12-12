@@ -1029,6 +1029,7 @@ export const ZH: Record<string, string> = {
   "Priority replies": "优先回复",
   "Queued": "排队中",
   "Queued — the agent will send it by itself.": "已排队——代理会自动发送。",
+  "This account is resting": "此账号正在休息",
   "Account health": "账户健康",
   "Restart hunting": "重新开始寻找客户",
   "Restart scraping": "重新开始抓取",

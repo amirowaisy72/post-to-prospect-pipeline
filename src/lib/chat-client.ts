@@ -164,6 +164,8 @@ export interface DuplicateReviewInfo {
   profileName: string;
   stage: string;
   friendStatus: string;
+  /** Why this chat's account is resting (security check / limit), "" when it works. */
+  accountRest?: string;
   strategy: string;
   contactState: string;
   pointReached: string;
