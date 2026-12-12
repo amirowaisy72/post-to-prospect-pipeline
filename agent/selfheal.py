@@ -65,6 +65,12 @@ def classify_failure(detail: str) -> str:
         return CANNOT_CONFIRM
     if "not found after reload" in low or "could not verify" in low or "may already be sent" in low:
         return MAYBE_SENT
+    # The caller stopped waiting but the browser task was NOT cancelled
+    # (browser.BrowserQueueTimeout / BrowserRunTimeout): it still runs
+    # and may already have sent. Reconcile with checkSent — never treat
+    # it as "page did not load / nothing happened" and re-send blind.
+    if "still queued" in low or "still running" in low or "will still run" in low:
+        return MAYBE_SENT
     return OTHER
 
 
@@ -188,34 +194,83 @@ def probe_of(text: str, n: int = 40) -> str:
     return _norm(text)[-n:]
 
 
+def head_probe_of(text: str, n: int = 40) -> str:
+    """A distinctive chunk (the FIRST ``n`` chars) of a message.
+
+    Inbox previews and truncated ("See more") thread rows show the
+    BEGINNING of a message, never its end — probing them with the
+    last chars (the old checkSent) could never match, so an already
+    sent message looked unsent and risked a duplicate.
+    """
+    return _norm(text)[:n]
+
+
+def probes_of(text: str, n: int = 40) -> tuple[str, str]:
+    """(head, tail) probes. A sidebar preview shows only the head and
+    a truncated row only the head too, so a real thread row must show
+    BOTH before a long message counts as present."""
+    norm = _norm(text)
+    return norm[:n], norm[-n:]
+
+
+def _row_shows_message(row_text: str, text: str) -> bool:
+    """True when one thread row's text proves ``text`` is there:
+    the whole message, or head AND tail of a long one, or a
+    truncated row ("…"/"See more") whose visible head matches."""
+    row = _norm(row_text)
+    norm = _norm(text)
+    if not row or len(norm) < 8:
+        return False
+    if norm in row:
+        return True
+    head, tail = probes_of(text)
+    if head in row and tail in row:
+        return True
+    # Truncated display: Facebook cut the row off ("See more" / "…"),
+    # so the tail cannot show. A matching head on a row that is
+    # visibly truncated — or whose whole visible text is a prefix of
+    # the message — still proves our message is in the thread.
+    visible = re.sub(r"(\.\.\.|…|see more)\s*$", "", row).strip()
+    truncated = visible != row
+    if len(head) >= 20 and head in row and (truncated or norm.startswith(visible)):
+        return True
+    return False
+
+
 def text_already_there(messages: list, text: str, side: str = "me") -> bool:
     """True when the thread already holds our message ``text``.
 
     ``messages`` is what read_thread_messages returns ([{text, side}]).
     Messages whose side is unknown count too (never risk a duplicate).
+    A row must show head AND tail (or a truncated head) — a tail-only
+    or head-only fragment is not proof.
     """
-    probe = probe_of(text)
-    if len(probe) < 8:
+    if len(_norm(text)) < 8:
         return False
     for m in messages or []:
         if not isinstance(m, dict):
             continue
         if m.get("side") not in (side, "unknown", None):
             continue
-        if probe in _norm(m.get("text") or ""):
+        if _row_shows_message(m.get("text") or "", text):
             return True
     return False
 
 
 def inbox_row_has_text(rows: list, name: str, text: str) -> str | None:
-    """Thread url of an inbox/requests row 'You: <our text>' for that person."""
-    probe = probe_of(text, 25)
+    """Thread url of an inbox/requests row 'You: <our text>' for that person.
+
+    The preview shows the BEGINNING of the message, so probe with the
+    head (first 25 chars) — the old last-25 probe never matched a
+    preview and checkSent missed messages that had in fact sent.
+    """
+    probe = head_probe_of(text, 25)
     first = (name or "").split()[0].lower() if (name or "").split() else ""
     if len(probe) < 8:
         return None
     for r in rows or []:
         last = _norm(r.get("last_text") or "")
-        if last.startswith("you:") and probe in last and r.get("thread_url"):
+        if last.startswith("you:") and probe in last[4:] and r.get("thread_url"):
             nm = _norm(r.get("name") or "")
             if not first or first in nm:
                 return r["thread_url"]
@@ -255,6 +310,12 @@ def plain_error(detail: str) -> str:
         return "The daily limit was reached (today's sending limit). Nothing was sent."
     if k == MAYBE_SENT:
         return "The message may already be sent. Check Messenger first. It was not sent again."
+    if "still queued" in low or "still running" in low:
+        return ("The send is still queued/running in the browser and was not "
+                "cancelled. It is checked before anything is sent again, so "
+                "the message is never sent twice.")
     if "message box not found" in low:
         return "The chat opened but Facebook showed no message box."
+    if "did not stay in the message box" in low or "already holds other text" in low:
+        return "The message could not be put in the right message box, so nothing was sent."
     return d  # always complete: a cut-off error text cannot be read

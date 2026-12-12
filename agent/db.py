@@ -275,6 +275,7 @@ CREATE TABLE IF NOT EXISTS comment_actions (
     state TEXT NOT NULL DEFAULT 'queued',
     draft TEXT NOT NULL DEFAULT '',
     posted_text TEXT NOT NULL DEFAULT '',
+    posted_url TEXT NOT NULL DEFAULT '',
     review INTEGER NOT NULL DEFAULT 1,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
@@ -389,6 +390,9 @@ def init_db(path=None) -> Path:
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE chat_threads ADD COLUMN {col} {ddl}")
+        cacols = {r[1] for r in conn.execute("PRAGMA table_info(comment_actions)")}
+        if cacols and "posted_url" not in cacols:
+            conn.execute("ALTER TABLE comment_actions ADD COLUMN posted_url TEXT NOT NULL DEFAULT ''")
         ecols = {r[1] for r in conn.execute("PRAGMA table_info(chat_events)")}
         if "shot" not in ecols:
             conn.execute("ALTER TABLE chat_events ADD COLUMN shot TEXT NOT NULL DEFAULT ''")
@@ -1132,7 +1136,7 @@ _COMMENT_FIELDS = {
     "account_id", "comment_url", "post_url", "profile_url", "profile_name", "their_text",
     "source_type", "topic", "end_goal", "state", "draft", "posted_text", "review",
     "attempts", "last_error", "commented_at", "last_checked_at", "followup_at",
-    "seen_replies", "seen_reactions",
+    "seen_replies", "seen_reactions", "posted_url",
 }
 
 

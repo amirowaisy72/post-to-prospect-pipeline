@@ -90,7 +90,7 @@ export interface Lead {
   accountId: string;
   status: LeadStatus;
   /** Where the quote came from: the person's own post or a comment. */
-  quoteWhere?: "post" | "comment" | "reaction";
+  quoteWhere?: "post" | "comment" | "reaction" | "member" | "reply";
   /** Short context (the post the comment was under) for the first message. */
   contextText?: string;
   /** Instructions copied to the chat when it starts (what to talk about / end goal). */
@@ -224,7 +224,7 @@ export interface Activity {
 /* ---------------- Inbox (DM chats with shortlisted candidates) ---------------- */
 
 /** Which kind of Facebook activity the person was shortlisted from. */
-export type InboxSourceType = "comment" | "post" | "reaction";
+export type InboxSourceType = "comment" | "post" | "reaction" | "member" | "reply";
 
 /** active = the agent chats; done = you closed it; completed = the end
  * goal was reached (the AI never writes to it again). */

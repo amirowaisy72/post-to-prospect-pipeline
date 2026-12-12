@@ -70,6 +70,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlparse
 
 import chat_noise
+import selfheal
 
 if TYPE_CHECKING:  # typing only — no Playwright import at runtime top-level
     from playwright.sync_api import Page
@@ -1142,6 +1143,84 @@ _THREAD_MESSAGES_JS = r"""() => {
 
 
 
+# JS: the state of THE conversation composer (marker "lh-composer-state").
+# The composer is looked up INSIDE [role="main"] (the conversation pane)
+# with an exact "Message" aria-label first — a docked chat popup for
+# another person also has a contenteditable aria-label*="Message" box,
+# and picking the page-wide ".last" one sent messages to the wrong
+# person. A compose popup marked data-lh-target="1" (chat_open proved
+# it is the right person) wins over the main pane. Returns
+# {found, text, ariaLabel, inMain}; text is what the box really holds.
+_COMPOSER_STATE_JS = r"""() => {
+ /* lh-composer-state */
+ const marked = document.querySelector('div[contenteditable="true"][data-lh-target="1"]');
+ const main = document.querySelector('[role="main"]');
+ let box = marked || null;
+ if (!box && main) {
+   box = main.querySelector('div[contenteditable="true"][aria-label="Message"]')
+     || main.querySelector('div[contenteditable="true"][aria-label^="Message " i]')
+     || main.querySelector('div[contenteditable="true"]')
+     || main.querySelector('textarea[aria-label="Message"]')
+     || main.querySelector('textarea');
+ }
+ if (!box) return {found: false, text: '', ariaLabel: '', inMain: false};
+ return {found: true, text: box.innerText || box.value || '',
+         ariaLabel: box.getAttribute('aria-label') || '',
+         inMain: !!(main && main.contains(box))};
+}"""
+
+# JS: expand truncated ("See more") message rows inside the
+# conversation pane and scroll the pane to the newest message
+# (marker "lh-expand-thread"). Sidebar previews are never touched:
+# only [role="main"] is searched. Returns {clicked}.
+_EXPAND_THREAD_JS = r"""() => {
+ /* lh-expand-thread */
+ const main = document.querySelector('[role="main"]');
+ if (!main) return {clicked: 0};
+ let clicked = 0;
+ for (const el of main.querySelectorAll('[role="button"], button, a, span')) {
+   const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+   if (/^see more$/i.test(t)) { try { el.click(); clicked++; } catch (e) {} }
+ }
+ const pane = main.querySelector('[aria-label^="Messages in conversation" i]')
+   || main.querySelector('[role="grid"]') || main.querySelector('[role="log"]');
+ let scroller = pane;
+ for (let i = 0; scroller && i < 6; i++) {
+   if (scroller.scrollHeight > scroller.clientHeight + 40) break;
+   scroller = scroller.parentElement;
+ }
+ if (scroller) scroller.scrollTop = scroller.scrollHeight;
+ return {clicked: clicked};
+}"""
+
+# JS: text of the conversation pane only (marker "lh-main-text") —
+# never the sidebar, whose preview of our own message made an unsent
+# message look verified. Returns the text or null.
+_MAIN_TEXT_JS = r"""() => {
+ /* lh-main-text */
+ const main = document.querySelector('[role="main"]');
+ return main ? (main.innerText || '') : null;
+}"""
+
+# JS: who the open conversation is with (marker
+# "lh-conversation-header"): the heading inside [role="main"], or the
+# message pane's aria-label. Returns {header}.
+_CONVERSATION_HEADER_JS = r"""() => {
+ /* lh-conversation-header */
+ const main = document.querySelector('[role="main"]');
+ if (!main) return {header: ''};
+ const pane = main.querySelector('[aria-label^="Messages in conversation" i]');
+ for (const h of main.querySelectorAll('h1, h2, [role="heading"]')) {
+   if (pane && pane.contains(h)) continue;
+   const t = (h.innerText || '').replace(/\s+/g, ' ').trim();
+   if (t && t.length < 80) return {header: t};
+ }
+ if (pane) return {header: (pane.getAttribute('aria-label') || '')
+   .replace(/^messages in conversation (with|titled)\s*/i, '').trim()};
+ return {header: ''};
+}"""
+
+
 def _comment_text_for(page, anchor) -> str:
     """Comment text the anchor belongs to, or "".
 
@@ -1274,6 +1353,31 @@ PENDING_COMMENT = "comment is pending - waiting for group admin approval"
 
 class _StableBlocked(Exception):
     """Internal control flow for a detected Facebook block marker."""
+
+
+class CommentResult(dict):
+    """post_comment result: {ok, detail, posted_url, pending}.
+
+    A dict for callers that want the exact comment permalink
+    (comment_flow._normalise_result), while still unpacking and
+    comparing as the legacy (ok, detail) tuple.
+    """
+
+    def __init__(self, ok: bool, detail: str, posted_url: str = "",
+                 pending: bool = False) -> None:
+        super().__init__(ok=bool(ok), detail=detail or "",
+                         posted_url=posted_url or "",
+                         permalink=posted_url or "",
+                         pending=bool(pending))
+
+    def __iter__(self):
+        yield self["ok"]
+        yield self["detail"]
+
+    def __eq__(self, other):
+        if isinstance(other, (tuple, list)):
+            return (self["ok"], self["detail"]) == tuple(other)
+        return super().__eq__(other)
 
 
 class FacebookWorker:
@@ -2512,6 +2616,10 @@ class FacebookWorker:
             try:
                 self._wait_composer(page)
                 page.wait_for_timeout(1500)
+                # A long message shows truncated ("See more") until
+                # expanded; checkSent must read it in full or an
+                # already-sent message looks unsent.
+                self._expand_thread_rows(page)
                 got = page.evaluate(_THREAD_MESSAGES_JS) or []
             except Exception:
                 got = []
@@ -2565,6 +2673,335 @@ class FacebookWorker:
         rows = got.get("rows")
         return rows if isinstance(rows, list) else []
 
+    # ---- Messenger composer discipline ---------------------------------
+    # A docked chat popup for ANOTHER person carries its own
+    # contenteditable aria-label*="Message" box; the old page-wide
+    # ".last" pick typed into that popup. The composer is therefore
+    # always scoped to the [role="main"] conversation pane (exact
+    # "Message" aria-label first), docked popups are closed before a
+    # thread send, the header/thread is re-verified before typing,
+    # the box must provably hold the text before Enter, and when
+    # Enter-to-send is off the pane's own Send button is pressed.
+    _COMPOSER_SELECTORS = (
+        '[role="main"] div[contenteditable="true"][aria-label="Message"]',
+        '[role="main"] div[contenteditable="true"][aria-label^="Message " i]',
+        '[role="main"] div[contenteditable="true"]',
+        '[role="main"] textarea[aria-label="Message"]',
+        '[role="main"] textarea',
+    )
+
+    @staticmethod
+    def _visible_locators(page, selector) -> list:
+        """Every visible element matching ``selector`` (best effort)."""
+        try:
+            loc = page.locator(selector)
+            count = loc.count()
+        except Exception:
+            return []
+        out = []
+        for i in range(count or 0):
+            try:
+                item = loc.nth(i) if hasattr(loc, "nth") else (loc.first if i == 0 else None)
+            except Exception:
+                item = None
+            if item is None:
+                break
+            try:
+                if item.is_visible():
+                    out.append(item)
+            except Exception:
+                continue
+        return out
+
+    def _messenger_composer(self, page, compose: bool = False):
+        """THE conversation composer, or None.
+
+        Scoped to [role="main"] with an exact "Message" aria-label —
+        never a docked popup's box. A compose popup already proved to
+        be the right person (data-lh-target, see chat_open) is the one
+        exception. The only unscoped fallback is an exact-"Message"
+        box when exactly ONE is visible on the whole page, so there
+        is nothing it could be confused with.
+        """
+        if compose:
+            marked = self._visible_locators(
+                page, 'div[contenteditable="true"][data-lh-target="1"]')
+            if marked:
+                return marked[0]
+        for selector in self._COMPOSER_SELECTORS:
+            found = self._visible_locators(page, selector)
+            if found:
+                return found[0]
+        exact = self._visible_locators(
+            page, 'div[contenteditable="true"][aria-label="Message"]')
+        if len(exact) == 1:
+            return exact[0]
+        return None
+
+    def _close_docked_chats(self, page, ctx=None) -> int:
+        """Close docked chat popups so their composer can never steal
+        a send meant for the open conversation. Never used for a
+        compose send, where the popup IS the target. Returns how
+        many were closed."""
+        closed = 0
+        for _ in range(6):
+            hit = None
+            for selector in ('[aria-label="Close chat"]',
+                             '[aria-label^="Close chat" i]'):
+                found = self._visible_locators(page, selector)
+                if found:
+                    hit = found[0]
+                    break
+            if hit is None:
+                break
+            try:
+                hit.click(timeout=2000)
+                closed += 1
+                page.wait_for_timeout(400)
+            except Exception:
+                break
+        if closed:
+            _note(ctx, f"closed {closed} docked chat popup(s) before sending")
+        return closed
+
+    def _verify_conversation(self, page, thread_url: str, ctx) -> str:
+        """'' when the open page is provably this conversation, else
+        why not. Only a POSITIVE mismatch refuses: a different thread
+        id in the URL, or a header naming someone else. An unreadable
+        header does not block a chat open_chat already verified."""
+        want = re.search(r"/messages/(?:e2ee/)?t/(\d+)", thread_url or "")
+        try:
+            have = re.search(r"/messages/(?:e2ee/)?t/(\d+)", page.url or "")
+        except Exception:
+            have = None
+        if want and have and want.group(1) != have.group(1):
+            return (f"cannot confirm the chat: thread {have.group(1)} is open, "
+                    f"expected {want.group(1)} - nothing was sent")
+        name = ((ctx or {}).get("profile_name") or "").strip()
+        if not name:
+            return ""
+        header = ""
+        try:
+            got = page.evaluate(_CONVERSATION_HEADER_JS)
+            if isinstance(got, dict):
+                header = str(got.get("header") or "").strip()
+        except Exception:
+            header = ""
+        if header:
+            low = header.lower()
+            if not any(part in low for part in name.lower().split() if len(part) > 1):
+                return (f"cannot confirm the chat: on screen is '{header}', "
+                        f"expected '{name}' - nothing was sent")
+        return ""
+
+    def _composer_text(self, page, box) -> str | None:
+        """What the composer really holds, or None when it cannot be
+        read. The DOM read (_COMPOSER_STATE_JS) is authoritative on a
+        real page; the locator read is the fallback. An empty locator
+        read with no DOM answer counts as unreadable, not as proof
+        the box is empty."""
+        try:
+            got = page.evaluate(_COMPOSER_STATE_JS)
+        except Exception:
+            got = None
+        if isinstance(got, dict) and "found" in got:
+            return str(got.get("text") or "") if got.get("found") else ""
+        try:
+            left = box.inner_text(timeout=2000)
+        except Exception:
+            return None
+        if isinstance(left, str) and left.strip():
+            return left
+        return None
+
+    @staticmethod
+    def _box_holds(current: str | None, text: str) -> bool:
+        """True when the box text provably contains our message
+        (head AND tail for a long one)."""
+        if not current:
+            return False
+        norm = selfheal._norm(current)
+        head, tail = selfheal.probes_of(text)
+        return bool(head) and head in norm and tail in norm
+
+    def _clear_box(self, page, box) -> None:
+        try:
+            box.click(timeout=3000)
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Backspace")
+        except Exception:
+            pass
+
+    def _type_into_box(self, page, box, text: str, ctx) -> str:
+        """Type ``text`` and prove the box holds it before any send
+        key. Returns '' on success, else why nothing was sent.
+
+        Focus can be lost between click and typing (a popup, a
+        re-render): the old flow pressed Enter anyway. Now the box
+        is read back; an empty/partial box is refocused and retyped
+        ONCE, and a box holding someone else's draft is never
+        overwritten or sent.
+        """
+        current = self._composer_text(page, box)
+        if self._box_holds(current, text):
+            return ""  # an earlier attempt already typed it; send that
+        if current and current.strip():
+            norm_cur, norm_text = selfheal._norm(current), selfheal._norm(text)
+            if norm_text.startswith(norm_cur) or selfheal.head_probe_of(text, 25) in norm_cur:
+                self._clear_box(page, box)  # our own partial typing
+            else:
+                return ("the message box already holds other text - "
+                        "nothing was sent")
+        for attempt in range(2):
+            try:
+                box.click(timeout=5000)
+            except Exception:
+                pass
+            try:
+                self._human_type(page, text)
+            except Exception:
+                try:
+                    page.keyboard.type(text, delay=60)
+                except Exception:
+                    return "could not type the message"
+            try:
+                page.wait_for_timeout(800)
+            except Exception:
+                time.sleep(0.8)
+            current = self._composer_text(page, box)
+            if current is None or self._box_holds(current, text):
+                return ""
+            # Readable box, wrong content: focus was lost or the text
+            # landed elsewhere. Clear only our own partial text, then
+            # refocus and retype once; never press Enter on a box
+            # that does not hold the message.
+            if current.strip():
+                norm_cur, norm_text = selfheal._norm(current), selfheal._norm(text)
+                if norm_text.startswith(norm_cur) or selfheal.head_probe_of(text, 25) in norm_cur:
+                    self._clear_box(page, box)
+                else:
+                    return ("the message did not stay in the message box - "
+                            "nothing was sent")
+            _note(ctx, "message box did not hold the text after typing - refocusing and retyping once")
+        return "the message did not stay in the message box - nothing was sent"
+
+    def _press_send_button(self, page, compose: bool = False) -> bool:
+        """Press the conversation pane's own Send button (the
+        Enter-to-send-off fallback). Scoped to [role="main"]; a
+        compose popup's button is used only when exactly one exact
+        "Send" button is visible on the page."""
+        for selector in ('[role="main"] [aria-label="Send"]',
+                         '[role="main"] [role="button"][aria-label^="Send" i]',
+                         '[role="main"] button[aria-label^="Send" i]'):
+            found = self._visible_locators(page, selector)
+            if found:
+                try:
+                    found[0].click(timeout=3000)
+                    return True
+                except Exception:
+                    continue
+        if compose:
+            exact = self._visible_locators(page, '[aria-label="Send"]')
+            if len(exact) == 1:
+                try:
+                    exact[0].click(timeout=3000)
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def _expand_thread_rows(self, page) -> None:
+        """Expand "See more" rows and scroll to the newest message,
+        so a long sent message is readable in full (best effort)."""
+        try:
+            page.evaluate(_EXPAND_THREAD_JS)
+        except Exception:
+            pass
+
+    def _verify_sent_in_thread(self, page, thread_url: str, text: str, ctx) -> bool:
+        """Structured proof the message is in THIS thread after reload.
+
+        Reads the conversation pane's rows (side=me, head AND tail,
+        "See more" expanded) — never the sidebar preview, whose copy
+        of our text made unsent messages look sent, and never a
+        tail-only body search, which a truncated row fails. The
+        whole-body search remains only as a degraded fallback when
+        neither the rows nor the pane text can be read at all.
+        """
+        head, tail = selfheal.probes_of(text)
+        main_text_tried = False
+        pane_text_cache = None
+        for attempt in range(3):
+            self._expand_thread_rows(page)
+            rows = []
+            try:
+                got = page.evaluate(_THREAD_MESSAGES_JS)
+            except Exception:
+                got = None
+            if got is not None:
+                rows = self._accept_read(page, thread_url, got, ctx)
+            if rows and selfheal.text_already_there(rows, text):
+                return True
+            main_text = None
+            try:
+                got_main = page.evaluate(_MAIN_TEXT_JS)
+                if isinstance(got_main, str) and got_main.strip():
+                    main_text = got_main
+            except Exception:
+                main_text = None
+            if main_text is None and pane_text_cache is not None:
+                main_text = pane_text_cache
+            elif main_text is None and not main_text_tried:
+                # Selector-scoped pane text (still never the sidebar)
+                # when the JS read is unavailable. Tried once: on a
+                # page with no pane this read can only time out.
+                main_text_tried = True
+                try:
+                    pane_text = page.inner_text('[role="main"]')
+                    if isinstance(pane_text, str) and pane_text.strip():
+                        main_text = pane_text_cache = pane_text
+                except Exception:
+                    main_text = None
+            if main_text is not None:
+                norm = selfheal._norm(main_text)
+                if head and head in norm and tail in norm:
+                    return True
+            elif not rows:
+                # Degraded fallback: no structured read at all.
+                body = self._body_after_send(page, text)
+                norm = selfheal._norm(body or "")
+                if head and head in norm and tail in norm:
+                    return True
+                return False
+            if attempt < 2:
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    time.sleep(1)
+        return False
+
+    def _save_sent_proof(self, page, ctx, thread_url: str) -> str:
+        """Screenshot proof of a SUCCESSFUL send (not only problems),
+        stored through shots.py; the file name/path are left on ctx
+        as proof_shot / proof_shot_path for the caller to attach to
+        the chat timeline. Never fails the send."""
+        try:
+            import shots
+
+            tid = str((ctx or {}).get("thread_id")
+                      or (ctx or {}).get("threadId") or "")
+            if not tid:
+                m = re.search(r"/messages/(?:e2ee/)?t/(\d+)", thread_url or "")
+                tid = m.group(1) if m else "messenger-sent"
+            name = shots.save(page, tid, "sent-proof")
+            if name and ctx is not None:
+                ctx["proof_shot"] = name
+                path = shots.path_of(name)
+                ctx["proof_shot_path"] = str(path) if path else ""
+            return name or ""
+        except Exception:
+            return ""
+
     def send_thread_message(
         self, page: Page, thread_url: str, text: str, ctx: dict | None
     ) -> tuple[bool, str]:
@@ -2574,23 +3011,32 @@ class FacebookWorker:
         state first so our message does not pile on top of the other
         person's own message. Ported from client-hunting's
         send_message. Never raises.
+
+        Composer discipline: docked popups are closed, the composer
+        is the [role="main"] pane's exact-"Message" box (never a
+        popup's), the header/thread is re-verified before typing,
+        the box must hold the text before Enter, Enter-to-send-off
+        falls back to the pane's Send button, verification is the
+        structured thread rows (head+tail), and a successful send
+        stores a proof screenshot (ctx["proof_shot"]).
         """
         if _should_stop(ctx):
             return False, "stopped"
         if ctx is not None:
             ctx["enter_pressed"] = False
             ctx["unverified"] = False
+        compose = thread_url.startswith("compose:")
         try:
             _pace(ctx)
             # Already on this verified chat (open_chat just proved it):
             # do not navigate again — repeated Messenger loads were
             # where first messages sat at "Sending to Messenger".
             _already_here = bool((ctx or {}).get("chat_open_verified")) and (
-                thread_url.startswith("compose:")
+                compose
                 or _same_url(page.url or "", thread_url)
                 or "/messages/" in (page.url or "")
             )
-            if not _already_here and not thread_url.startswith("compose:") and not self._goto(
+            if not _already_here and not compose and not self._goto(
                 page, thread_url, ctx, "send_message", timeout_ms=15000
             ):
                 return False, "page did not load"
@@ -2601,6 +3047,10 @@ class FacebookWorker:
             if self._check_block(page, ctx):
                 return False, "blocked"
             self.dismiss_known_popups(page, ctx)
+            if not compose:
+                # A docked popup for someone else must not steal this
+                # send (its composer matches the same aria-label).
+                self._close_docked_chats(page, ctx)
             if self.messenger_gate(page, ctx) != "clear":
                 return False, "needs your help: Messenger PIN"
             # Chat page gone (deleted chat / stale link): find the person again.
@@ -2622,18 +3072,20 @@ class FacebookWorker:
                         "chat page not available and person not found in Messenger search",
                     )
                 thread_url = found
+                compose = False
             # Latest state first (discipline: never pile on). A chat
             # open_chat just verified had its history imported by the
             # caller, so re-reading it only adds another navigation.
-            if not thread_url.startswith("compose:") and not (ctx or {}).get("chat_open_verified"):
+            if not compose and not (ctx or {}).get("chat_open_verified"):
                 self.read_thread_messages(page, thread_url, ctx)
+            box = None
             for _ in range(40):
                 if self.messenger_gate(page, ctx) != "clear":
                     return False, "needs your help: Messenger PIN"
+                box = self._messenger_composer(page, compose=compose)
+                if box is not None:
+                    break
                 try:
-                    loc = page.locator('div[contenteditable="true"]')
-                    if loc.count() > 0 and loc.last.is_visible():
-                        break
                     if (
                         "before this chat was secured"
                         in (page.inner_text("body") or "").lower()
@@ -2648,20 +3100,6 @@ class FacebookWorker:
                     time.sleep(0.5)
             if _should_stop(ctx):
                 return False, "stopped"
-            box = None
-            for selector in (
-                'div[contenteditable="true"][aria-label*="Message" i]',
-                'div[contenteditable="true"][data-testid*="message" i]',
-                'div[contenteditable="true"]',
-                'textarea[aria-label*="Message" i]',
-            ):
-                try:
-                    loc = page.locator(selector).last
-                    if loc.count() > 0 and loc.is_visible():
-                        box = loc
-                        break
-                except Exception:
-                    continue
             if box is None:
                 try:
                     cont = page.locator(
@@ -2670,9 +3108,7 @@ class FacebookWorker:
                     if cont.count() > 0 and cont.is_visible():
                         cont.click(timeout=3000)
                         page.wait_for_timeout(2500)
-                    loc = page.locator('div[contenteditable="true"]').last
-                    if loc.count() > 0 and loc.is_visible():
-                        box = loc
+                    box = self._messenger_composer(page, compose=compose)
                 except Exception:
                     pass
                 if box is None:
@@ -2680,9 +3116,10 @@ class FacebookWorker:
                         self.report_stuck(page, ctx, "message box not found")
                         or "message box not found"
                     )
-            box.click(timeout=5000)
-            # Letter by letter (keyboard.type with a per-key delay).
-            if thread_url.startswith("compose:"):
+            if compose:
+                # Prove the popup/new-message screen is the right
+                # person BEFORE touching its box (the old flow clicked
+                # a page-wide box first).
                 import chat_open
 
                 who = (ctx or {}).get("profile_name") or ""
@@ -2697,37 +3134,48 @@ class FacebookWorker:
                         False,
                         "chat popup is not the right person's - nothing was sent",
                     )
-                box = page.locator(
-                    'div[contenteditable="true"][data-lh-target="1"]'
-                ).first
-                box.click(timeout=5000)
-            try:
-                self._human_type(page, text)
-            except Exception:
-                try:
-                    page.keyboard.type(text, delay=60)
-                except Exception:
-                    return False, "could not type the message"
-            try:
-                page.wait_for_timeout(800)
-            except Exception:
-                time.sleep(0.8)
+                box = self._messenger_composer(page, compose=True)
+                if box is None:
+                    return False, "message box not found"
+            else:
+                # Re-verify header/thread right before typing: the
+                # page may have been navigated by a watcher pass or a
+                # popup since the chat was opened.
+                mismatch = self._verify_conversation(page, thread_url, ctx)
+                if mismatch:
+                    return False, mismatch
+            typed_error = self._type_into_box(page, box, text, ctx)
+            if typed_error:
+                return False, typed_error
+            if not compose:
+                mismatch = self._verify_conversation(page, thread_url, ctx)
+                if mismatch:
+                    return False, mismatch
             if ctx is not None:
                 if callable(ctx.get("before_send")):
                     ctx["before_send"]()  # from here on a restart must never type it again
                 ctx["enter_pressed"] = True
             page.keyboard.press("Enter")
             try:
-                page.wait_for_timeout(2500)
+                page.wait_for_timeout(1500)
             except Exception:
-                time.sleep(2.5)
+                time.sleep(1.5)
+            if self._still_in_box(box, text, page):
+                # Enter-to-send may be OFF (Enter only added a line):
+                # press the pane's own Send button before giving up.
+                if self._press_send_button(page, compose=compose):
+                    _note(ctx, "Enter did not send - pressed the Send button")
+                    try:
+                        page.wait_for_timeout(1500)
+                    except Exception:
+                        time.sleep(1.5)
             if self.message_limit_reached(page):
                 return False, "Facebook message request limit reached"
-            if self._still_in_box(box, text):
+            if self._still_in_box(box, text, page):
                 if ctx is not None:
                     ctx["enter_pressed"] = False
                 return False, "the message stayed in the message box - it was not sent"
-            if thread_url.startswith("compose:"):
+            if compose:
                 import chat_open
 
                 real = None
@@ -2752,8 +3200,6 @@ class FacebookWorker:
                     except Exception:
                         time.sleep(0.5)
                 if not real:
-                    pass
-                if not real:
                     real = self._find_sent_thread(page, ctx, text)
                     if real:
                         self._goto(page, real, ctx, "after_send")
@@ -2766,13 +3212,14 @@ class FacebookWorker:
                     if ctx is not None:
                         ctx["link_pending"] = True
                         ctx["unverified"] = True
+                    self._save_sent_proof(page, ctx, thread_url)
                     return True, "sent (chat link not visible yet - will be recovered later)"
                 thread_url = real
                 if ctx is not None:
                     ctx["new_thread_url"] = real
-            # Verify after reload: the message counts ONLY if still present.
+            # Verify after reload: the message counts ONLY if the
+            # structured thread rows (or pane text) still show it.
             _stage(ctx, "verifying sent")
-            tail = _clean_text(text, 120)
             try:
                 page.reload(wait_until="domcontentloaded", timeout=15000)
                 page.wait_for_timeout(2500)
@@ -2782,22 +3229,11 @@ class FacebookWorker:
                     page.wait_for_timeout(2500)
                 except Exception:
                     pass
-            try:
-                body = page.inner_text("body") or ""
-                body = self._body_after_send(page, text)
-                # Match on a distinctive tail chunk (last ~60 chars).
-                probe = re.sub(
-                    r"\s+",
-                    " ",
-                    text.replace("\u2019", "'")
-                    .replace("\u2018", "'")
-                    .replace("\u201c", '"')
-                    .replace("\u201d", '"'),
-                ).strip()[-40:]
-                if probe and probe in re.sub(r"\s+", " ", body):
-                    return True, "sent and confirmed after reload"
-            except Exception:
-                pass
+            if not compose:
+                self._close_docked_chats(page, ctx)
+            if self._verify_sent_in_thread(page, thread_url, text, ctx):
+                self._save_sent_proof(page, ctx, thread_url)
+                return True, "sent and confirmed after reload"
             # Enter was pressed and the box emptied, but the reload
             # cannot find the message: it is NOT sent. Say so plainly
             # — the retry (with checkSent) re-reads the thread first,
@@ -2815,16 +3251,17 @@ class FacebookWorker:
                 return False, "sent but not confirmed after reload - could not verify the message in Messenger"
             return False, str(exc)
 
-    def _still_in_box(self, box, text) -> bool:
-        """True only when the message box clearly still holds our text (it did not go out)."""
-        try:
-            left = box.inner_text(timeout=2000)
-        except Exception:
-            return False
-        if not isinstance(left, str):
-            return False
-        probe = " ".join((text or "").split())[-30:]
-        return bool(probe) and probe in " ".join(left.split())
+    def _still_in_box(self, box, text, page=None) -> bool:
+        """True only when the message box clearly still holds our text
+        (head AND tail) — it did not go out."""
+        current = self._composer_text(page, box) if page is not None else None
+        if current is None and page is None:
+            try:
+                left = box.inner_text(timeout=2000)
+                current = left if isinstance(left, str) and left.strip() else None
+            except Exception:
+                current = None
+        return self._box_holds(current, text)
 
     _POPUP_BUTTONS = (
         'div[role="button"]:has-text("Not now")',
@@ -2882,29 +3319,42 @@ class FacebookWorker:
         )
 
     # ---- Round 2: comment flow (best effort against Facebook's DOM) ----
+    # Both article forms (bare <article> and div[role="article"]):
+    # seeing only the div form read collapsed/tag-form replies as
+    # missing. Pending is scoped to OUR article + adjacent siblings
+    # only — never page-wide, where another held comment (or a post
+    # mentioning "pending") condemned or cleared ours wrongly.
     _COMMENT_ARTICLES_JS = r"""(arg) => {
       const name = (arg.name || '').toLowerCase();
       const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
       const ours = norm(arg.ours).slice(-40);
-      const arts = Array.from(document.querySelectorAll('div[role="article"]'));
-      let target = null, oursFound = false, oursPending = false, replies = [], reactions = 0, bodyHit = false;
+      const arts = Array.from(document.querySelectorAll('article, div[role="article"]'));
+      const outside = (root) => { const c = root.cloneNode(true);
+        c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
+      let target = null, oursFound = false, oursPending = false, replies = [], reactions = 0, hrefs = [];
       for (const a of arts) {
         const label = (a.getAttribute('aria-label') || '').toLowerCase();
         const text = (a.innerText || '').replace(/\s+/g, ' ').toLowerCase();
         const by = /^(?:comment|reply) by (.+?)(?: to .+?'s (?:comment|reply))?(?: (?:\d+|an?|about) .*ago| yesterday| just now)?$/.exec(label);
         const author = by ? by[1] : '';
-        if (ours && by && norm(text).indexOf(ours) !== -1 && !(name && author.indexOf(name) === 0)) {
+        if (ours && norm(outside(a)).indexOf(ours) !== -1 && !(name && author.indexOf(name) === 0)) {
           oursFound = true;
           // Facebook shows a held comment to its author with a Pending
-          // marker in the same article: found but NOT published.
-          if (/\bpending\b|waiting for approval|submitted for approval/i.test(text)) oursPending = true;
+          // marker in its article or an adjacent sibling: found but
+          // NOT published. A marker elsewhere on the page is not ours.
+          const sibs = [a.previousElementSibling, a.nextElementSibling]
+            .filter(s => s && !s.querySelector('article, div[role="article"]'))
+            .map(s => s.innerText || '');
+          const markerRe = /^\s*(pending|your comment is pending|waiting for|submitted for approval|pending approval)\b/i;
+          oursPending = /\bpending\b|waiting for approval|submitted for approval/i.test(a.innerText || '')
+            || sibs.some(t => markerRe.test(t) && t.trim().length <= 80);
+          hrefs = Array.from(a.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '');
           const m = text.match(/(\d+)\s*(reaction|like)/);
           if (m) reactions = parseInt(m[1], 10);
         }
         if (!target && name && label.indexOf('comment by ' + name) !== -1) target = a;
       }
       if (target) {
-        const parentLabel = (target.getAttribute('aria-label') || '').toLowerCase();
         for (const a of arts) {
           const label = (a.getAttribute('aria-label') || '').toLowerCase();
           const m = label.match(/^reply by (.+?) to (.+?)'s comment/);
@@ -2916,7 +3366,7 @@ class FacebookWorker:
           }
         }
       }
-      return {found: !!target, oursFound: oursFound, oursPending: oursPending, replies: replies, reactions: reactions};
+      return {found: !!target, oursFound: oursFound, oursPending: oursPending, replies: replies, reactions: reactions, hrefs: hrefs};
     }"""
 
     def read_comment_activity(self, page, url: str, our_text: str, ctx) -> dict:
@@ -2924,7 +3374,8 @@ class FacebookWorker:
         under their comment, reactions on ours. Best effort; never raises.
         ``ours_pending`` means our text is on the page but Facebook is
         holding it for approval — found, NOT published."""
-        out = {"ours_found": False, "ours_pending": False, "replies": [], "reactions": 0, "found": False}
+        out = {"ours_found": False, "ours_pending": False, "replies": [], "reactions": 0,
+               "found": False, "posted_url": "", "permalink": ""}
         try:
             if not url or not self._load(page, url, ctx, "comment_activity"):
                 return out
@@ -2934,6 +3385,14 @@ class FacebookWorker:
                 time.sleep(2.5)
             if self._open_reel_comments(page):
                 page.wait_for_timeout(1000)
+            # Collapsed replies hide our comment: expand before reading.
+            try:
+                import comment_links
+
+                comment_links.expand_replies(page)
+                page.wait_for_timeout(800)
+            except Exception:
+                pass
             got = page.evaluate(self._COMMENT_ARTICLES_JS, {"name": (ctx or {}).get("profile_name") or "", "ours": our_text or ""}) or {}
             out["declined"] = self.comment_declined(page, our_text)
             out["ours_found"] = bool(got.get("oursFound"))
@@ -2941,6 +3400,14 @@ class FacebookWorker:
             out["replies"] = got.get("replies") or []
             out["reactions"] = int(got.get("reactions") or 0)
             out["found"] = bool(got.get("found"))
+            try:
+                import comment_links
+
+                posted = comment_links.extract_permalink(got.get("hrefs") or [], url)
+                if comment_links.has_comment_id(posted):
+                    out["posted_url"] = out["permalink"] = posted
+            except Exception:
+                pass
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"read comment activity failed: {exc}")
         return out
@@ -2986,7 +3453,7 @@ class FacebookWorker:
     # A Reel opens as a video with its comments closed: press the comment icon of the reel on screen.
     _OPEN_REEL_COMMENTS_JS = r"""() => {
       const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
-      if (Array.from(document.querySelectorAll('div[role="article"][aria-label^="Comment by"]')).some(seen)) return false;
+      if (Array.from(document.querySelectorAll('article[aria-label^="Comment by"], div[role="article"][aria-label^="Comment by"]')).some(seen)) return false;
       if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(b => seen(b) && /comment|answer|reply/i.test((b.getAttribute('aria-label') || '') + (b.getAttribute('aria-placeholder') || '')))) return false;
       const reel = /\/(reel|watch|videos)\b/.test(location.pathname);
       const btn = Array.from(document.querySelectorAll('[role="button"][aria-label]')).find(b => {
@@ -3016,7 +3483,7 @@ class FacebookWorker:
         let c = e;
         for (let i = 0; i < 10 && c.parentElement; i++) {
           c = c.parentElement;
-          if (c.querySelectorAll('[role="article"]').length > 1) break;  // now it holds other comments too
+          if (c.querySelectorAll('article, [role="article"]').length > 1) break;  // now it holds other comments too
           const t = norm(c.textContent);
           if (t.length > probe.length + 500) break;
           if (t.indexOf(probe) !== -1) { if (t.indexOf('declined') !== -1) return true; break; }
@@ -3077,12 +3544,12 @@ class FacebookWorker:
         rid = re.search(r"[?&]reply_comment_id=(\d+)", url or "")
         tries = []  # (selector, pick_last)
         if rid:
-            tries.append((f'div[role="article"][aria-label^="Reply by"]:has(a[href*="reply_comment_id={rid.group(1)}"])', True))
+            tries.append((f':is(article, div[role="article"])[aria-label^="Reply by"]:has(a[href*="reply_comment_id={rid.group(1)}"])', True))
         elif cid:
-            tries.append((f'div[role="article"][aria-label^="Comment by"]:has(a[href*="comment_id={cid.group(1)}"])', False))
+            tries.append((f':is(article, div[role="article"])[aria-label^="Comment by"]:has(a[href*="comment_id={cid.group(1)}"])', False))
         nm = (name or "").strip().replace("\\", " ").replace('"', " ")
         if nm:
-            tries.append((f'div[role="article"][aria-label*="Comment by {nm}" i], div[role="article"][aria-label*="Reply by {nm}" i]', False))
+            tries.append((f':is(article, div[role="article"])[aria-label*="Comment by {nm}" i], :is(article, div[role="article"])[aria-label*="Reply by {nm}" i]', False))
         for i in range(max(1, rounds)):
             if i in (0, 3):
                 self._open_reel_comments(page)
@@ -3122,30 +3589,26 @@ class FacebookWorker:
       for (const b of document.querySelectorAll('[contenteditable="true"]')) b.setAttribute('data-lh-old', '1');
     }"""
 
-    # Pick the VISIBLE box to type in and mark it. mode "reply" (after pressing Reply) or "post".
-    _PICK_BOX_JS = r"""(mode) => {
+    # Reply-box fallback when PICK_BOX_JS finds no reply/blank-labelled
+    # box: Facebook often labels the reply editor "Comment as <name>",
+    # which no label rule can tell from the post box — but it is the
+    # box that just APPEARED (no data-lh-old) or holds the cursor.
+    _FRESH_BOX_JS = r"""() => {
       const visible = (e) => { const r = e.getBoundingClientRect(); return r.width > 40 && r.height > 8 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
       const label = (e) => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('aria-placeholder') || '')).toLowerCase().trim();
+      const composer = /what'?s on your mind|create (a )?post|write something|share (an? )?(update|photo|post)|add a caption/;
       const boxes = Array.from(document.querySelectorAll('[contenteditable="true"]'))
-        .filter(e => visible(e) && !/^message\b|search/.test(label(e)));
-      let hit = null;
-      if (mode === 'reply') {
-        const art = document.querySelector('[data-lh-art="1"]');
-        const under = (e) => { if (!art) return 1e9; const d = e.getBoundingClientRect().top - art.getBoundingClientRect().bottom; return d > -80 && d < 320 ? Math.abs(d) : 1e9; };
-        const nearest = (list) => list.slice().sort((a, b) => under(a) - under(b))[0] || null;
-        const fresh = boxes.filter(e => !e.hasAttribute('data-lh-old'));
-        const act = document.activeElement;
-        hit = (fresh.length ? nearest(fresh) : null)
-          || (act && boxes.indexOf(act) !== -1 && !/^write a (public )?comment/.test(label(act)) ? act : null)
-          || boxes.filter(e => /^reply/.test(label(e))).pop()
-          || nearest(boxes.filter(e => under(e) < 1e9));
-      } else {
-        let own = boxes.filter(e => !/^reply/.test(label(e)) && !e.closest('[role="article"][aria-label^="Comment by"],[role="article"][aria-label^="Reply by"]'));
-        const inDialog = own.filter(e => e.closest('[role="dialog"]'));
-        if (inDialog.length) own = inDialog;
-        hit = own.filter(e => /comment|answer/.test(label(e))).pop() || own.pop() || null;
-      }
+        .filter(e => visible(e) && !composer.test(label(e)) && !/^(message|search)\b/.test(label(e)));
+      const art = document.querySelector('[data-lh-art="1"]');
+      const under = (e) => { if (!art) return 1e9; const d = e.getBoundingClientRect().top - art.getBoundingClientRect().bottom; return d > -80 && d < 320 ? Math.abs(d) : 1e9; };
+      const nearest = (list) => list.slice().sort((a, b) => under(a) - under(b))[0] || null;
+      const fresh = boxes.filter(e => !e.hasAttribute('data-lh-old'));
+      const act = document.activeElement;
+      const hit = (fresh.length ? nearest(fresh) : null)
+        || (act && boxes.indexOf(act) !== -1 && !/^write a (public )?comment/.test(label(act)) ? act : null)
+        || nearest(boxes.filter(e => under(e) < 1e9));
       if (!hit) return false;
+      for (const b of document.querySelectorAll('[data-lh-box]')) b.removeAttribute('data-lh-box');
       hit.setAttribute('data-lh-box', '1');
       return true;
     }"""
@@ -3159,29 +3622,73 @@ class FacebookWorker:
       return true;
     }"""
 
-    # Is our text really on the page as a comment (NOT just still sitting in the box)?
+    # Is our text really on the page as a comment (NOT just still
+    # sitting in the box, and NOT a sidebar/preview copy)? "shown" is
+    # scoped to OUR article (both article forms) or, when Facebook
+    # renders it without an article wrapper, the smallest comment-area
+    # element holding it outside navigation/sidebar. "pending" is
+    # scoped to that article + adjacent siblings only — the old
+    # page-wide pending word let another held comment condemn ours,
+    # and a page-wide shown let a preview clear an unsent comment.
     _COMMENT_STATE_JS = r"""(probe) => {
       const norm = (t) => (t || '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
       const outside = (root) => { const c = root.cloneNode(true); c.querySelectorAll('[contenteditable="true"]').forEach(n => n.remove()); return c.textContent || ''; };
       const box = document.querySelector('[data-lh-box="1"]');
-      const body = document.body;
+      let ours = null;
+      for (const a of document.querySelectorAll('article, div[role="article"]')) {
+        if (probe && norm(outside(a)).indexOf(probe) !== -1) { ours = a; break; }
+      }
+      if (!ours && probe) {
+        let best = null;
+        for (const e of document.querySelectorAll('[role="dialog"] div, [role="dialog"] span, [role="main"] div, [role="main"] span')) {
+          if (e.closest('[role="navigation"], [role="complementary"], [role="banner"], [contenteditable="true"]')) continue;
+          if (e.querySelector('[contenteditable="true"]')) continue;
+          const t = norm(e.textContent);
+          if (t.indexOf(probe) === -1 || t.length > probe.length + 300) continue;
+          if (!best || t.length < norm(best.textContent).length) best = e;
+        }
+        ours = best;
+      }
+      const sibs = ours ? [ours.previousElementSibling, ours.nextElementSibling]
+        .filter(s => s && !s.querySelector('article, div[role="article"]'))
+        .filter(s => /^\s*(pending|your comment is pending|waiting for|submitted for approval|pending approval)\b/i.test(s.innerText || '')
+          && (s.innerText || '').trim().length <= 80)
+        .map(s => s.innerText || '') : [];
+      const scopedPendingText = ours ? ((ours.innerText || '') + ' ' + sibs.join(' ')) : '';
       return {
-        shown: norm(outside(body)).indexOf(probe) !== -1,
+        shown: !!ours,
         inBox: !!box && norm(box.textContent).indexOf(probe) !== -1,
-        pending: /\bpending\b|submitted for approval|waiting for (admin )?approval/i.test(body.innerText || ''),
-        pendingNotice: /your comment is pending|pending (admin )?approval|submitted for approval|waiting for (admin )?approval/i.test(body.innerText || ''),
+        pending: /\bpending\b|submitted for approval|waiting for (admin )?approval/i.test(scopedPendingText),
+        pendingNotice: /your comment is pending|pending (admin )?approval|submitted for approval|waiting for (admin )?approval/i.test(document.body.innerText || ''),
+        hrefs: ours ? Array.from(ours.querySelectorAll('a[href]')).map(x => x.getAttribute('href') || '') : [],
       };
     }"""
 
     def _pick_box(self, page, mode: str, ctx, tries: int = 16):
+        """The visible box to type in, marked data-lh-box.
+
+        comment_links.PICK_BOX_JS is the picker (it excludes the
+        "What's on your mind?" post composer, message and search
+        boxes). Reply mode falls back to the just-appeared/cursor
+        box when Facebook labels the reply editor "Comment as
+        <name>", which no label rule can identify.
+        """
+        import comment_links
+
         for _ in range(tries):
             if _should_stop(ctx):
                 return None
             try:
-                if page.evaluate(self._PICK_BOX_JS, mode):
+                if page.evaluate(comment_links.PICK_BOX_JS, mode):
                     return page.locator('[data-lh-box="1"]').first
             except Exception:
                 pass
+            if mode == "reply":
+                try:
+                    if page.evaluate(self._FRESH_BOX_JS):
+                        return page.locator('[data-lh-box="1"]').first
+                except Exception:
+                    pass
             page.wait_for_timeout(500)
         return None
 
@@ -3230,7 +3737,7 @@ class FacebookWorker:
     def _why_no_box(self, page) -> str:
         try:
             low = (page.inner_text("body") or "").lower().replace("\u2019", "'")
-            empty = page.locator('[role="article"], [contenteditable="true"]').count() == 0
+            empty = page.locator('article, [role="article"], [contenteditable="true"]').count() == 0
         except Exception:
             low, empty = "", False
         # the same words also appear inside shared posts: believe them only on an empty page
@@ -3254,9 +3761,18 @@ class FacebookWorker:
         page.evaluate(self._FOLLOW_CURSOR_JS)
 
     def _ours_pending(self, page, text: str, ctx, name: str = "") -> bool:
-        """True when our comment's own article carries a Pending marker
-        (article-scoped, so a pending notice elsewhere on the page does
-        not condemn it). Best effort; never raises."""
+        """True when OUR comment's article (or an adjacent sibling)
+        carries a Pending marker. Collapsed replies are expanded
+        first. Article-scoped only: a pending word elsewhere on the
+        page never condemns ours. Best effort; never raises."""
+        try:
+            import comment_links
+
+            got = comment_links.read_ours(page, text, getattr(page, "url", "") or "")
+            if got:
+                return bool(got.get("ours_pending"))
+        except Exception:
+            pass
         try:
             got = page.evaluate(self._COMMENT_ARTICLES_JS,
                                 {"name": (ctx or {}).get("profile_name") or name or "",
@@ -3265,18 +3781,29 @@ class FacebookWorker:
         except Exception:
             return False
 
-    def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> tuple[bool, str]:
+    def post_comment(self, page, url: str, text: str, name: str, is_post_author: bool, ctx) -> CommentResult:
         """Reply under the lead's comment (or comment on their post, mentioning
         them). Types like a person, then verifies the comment is on the page
-        (outside the typing box). Never raises. Returns (ok, detail)."""
+        in OUR article (outside the typing box, pending scoped to that
+        article + adjacent siblings). Never raises.
+
+        Returns CommentResult {ok, detail, posted_url, pending} — also
+        unpacks/compares as the legacy (ok, detail) tuple.
+
+        ctx honoured: ``target_mode`` ("post" uses the post's comment
+        box), ``article_search_rounds`` (bounded article hunt, default
+        comment_links.ARTICLE_SEARCH_ROUNDS=3, was 8 rounds forever),
+        ``fallback_to_post_box`` (article/reply box not found -> the
+        post's own comment box instead of failing).
+        """
         if _should_stop(ctx):
-            return False, "stopped"
+            return CommentResult(False, "stopped")
         try:
             _pace(ctx)
             if not url or not self._load(page, url, ctx, "post_comment"):
-                return False, "page did not load"
+                return CommentResult(False, "page did not load")
             if self._check_block(page, ctx):
-                return False, "blocked"
+                return CommentResult(False, "blocked")
             self.dismiss_known_popups(page, ctx)
             page.wait_for_timeout(2500)
             text = re.sub(r"\s+", " ", text or "").strip()  # a line break would press Enter too early
@@ -3288,21 +3815,51 @@ class FacebookWorker:
                 except Exception:
                     pass
 
-            if is_post_author:
+            def posted_url_of(got) -> str:
+                try:
+                    import comment_links
+
+                    posted = comment_links.extract_permalink(
+                        (got or {}).get("hrefs") or [], url)
+                    return posted if comment_links.has_comment_id(posted) else ""
+                except Exception:
+                    return ""
+
+            ctx = ctx or {}
+            post_mode = bool(is_post_author) or ctx.get("target_mode") == "post"
+            fallback = bool(ctx.get("fallback_to_post_box"))
+            try:
+                rounds = int(ctx.get("article_search_rounds") or 3)
+            except (TypeError, ValueError):
+                rounds = 3
+            rounds = max(1, min(rounds, 8))
+
+            box = None
+            if post_mode:
                 box = self._open_post_box(page, ctx)
                 if box is None:
                     snap("comment-box-not-found")
-                    return False, self._why_no_box(page)
+                    return CommentResult(False, self._why_no_box(page))
             else:
-                art = self._find_comment_article(page, url, name, ctx)
-                if art is None:
-                    snap("comment-not-found")
-                    return False, "their comment was not found on the page"
-                box = self._open_reply_box(page, art, ctx)
+                art = self._find_comment_article(page, url, name, ctx, rounds=rounds)
+                if art is not None:
+                    box = self._open_reply_box(page, art, ctx)
+                if box is None and fallback:
+                    # Their article/reply box could not be found in the
+                    # bounded search: comment on the post itself rather
+                    # than hunting forever and never posting.
+                    _note(ctx, "reply target not found - falling back to the post comment box")
+                    box = self._open_post_box(page, ctx)
                 if box is None:
+                    if art is None:
+                        snap("comment-not-found")
+                        return CommentResult(False, "their comment was not found on the page")
                     snap("reply-box-not-found")
                     why = self._why_no_box(page)
-                    return False, "the Reply box under their comment did not open" if why == "comment box not found" else why
+                    return CommentResult(
+                        False,
+                        "the Reply box under their comment did not open"
+                        if why == "comment box not found" else why)
             self._focus_box(page, box)
             try:
                 self._human_type(page, text)
@@ -3324,7 +3881,7 @@ class FacebookWorker:
                     page.wait_for_timeout(900)
             if probe and not state().get("inBox"):
                 snap("comment-not-typed")
-                return False, "the text did not go into the comment box (nothing was sent)"
+                return CommentResult(False, "the text did not go into the comment box (nothing was sent)")
             page.keyboard.press("Enter")
             got = {}
             for i in range(24):
@@ -3334,17 +3891,44 @@ class FacebookWorker:
                     page.wait_for_timeout(6000)  # a refusal appears a few seconds later
                     if self.comment_declined(page, text):
                         snap("comment-declined")
-                        return False, DECLINED_COMMENT
-                    # The text showing is NOT proof it published: Facebook
-                    # shows a held comment to its author with a Pending
-                    # marker. Only a comment with no pending marker anywhere
-                    # near it (page notice or its own article) counts.
-                    if state().get("pending") or self._ours_pending(page, text, ctx, name):
+                        return CommentResult(False, DECLINED_COMMENT)
+                    # Expand collapsed replies, then re-read scoped:
+                    # the text showing is NOT proof it published —
+                    # Facebook shows a held comment to its author with
+                    # a Pending marker on its article/adjacent sibling.
+                    try:
+                        import comment_links
+
+                        comment_links.expand_replies(page)
+                    except Exception:
+                        pass
+                    got = state()
+                    if got.get("pending") or self._ours_pending(page, text, ctx, name):
                         snap("comment-pending")
-                        return False, PENDING_COMMENT
-                    return True, "comment posted"
-                if i == 6 and got.get("inBox"):
-                    try:  # Enter was swallowed: press the box's own send button once
+                        return CommentResult(False, PENDING_COMMENT,
+                                             posted_url_of(got), pending=True)
+                    return CommentResult(True, "comment posted", posted_url_of(got))
+                if i == 3 and got.get("inBox"):
+                    # Enter left the text in the box (mention
+                    # autocomplete swallowed it, or Enter-to-send is
+                    # off): press the box's own Comment/Reply button
+                    # BEFORE any Enter retry.
+                    try:
+                        import comment_links
+
+                        if comment_links.click_send_button(page):
+                            _note(ctx, "Enter left the comment in the box - pressed its send button")
+                        else:
+                            raise RuntimeError("no send button")
+                    except Exception:
+                        try:
+                            self._focus_box(page, page.locator('[data-lh-box="1"]').first)
+                            page.keyboard.press("End")
+                            page.keyboard.press("Enter")
+                        except Exception:
+                            pass
+                if i == 8 and got.get("inBox"):
+                    try:  # still sitting there: one last Enter retry
                         self._focus_box(page, page.locator('[data-lh-box="1"]').first)
                         page.keyboard.press("End")
                         page.keyboard.press("Enter")
@@ -3352,18 +3936,19 @@ class FacebookWorker:
                         pass
             snap("comment-unconfirmed")
             if got.get("inBox"):
-                return False, "the comment was typed but Facebook did not send it"
-            if got.get("pending") and (got.get("shown") or got.get("pendingNotice")):
-                # Our text is on the page with a Pending marker, or
-                # Facebook shows a submission notice ("Your comment is
-                # pending approval"): held for approval, never
-                # published. Without either, the pending words may
-                # belong to something else entirely.
-                return False, PENDING_COMMENT
-            return False, "sent but not confirmed - open it on Facebook and check before retrying"
+                return CommentResult(False, "the comment was typed but Facebook did not send it")
+            if got.get("pending") or got.get("pendingNotice"):
+                # Scoped pending on our article/sibling, or Facebook's
+                # own submission notice ("Your comment is pending
+                # approval"): held for approval, never published. A
+                # generic pending word elsewhere on the page no
+                # longer counts either way.
+                return CommentResult(False, PENDING_COMMENT,
+                                     posted_url_of(got), pending=True)
+            return CommentResult(False, "sent but not confirmed - open it on Facebook and check before retrying")
         except Exception as exc:  # noqa: BLE001
             _note(ctx, f"post comment failed: {exc}")
-            return False, str(exc)
+            return CommentResult(False, str(exc))
 
     # ---- Stable mode: the agent's own post / story (stable_mode.py) ----
     def _stable_snap(self, page, tag, ctx):
@@ -4048,26 +4633,18 @@ class FacebookWorker:
             return False
 
     def _find_sent_thread(self, page, ctx, text):
-        """The chat we just wrote in: the inbox row whose last line is 'You: <our text>'."""
-        probe = re.sub(r"\s+", " ", (text or "")).strip()[:25].lower()
-        parts = ((ctx or {}).get("profile_name") or "").split()
-        first = parts[0].lower() if parts else ""
-        if not probe:
-            return None
+        """The chat we just wrote in: the inbox row whose last line is
+        'You: <our text>'. The preview shows the message BEGINNING, so
+        matching probes the head (selfheal.inbox_row_has_text)."""
+        name = (ctx or {}).get("profile_name") or ""
         for _ in range(4):
             try:
                 rows = self.read_messenger_threads(page, ctx, "inbox")
             except Exception:
                 rows = []
-            for r in rows:
-                last = re.sub(r"\s+", " ", (r.get("last_text") or "")).lower()
-                if (
-                    last.startswith("you:")
-                    and probe in last
-                    and r.get("thread_url")
-                    and (not first or first in (r.get("name") or "").lower())
-                ):
-                    return r["thread_url"]
+            url = selfheal.inbox_row_has_text(rows, name, text)
+            if url:
+                return url
             try:
                 page.wait_for_timeout(3000)
             except Exception:
@@ -4086,10 +4663,11 @@ class FacebookWorker:
             page.wait_for_timeout(int(d * 1000))
 
     def _wait_composer(self, page):
-        """Wait for the message box; press Continue if a secured-chat screen blocks it."""
+        """Wait for the conversation pane's message box (never a docked
+        popup's); press Continue if a secured-chat screen blocks it."""
         for _ in range(25):
             try:
-                if page.locator('div[contenteditable="true"]').count() > 0:
+                if self._messenger_composer(page) is not None:
                     break
                 cont = page.locator(
                     'div[role="button"]:has-text("Continue"), button:has-text("Continue")'
@@ -4104,14 +4682,17 @@ class FacebookWorker:
                 time.sleep(1)
 
     def _body_after_send(self, page, text):
-        """Page text after reload; waits (and presses Continue) until the sent message shows."""
+        """Page text after reload; waits (and presses Continue) until the
+        sent message's HEAD shows. Degraded fallback only — structured
+        verification (_verify_sent_in_thread) is the real proof, and it
+        still requires head AND tail before counting a send."""
 
         def norm(s):
             s = (s or "").replace("\u2019", "'").replace("\u2018", "'")
             s = s.replace("\u201c", '"').replace("\u201d", '"')
             return re.sub(r"\s+", " ", s)
 
-        probe = norm(text).strip()[-40:]
+        probe = norm(text).strip()[:40]
         body = ""
         for _ in range(20):
             try:

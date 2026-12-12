@@ -193,7 +193,7 @@ def test_legacy_active_chat_start_is_not_regated(monkeypatch):
 
 # --------------------------------------------------------------------- C
 
-def test_comment_monitoring_priority_pass_and_browser_queue(monkeypatch):
+def test_comment_monitoring_due_based_background_pass(monkeypatch):
     db.upsert_chat_thread("t1", "acc-a", "https://www.facebook.com/ali.raza",
                           "Ali", "comment", "help", status="commenting")
     db.upsert_comment_action("t1", account_id="acc-a", state="posted",
@@ -202,8 +202,8 @@ def test_comment_monitoring_priority_pass_and_browser_queue(monkeypatch):
     seen = {}
     monkeypatch.setattr(comment_flow, "draft_pass", lambda note=None, account_id=None: 0)
     monkeypatch.setattr(comment_flow, "monitor_pass",
-                        lambda worker, page, note=None, priority=False, account_id=None:
-                        seen.update(priority=priority, account_id=account_id) or {"checked": 1})
+                        lambda worker, page, note=None, priority=False, account_id=None, tab=None:
+                        seen.update(priority=priority, account_id=account_id, tab=tab) or {"checked": 1})
 
     class FakeBrowser:
         def run_with_page(self, account, headed, fn, priority=None, tab="work", **kwargs):
@@ -213,8 +213,11 @@ def test_comment_monitoring_priority_pass_and_browser_queue(monkeypatch):
     monkeypatch.setattr(main, "BROWSER", FakeBrowser())
     summary = main._comment_pass_once()
     assert summary["monitored"] == 1
-    assert seen["priority"] is True
-    assert seen["browser_priority"] == main.PRIORITY_CHAT
+    # Deep-fix: posting first, monitoring due-based at background
+    # priority on the HOME tab (never Messenger folders there).
+    assert seen["priority"] is False
+    assert seen["tab"] == "home"
+    assert seen["browser_priority"] == main.PRIORITY_BACKGROUND
 
 
 def test_messenger_watcher_reply_ingested_priority_without_breaking_drafter():

@@ -92,19 +92,17 @@ def test_slug_first_name_from_people_url():
     assert friend_request.slug_first_name("https://www.facebook.com/profile.php?id=123") == ""
 
 
-def test_both_scans_miss_the_button_without_the_slug_but_find_it_with_it():
-    """The live fault, reproduced: with a decoy h1 first in the DOM
-    and a name block holding extra text, neither scan ties the
-    "Add Friend Priya Sharma" button to her — both report nothing.
-    The link itself names her, so the slug finds it."""
+def test_header_scan_finds_exact_add_friend_despite_decoy_h1():
+    """Deep-fix: an exact visible "Add Friend Priya Sharma" is never
+    vetoed by a decoy h1 / non-standalone name block (the Priya live
+    fault). The header scan finds it even without the slug."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         b = p.chromium.launch()
         page = b.new_page(viewport={"width": 1280, "height": 800})
         _priya_page(page)
-        assert friend_request._look(page) == "", "geometry scan must miss this header (decoy h1)"
-        assert friend_request._look_anywhere(page) == "", "header scan must miss it too (name not standalone)"
+        assert friend_request._look_anywhere(page) == "add"
         assert friend_request._look_anywhere(page, "priya") == "add"
         assert friend_request._scan(page, "priya") == {"add"}
         # The People-You-May-Know card below the tabs is never the

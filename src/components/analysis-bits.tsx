@@ -21,6 +21,22 @@ export const writeLS = (k: string, v: string) => {
 };
 
 export function toLead(m: AnalysisMatch, accountId: string, query = ""): Lead {
+  // Preserve the match KIND end-to-end. A member/reactor wrote no
+  // comment: mapping them to quoteWhere "comment" (the old code) made
+  // the agent hunt for their nonexistent comment forever instead of
+  // using the post's comment box, and quoting the scan reason as
+  // their words broke the member prompt. Role wins over `where`
+  // (legacy member matches carry where:"comment"); a reply stays a
+  // reply. Lead.quoteWhere in types.ts still lists only
+  // post|comment|reaction — widen it to include "member"|"reply"
+  // (integration); the runtime value is already correct here.
+  const kind =
+    m.role === "member" ? "member"
+    : m.role === "reactor" || m.where === "reaction" ? "reaction"
+    : m.where === "post" || m.role === "poster" ? "post"
+    : m.where === "reply" ? "reply"
+    : "comment";
+  const wroteNothing = kind === "member" || kind === "reaction";
   return {
     id: `lead-${crypto.randomUUID()}`,
     name: m.name,
@@ -28,19 +44,22 @@ export function toLead(m: AnalysisMatch, accountId: string, query = ""): Lead {
     priority: "other",
     ...(m.category ? { category: m.category } : {}),
     reason: `Match ${m.score}% — ${m.reason}`,
-    // Member-scan quote is scraped profile text; keep the clean reason.
-    quotedComment: m.role === "member" ? m.reason : m.quote,
+    // Member: they wrote nothing — quotedComment stays empty and the
+    // scan reason lives only in `reason` (background, never quoted
+    // back as their words). Reaction: the quote is the POST text
+    // they reacted to, which the reaction prompt frames as such.
+    quotedComment: kind === "member" ? "" : m.quote,
     sourcePostId: `agent:${m.postId}`,
     sourcePostUrl: m.postUrl,
     sourcePostTitle: m.postTitle,
     accountId,
     status: "new",
-    quoteWhere: m.where === "post" ? "post" : m.where === "reaction" ? "reaction" : "comment",
-    contextText: m.role === "member" ? "" : (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
+    quoteWhere: kind as Exclude<Lead["quoteWhere"], undefined>,
+    contextText: wroteNothing && kind === "member" ? "" : (m.reference?.postText || m.reference?.parentText || "").slice(0, 300),
     firstMessageState: "pending",
     ...(query ? { query } : {}),
-    ...((m.commentUrl || m.reference?.commentUrl) ? { commentUrl: (m.commentUrl || m.reference?.commentUrl) as string } : {}),
-    ...(m.commentId ? { commentId: m.commentId } : {}),
+    ...(!wroteNothing && (m.commentUrl || m.reference?.commentUrl) ? { commentUrl: (m.commentUrl || m.reference?.commentUrl) as string } : {}),
+    ...(!wroteNothing && m.commentId ? { commentId: m.commentId } : {}),
   };
 }
 

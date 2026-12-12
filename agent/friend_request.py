@@ -8,6 +8,26 @@ skip instead of guessing: sent | already (pending) | friends | blocked |
 unavailable | follow | failed. "follow" means the profile shows a Follow
 button instead of Add friend — no request can be sent, and that is not a
 problem: the approach proceeds without one (comment / Messenger).
+
+Deep fix (12 Dec live faults, Priya Sharma): the visible Add friend
+button was never pressed because the scan vetoed its own button —
+a concatenated username slug ("priyasharma") never matched the name
+in the aria label, a name block holding extra text ("Priya Sharma ·
+1.2K friends") failed an entire-text-equals header check, a decoy
+h1 ("Home") vetoed the real name, an aria suffix ("Add friend
+button") counted as somebody else, Follow rendered before Add
+friend and the first scan's follow verdict was permanent, a
+Follow+Add pair hidden in the "..." menu was never opened, a bare
+"Cancel" counted as a sent request, and the click ladder clicked
+the first (hidden) marked match. The scan below fixes each of
+those: the known profile name (ctx["profile_name"]) and the link
+slug are matched word-by-word (joined forms included), the header
+check is contains-not-equals, decoy headings are ignored, generic
+aria suffixes are stripped, an exact visible "Add friend" is only
+vetoed when another label names a different person than the known
+owner, kinds are polled until stable before a follow verdict, the
+overflow menu is checked before giving up as follow, and clicks
+land on the first VISIBLE marked button.
 """
 
 from __future__ import annotations
@@ -22,15 +42,12 @@ import shots
 DAILY_CAP = 20
 
 
-def slug_first_name(profile_url: str) -> str:
-    """The profile owner's first name from the link itself, when the
-    page header does not say it plainly: /people/Priya-Sharma/<id>
-    -> "priya", /priya.sharma -> "priya". "" when the link carries
-    no name (profile.php?id=...). The live Priya Sharma fault: the
-    header scan could not tie the "Add Friend Priya Sharma" button
-    to her because the h1 was missing / a decoy and the name block
-    held extra text, so the button was reported "not found" although
-    it was visibly there — the link itself names her."""
+def slug_name(profile_url: str) -> str:
+    """The profile owner's name as the link itself spells it:
+    /people/Priya-Sharma/<id> -> "priya sharma", /priya.sharma ->
+    "priya sharma", /priyasharma -> "priyasharma" (one joined token;
+    the scan matches joined forms against spaced names). "" when
+    the link carries no name (profile.php?id=...)."""
     from urllib.parse import urlparse
 
     try:
@@ -43,68 +60,146 @@ def slug_first_name(profile_url: str) -> str:
     elif len(parts) == 1 and parts[0].lower() not in ("friends", "groups", "pages", "me", "profile.php"):
         slug = parts[0]
     slug = (slug or "").replace(".", " ").replace("_", " ").replace("-", " ").strip().lower()
-    return slug.split(" ")[0] if slug.split(" ") else ""
+    return " ".join(slug.split())
 
 
-# The profile's own button: next to the name at the top, above the tabs, and not
-# labelled with somebody else's name ("people you may know" cards).
-# arg.slug: the owner's first name from the profile link itself (see
-# slug_first_name) — the fallback when the page header does not say the
-# name plainly (no h1, a decoy h1, or a name block holding extra text).
-_FIND_JS = r"""(arg) => {
+def slug_first_name(profile_url: str) -> str:
+    """First name from the link slug (kept for existing callers)."""
+    name = slug_name(profile_url)
+    return name.split(" ")[0] if name else ""
+
+
+# Shared scan body. Two windows over the same label matching:
+#  - geometry (_FIND_JS, marker data-lh-fr): around the h1 name;
+#  - header (_FIND_ANYWHERE_JS, marker data-lh-fr-any): everything
+#    above the profile tabs, so a decoy h1 / re-rendered header
+#    cannot shrink the window to nothing. People-you-may-know cards
+#    sit BELOW the tabs, so their buttons are never the profile's.
+# arg: {slug, profileName} — either may be '' (older callers).
+def _find_js(marker: str, anywhere: bool) -> str:
+    return r"""(arg) => {
   const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
-  const slugFirst = ((arg || {}).slug || '').toLowerCase().replace(/[^a-z]+/g, ' ').trim().split(' ')[0] || '';
+  const words = (t) => norm(t).split(' ').filter(Boolean);
   const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
-  for (const e of document.querySelectorAll('[data-lh-fr]')) e.removeAttribute('data-lh-fr');
-  const h1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !/^(notifications|chats|facebook)?$/.test(norm(h.innerText))).shift();
+  const MARKER = '__MARKER__';
+  for (const e of document.querySelectorAll('[' + MARKER + ']')) e.removeAttribute(MARKER);
   const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top);
-  let first = '', top, limit, low;
-  if (h1) {
-    first = norm(h1.innerText).split(' ')[0];
-    top = h1.getBoundingClientRect().top;
-    limit = Math.min(tabs.filter(y => y > top)[0] || 1e9, top + 450);
-    low = top - 150;
+  const tabTop = tabs.length ? Math.min(...tabs) : 1e9;
+  // Decoy headings (the app chrome re-rendered into the page) are
+  // not the profile owner and must never veto the real name.
+  const DECOY = new Set(['home', 'notifications', 'chats', 'facebook', 'menu', 'watch',
+    'marketplace', 'groups', 'gaming', 'feed', 'search', 'friends', 'profile', '']);
+  const h1s = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !DECOY.has(norm(h.innerText)));
+  const profileName = norm((arg || {}).profileName || '');
+  const slug = norm((arg || {}).slug || '');
+  // An h1 that shares no word with the known profile name is a
+  // decoy too (somebody else's heading left in the DOM).
+  const h1 = h1s.find(h => !profileName || words(h.innerText).some(w => words(profileName).includes(w))) || null;
+  let top, low, limit;
+  if (__ANYWHERE__) {
+    if (tabs.length) { low = tabTop - 650; limit = tabTop; top = tabTop - 120; }
+    else if (h1) { top = h1.getBoundingClientRect().top; low = top - 150; limit = top + 450; }
+    else if (profileName || slug) { low = -1e9; limit = 1e9; top = 0; }
+    else return '';
   } else {
-    // newer profiles have no h1: the header is what sits above the profile's tabs
-    if (!tabs.length) return '';
-    limit = Math.min(...tabs); top = limit - 120; low = limit - 450;
+    // Geometry window: tied to the first h1 as rendered (a decoy
+    // shrinks it — that is what the header scan exists for), but
+    // the decoy never enters the known-owner name matching below.
+    const anyH1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h))[0] || null;
+    if (anyH1) {
+      top = anyH1.getBoundingClientRect().top;
+      limit = Math.min(tabs.filter(y => y > top)[0] || 1e9, top + 450);
+      low = top - 150;
+    } else {
+      if (!tabs.length) return '';
+      limit = tabTop; top = limit - 120; low = limit - 450;
+    }
   }
-  // The button may name the owner by the h1 name OR by the link slug:
-  // a decoy h1 ("Home") must not veto the slug, and a username
-  // slug must not veto a real h1 name. Either one matching ties the
-  // button to this profile.
-  const firsts = [first, slugFirst].filter(Boolean);
-  // without the h1, a button labelled with a name counts only when that name is written in the header
-  const inHeader = (who) => Array.from(document.querySelectorAll('span, div, h2, h3')).some(e => {
-    if (e.closest('[role="button"], button') || !seen(e) || norm(e.innerText) !== who) return false;
-    const y = e.getBoundingClientRect().top; return y >= low && y < limit;
-  });
+  // Who the owner is, from every source we have: the known profile
+  // name first, then the link slug, then a non-decoy h1.
+  const known = [profileName, slug, h1 ? norm(h1.innerText) : ''].filter(Boolean);
+  const knownFirsts = new Set(known.map(k => k.split(' ')[0]));
+  const knownJoined = new Set(known.map(k => k.replace(/ /g, '')));
+  const ownerKnown = known.length > 0;
+  // Header text blocks (name row etc.) for the contains check: a
+  // name block reading "Priya Sharma 1 2k friends" CONTAINS her
+  // name — it does not have to equal it.
+  const headerTexts = [];
+  for (const e of document.querySelectorAll('span, div, h1, h2, h3')) {
+    if (e.closest('[role="button"], button') || !seen(e)) continue;
+    // A container holding buttons is a card/row, not the name
+    // block: its text contains every name inside it and would
+    // "confirm" a people-you-may-know card as the owner.
+    if (e.querySelector('[role="button"], button')) continue;
+    const y = e.getBoundingClientRect().top;
+    if (y < low || y >= limit) continue;
+    const t = norm(e.innerText);
+    if (t && t.length <= 160 && !t.includes('add friend')) headerTexts.push(t);
+  }
+  const phraseIn = (text, phrase) => (' ' + text + ' ').includes(' ' + phrase + ' ');
+  const inHeader = (who) => !!who && headerTexts.some(t => phraseIn(t, who));
+  // Does a label's trailing name belong to the owner? Word-boundary
+  // matching throughout: full name as a phrase, first name as a
+  // whole word, or the joined form ("priyasharma" == "priya
+  // sharma" joined) for concatenated username slugs.
+  const nameIsOwners = (rest) => {
+    if (!rest) return true;
+    const rw = rest.split(' ');
+    if (known.some(k => rest === k || phraseIn(rest, k) || phraseIn(k, rest))) return true;
+    if (knownFirsts.has(rw[0])) return true;
+    if (knownJoined.has(rest.replace(/ /g, ''))) return true;
+    if (inHeader(rest)) return true;
+    return false;
+  };
+  // Generic aria suffixes are not a person: "Add friend button".
+  const GENERIC = new Set(['button', 'now', 'request']);
+  const stripGeneric = (rest) => {
+    const rw = rest.split(' ').filter(Boolean);
+    while (rw.length && GENERIC.has(rw[rw.length - 1])) rw.pop();
+    return rw.join(' ');
+  };
   // After a request goes out Facebook swaps the button to "Cancel
-  // request" / "Request sent" and shows "Following" — all mean sent.
-  // Aria and visible text are checked independently (aria may just say
-  // "Cancel" while the text says "Cancel request").
-  const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent', 'cancel']],
+  // request" / "Request sent" and shows "Following" — those mean
+  // sent. A BARE "Cancel" does not: it is also the dismiss button
+  // of dialogs that have nothing to do with a sent request.
+  const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent']],
                  ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']],
                  ['follow', ['follow']]];
   const found = [];
-  for (const [kind, words] of kinds) {
+  for (const [kind, phrases] of kinds) {
     let best = null, dist = 1e9;
     for (const b of document.querySelectorAll('[role="button"], button')) {
       if (!seen(b)) continue;
-      const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
-      const mine = (l, word) => l === word || (l.indexOf(word + ' ') === 0 && (firsts.length ? firsts.some(f => l.slice(word.length).indexOf(f) !== -1) : inHeader(l.slice(word.length + 1))));
-      // A label naming somebody else ("Add Friend Stranger") disqualifies
-      // the button even when its visible text is just "Add friend".
-      const other = (l, word) => l.indexOf(word + ' ') === 0 && !mine(l, word);
-      if (!words.some(w => labels.some(l => mine(l, w)) && !labels.some(l => other(l, w)))) continue;
       const y = b.getBoundingClientRect().top;
       if (y < low || y >= limit) continue;
+      const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+      let mine = false, otherPerson = false;
+      for (const l of labels) {
+        for (const word of phrases) {
+          if (l === word) { mine = true; continue; }
+          if (!l.startsWith(word + ' ')) continue;
+          const rest = stripGeneric(l.slice(word.length + 1));
+          if (!rest) { mine = true; continue; }
+          if (nameIsOwners(rest)) mine = true;
+          else otherPerson = true;
+        }
+      }
+      // An exact visible "Add friend" (etc.) is the profile's own
+      // button unless another label names a DIFFERENT person than
+      // the known owner (a people-you-may-know card). When the
+      // owner is unknown, a named label that is not in the header
+      // name block is still somebody else's card.
+      if (!mine || otherPerson) continue;
       if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
     }
-    if (best) { best.setAttribute('data-lh-fr', kind); found.push(kind); }
+    if (best) { best.setAttribute(MARKER, kind); found.push(kind); }
   }
   return found.join('+');
-}"""
+}""".replace("__MARKER__", marker).replace("__ANYWHERE__", "true" if anywhere else "false")
+
+
+_FIND_JS = _find_js("data-lh-fr", anywhere=False)
+_FIND_ANYWHERE_JS = _find_js("data-lh-fr-any", anywhere=True)
 
 
 # Plain profile-level states Facebook itself shows. Exact phrases only, so a
@@ -138,7 +233,8 @@ def page_state(page) -> str:
 # request went out. Any visible button that IS "Cancel request" /
 # "Request sent" / "Friend request sent" anywhere on the profile
 # page means sent — those labels do not appear on a profile that
-# has no pending request from this account.
+# has no pending request from this account. (Never a bare
+# "Cancel": that is a dialog dismiss, not a sent request.)
 _SENT_ANYWHERE_JS = r"""() => {
   const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
   const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
@@ -149,77 +245,6 @@ _SENT_ANYWHERE_JS = r"""() => {
     if (labels.some(l => sent.includes(l))) return 'sent';
   }
   return '';
-}"""
-
-
-# Second scan, geometry-free: the same label matching as _look,
-# but the window is the profile header itself — everything above
-# the profile's tabs (the "People you may know" cards sit BELOW
-# the tabs, so their Add friend buttons can never be mistaken for
-# the profile's own). This is the fallback when _look finds
-# nothing: live fault 11 Dec 2026 (Priya Sharma, Jenix Vedha
-# Manickam) — the button was visibly there, the agent reported
-# "did not find the Add friend button", and a manual click sent
-# the request at once. A geometry window tied to the first h1 /
-# tab positions can miss the header when Facebook re-renders it
-# (tabs move, the h1 is gone or a decoy h1 sits at the top), so a
-# "not found" must never be reported until this header scan has
-# also looked. Marks hits with data-lh-fr-any=<kind>.
-_FIND_ANYWHERE_JS = r"""(arg) => {
-  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
-  const slugFirst = ((arg || {}).slug || '').toLowerCase().replace(/[^a-z]+/g, ' ').trim().split(' ')[0] || '';
-  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
-  for (const e of document.querySelectorAll('[data-lh-fr-any]')) e.removeAttribute('data-lh-fr-any');
-  const h1 = Array.from(document.querySelectorAll('h1')).filter(h => seen(h) && !/^(notifications|chats|facebook)?$/.test(norm(h.innerText))).shift();
-  const tabs = Array.from(document.querySelectorAll('[role="tab"]')).filter(seen).map(t => t.getBoundingClientRect().top);
-  const tabTop = tabs.length ? Math.min(...tabs) : 1e9;
-  let first = '', top, low, limit;
-  if (h1) {
-    first = norm(h1.innerText).split(' ')[0];
-    top = h1.getBoundingClientRect().top;
-  } else {
-    top = tabTop - 120;
-  }
-  // The button may name the owner by the h1 name OR by the link slug:
-  // a decoy h1 ("Home") must not veto the slug, and a username
-  // slug must not veto a real h1 name. Either one matching ties the
-  // button to this profile.
-  const firsts = [first, slugFirst].filter(Boolean);
-  if (tabs.length) {
-    // Header = everything above the tabs (cover + name row). The
-    // h1 top is NOT trusted for the window: a decoy h1 at the top
-    // of the page would shrink it to nothing.
-    low = tabTop - 650;
-    limit = tabTop;
-  } else if (h1) {
-    low = top - 150;
-    limit = top + 450;
-  } else {
-    return '';
-  }
-  const inHeader = (who) => Array.from(document.querySelectorAll('span, div, h2, h3')).some(e => {
-    if (e.closest('[role="button"], button') || !seen(e) || norm(e.innerText) !== who) return false;
-    const y = e.getBoundingClientRect().top; return y >= low && y < limit;
-  });
-  const kinds = [['sent', ['cancel request', 'request sent', 'friend request sent', 'cancel']],
-                 ['friends', ['friends']], ['add', ['add friend']], ['following', ['following']],
-                 ['follow', ['follow']]];
-  const found = [];
-  for (const [kind, words] of kinds) {
-    let best = null, dist = 1e9;
-    for (const b of document.querySelectorAll('[role="button"], button')) {
-      if (!seen(b)) continue;
-      const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
-      const mine = (l, word) => l === word || (l.indexOf(word + ' ') === 0 && (firsts.length ? firsts.some(f => l.slice(word.length).indexOf(f) !== -1) : inHeader(l.slice(word.length + 1))));
-      const other = (l, word) => l.indexOf(word + ' ') === 0 && !mine(l, word);
-      if (!words.some(w => labels.some(l => mine(l, w)) && !labels.some(l => other(l, w)))) continue;
-      const y = b.getBoundingClientRect().top;
-      if (y < low || y >= limit) continue;
-      if (Math.abs(y - top) < dist) { best = b; dist = Math.abs(y - top); }
-    }
-    if (best) { best.setAttribute('data-lh-fr-any', kind); found.push(kind); }
-  }
-  return found.join('+');
 }"""
 
 
@@ -244,6 +269,36 @@ _HEADER_BUTTONS_JS = r"""() => {
 }"""
 
 
+# Facebook sometimes answers an Add friend click with a dialog
+# ("Send friend request?" / "How do you know X?") whose Send /
+# Confirm button is the actual send. Mark that button — only
+# inside a dialog, or a container that talks about the friend
+# request, never a stray Confirm elsewhere on the page.
+_DIALOG_CONFIRM_JS = r"""() => {
+  const norm = (t) => (t || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})) && !e.closest('[aria-hidden="true"]'); };
+  for (const e of document.querySelectorAll('[data-lh-fr-confirm]')) e.removeAttribute('data-lh-fr-confirm');
+  const ok = ['send', 'confirm', 'send request', 'confirm request', 'send friend request'];
+  for (const b of document.querySelectorAll('[role="button"], button')) {
+    if (!seen(b)) continue;
+    const labels = [norm(b.getAttribute('aria-label')), norm(b.innerText)].filter(Boolean);
+    if (!labels.some(l => ok.includes(l))) continue;
+    let inDialog = !!b.closest('[role="dialog"], [role="alertdialog"]');
+    if (!inDialog) {
+      let c = b;
+      for (let k = 0; k < 6 && c.parentElement; k++) {
+        c = c.parentElement;
+        if (norm(c.innerText).includes('friend request')) { inDialog = true; break; }
+      }
+    }
+    if (!inDialog) continue;
+    b.setAttribute('data-lh-fr-confirm', '1');
+    return true;
+  }
+  return false;
+}"""
+
+
 def _sent_anywhere(page) -> bool:
     try:
         return page.evaluate(_SENT_ANYWHERE_JS) == "sent"
@@ -251,20 +306,37 @@ def _sent_anywhere(page) -> bool:
         return False
 
 
-def _look_anywhere(page, slug: str = "") -> str:
-    """Header scan (see _FIND_ANYWHERE_JS): kinds present,
-    '+'-joined. '' when nothing was found or the scan failed."""
+def _evaluate_scan(page, js: str, slug: str, profile_name: str) -> str:
     try:
-        return page.evaluate(_FIND_ANYWHERE_JS, {"slug": slug}) or ""
+        return page.evaluate(js, {"slug": slug or "", "profileName": profile_name or ""}) or ""
     except TypeError:
         # A page-like object that takes no argument (test fakes):
-        # run the scan without the slug hint, exactly as before.
+        # run the scan without the hints, exactly as before.
         try:
-            return page.evaluate(_FIND_ANYWHERE_JS) or ""
+            return page.evaluate(js) or ""
         except Exception:
             return ""
     except Exception:
         return ""
+
+
+def _look(page, slug: str = "", profile_name: str = "") -> str:
+    """Kinds present, '+'-joined: add | sent | friends | following |
+    follow. "sent" = Cancel request / Request sent shown. "follow" =
+    a Follow button (no Add friend) — the profile takes no requests."""
+    if isinstance(slug, dict):  # tolerate a ctx-shaped second argument
+        profile_name = profile_name or str(slug.get("profile_name") or "")
+        slug = str(slug.get("slug") or "")
+    return _evaluate_scan(page, _FIND_JS, slug, profile_name)
+
+
+def _look_anywhere(page, slug: str = "", profile_name: str = "") -> str:
+    """Header scan (see _FIND_ANYWHERE_JS): kinds present,
+    '+'-joined. '' when nothing was found or the scan failed."""
+    if isinstance(slug, dict):
+        profile_name = profile_name or str(slug.get("profile_name") or "")
+        slug = str(slug.get("slug") or "")
+    return _evaluate_scan(page, _FIND_ANYWHERE_JS, slug, profile_name)
 
 
 def _describe_header(page) -> str:
@@ -278,41 +350,176 @@ def _describe_header(page) -> str:
     return f"buttons seen: {labels}" if labels else "no header buttons found"
 
 
-def _scan(page, slug: str = "") -> set:
+def _scan(page, slug: str = "", profile_name: str = "") -> set:
     """Union of the geometry scan and the header scan: kinds
     present on the profile header by either reading."""
     kinds = set()
-    for found in (_look(page, slug), _look_anywhere(page, slug)):
+    for found in (_look(page, slug, profile_name), _look_anywhere(page, slug, profile_name)):
         if found:
             kinds.update(found.split("+"))
     return kinds
 
 
+# Kinds that settle the question at once; follow/following alone
+# do not — Facebook renders Follow first and swaps Add friend in
+# a moment later, so a follow verdict needs a stable reading.
+_DECISIVE = {"add", "sent", "friends"}
+
+
+def _poll_kinds(page, slug: str, profile_name: str, max_polls: int) -> set:
+    """Scan until the kinds are decisive, or stable, or we run out
+    of polls. An empty reading keeps polling to the end (a slow PC
+    needs a while to draw the profile); a follow-only reading must
+    repeat unchanged several times before it is believed."""
+    kinds: set = set()
+    stable = 0
+    for i in range(max(1, max_polls)):
+        now = _scan(page, slug, profile_name)
+        if now & _DECISIVE:
+            return now
+        if now and now == kinds:
+            stable += 1
+            if stable >= 5:  # ~2.5s unchanged: Follow really is alone
+                return now
+        else:
+            stable = 0
+        kinds = now
+        if i + 1 < max_polls:
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+    return kinds
+
+
+def _click_marked(page, selector: str) -> bool:
+    """Click the first VISIBLE element matching selector: normal
+    click, then forced, then a JS click on the first visible match.
+    The old ladder clicked .first even when that match was the
+    hidden copy Facebook keeps in the DOM, so the visible button
+    was never pressed. Never raises."""
+    try:
+        loc = page.locator(selector)
+        count = loc.count()
+    except Exception:
+        count = 0
+    for force in (False, True):
+        for i in range(count):
+            try:
+                item = loc.nth(i)
+                if not item.is_visible():
+                    continue
+                if not force:
+                    try:
+                        item.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                item.click(timeout=5000, force=force)
+                return True
+            except Exception:
+                continue
+    if count == 0:
+        # A page-like object without count()/nth() (test fakes):
+        # the plain .first click is all it offers.
+        try:
+            page.locator(selector).first.click(timeout=5000)
+            return True
+        except Exception:
+            pass
+    try:
+        return page.evaluate(
+            "(sel) => { for (const b of document.querySelectorAll(sel)) {"
+            " const r = b.getBoundingClientRect();"
+            " if (r.width > 0 && r.height > 0 && !b.closest('[aria-hidden=\"true\"]'))"
+            " { b.click(); return true; } } return false; }",
+            selector) is True
+    except TypeError:
+        try:
+            return page.evaluate(
+                "() => { for (const b of document.querySelectorAll("
+                "'[data-lh-fr=\"add\"], [data-lh-fr-any=\"add\"], [data-lh-fr-confirm]')) {"
+                " const r = b.getBoundingClientRect();"
+                " if (r.width > 0 && r.height > 0) { b.click(); return true; } }"
+                " return false; }") is True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
 def _click_add_friend(page, worker) -> bool:
-    """Press the marked Add friend button. A bare locator click can
-    time out (or be swallowed by an overlay) while Playwright still
-    reports nothing — the live fault where the button was visible
-    and the agent never pressed it. So: the worker's own click
-    (normal, then forced), then a plain JS click on the marked
-    button as the last resort. Never raises."""
-    selector = '[data-lh-fr="add"], [data-lh-fr-any="add"]'
+    """Press the marked Add friend button (first visible match)."""
+    if _click_marked(page, '[data-lh-fr="add"], [data-lh-fr-any="add"]'):
+        return True
     try:
         click_first = getattr(worker, "_click_first_visible", None)
-        if callable(click_first) and click_first(page, (selector,)):
+        if callable(click_first) and click_first(
+                page, ('[data-lh-fr="add"]', '[data-lh-fr-any="add"]')):
             return True
     except Exception:
         pass
+    return False
+
+
+def _confirm_dialog(page) -> bool:
+    """Press Send/Confirm on a friend-request dialog if one is up."""
     try:
-        page.locator(selector).first.click(timeout=5000)
-        return True
-    except Exception:
-        pass
-    try:
-        return page.evaluate(
-            "() => { const b = document.querySelector('[data-lh-fr=\"add\"], [data-lh-fr-any=\"add\"]');"
-            " if (!b) return false; b.click(); return true; }") is True
+        marked = page.evaluate(_DIALOG_CONFIRM_JS)
     except Exception:
         return False
+    if marked is not True:
+        return False
+    return _click_marked(page, "[data-lh-fr-confirm]")
+
+
+_MENU_ADD_SELECTORS = (
+    'div[role="menuitem"]:has-text("Add friend")',
+    '[role="menu"] [role="button"]:has-text("Add friend")',
+    '[role="menu"] [aria-label^="Add friend" i]',
+    '[role="menuitem"][aria-label^="Add friend" i]',
+)
+_MORE_SELECTORS = tuple(getattr(chat_open, "_MORE_BUTTONS", ())) + (
+    'div[role="main"] [aria-label="See more options"]',
+    'div[role="main"] [aria-label*="more options" i]',
+)
+
+
+def _try_overflow_add(page, worker) -> bool:
+    """Open the profile "..." menu and press Add friend inside it.
+    Some profiles show Follow in the header and keep Add friend in
+    that menu; a follow verdict without looking there is wrong.
+    Returns True only when an Add friend item was pressed. A menu
+    that opened without one is closed again (Escape)."""
+    opened = False
+    try:
+        click_first = getattr(worker, "_click_first_visible", None)
+        if callable(click_first):
+            opened = bool(click_first(page, _MORE_SELECTORS))
+    except Exception:
+        opened = False
+    if not opened:
+        opened = _click_marked(page, ", ".join(_MORE_SELECTORS))
+    if not opened:
+        return False
+    try:
+        page.wait_for_timeout(1200)
+    except Exception:
+        pass
+    pressed = False
+    try:
+        click_first = getattr(worker, "_click_first_visible", None)
+        if callable(click_first):
+            pressed = bool(click_first(page, _MENU_ADD_SELECTORS))
+    except Exception:
+        pressed = False
+    if not pressed:
+        pressed = _click_marked(page, ", ".join(_MENU_ADD_SELECTORS))
+    if not pressed:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+    return pressed
 
 
 def _wait_ready(worker, page, ctx) -> None:
@@ -326,6 +533,11 @@ def _wait_ready(worker, page, ctx) -> None:
             wait_ready(page, ctx, timeout_s=10)
     except Exception:
         pass
+
+
+def _profile_name_of(ctx) -> str:
+    ctx = ctx or {}
+    return str(ctx.get("profile_name") or ctx.get("profileName") or "").strip()
 
 
 def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
@@ -345,26 +557,21 @@ def recheck_status(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         if shown == "blocked":
             return "failed", "Facebook says friend requests are blocked right now."
         _wait_ready(worker, page, ctx)
-        slug = slug_first_name(url)
-        kinds = set()
-        for _ in range(20):
-            kinds = _scan(page, slug)
-            if kinds:
-                break
-            page.wait_for_timeout(500)
+        kinds = _poll_kinds(page, slug_name(url), _profile_name_of(ctx), max_polls=20)
         if "sent" in kinds or _sent_anywhere(page):
             return "sent", "Friend request sent (Facebook shows Cancel request)."
         if "friends" in kinds and "add" not in kinds:
             return "friends", "You are already friends."
         if kinds == {"following"}:
             return "sent", "Friend request sent (Facebook shows Following)."
-        if "follow" in kinds and "add" not in kinds:
-            # Follow instead of Add friend: no request can be sent,
-            # and that is not a problem — the approach proceeds
-            # without one.
-            return "follow", "Follow button"
         if "add" in kinds:
             return "add", "No friend request sent yet - the Add friend button is still there."
+        if "follow" in kinds:
+            # Follow instead of Add friend: no request can be sent,
+            # and that is not a problem — the approach proceeds
+            # without one. (Recheck never clicks, so the "..." menu
+            # is not opened here; the send pass checks it.)
+            return "follow", "Follow button"
         return "failed", f"The agent could not read the friend status on this profile ({_describe_header(page)})."
     except Exception as exc:  # noqa: BLE001
         return "failed", f"The friend status check did not work: {exc}"[:300]
@@ -395,23 +602,6 @@ def detail_of(thread_id: str) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _look(page, slug: str = "") -> str:
-    """Kinds present, '+'-joined: add | sent | friends | following |
-    follow. "sent" = Cancel request / Request sent shown. "follow" =
-    a Follow button (no Add friend) — the profile takes no requests."""
-    try:
-        return page.evaluate(_FIND_JS, {"slug": slug}) or ""
-    except TypeError:
-        # A page-like object that takes no argument (test fakes):
-        # run the scan without the slug hint, exactly as before.
-        try:
-            return page.evaluate(_FIND_JS) or ""
-        except Exception:
-            return ""
-    except Exception:
-        return ""
-
-
 def _snap(page, tag, ctx) -> None:
     try:
         import sourcing_engine
@@ -438,13 +628,11 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         if shown == "blocked":
             return "blocked", "Facebook says friend requests are blocked right now. Nothing was sent."
         _wait_ready(worker, page, ctx)
-        slug = slug_first_name(url)
-        kinds = set()
-        for _ in range(40):  # a slow PC needs a while to draw the profile
-            kinds = _scan(page, slug)
-            if kinds:
-                break
-            page.wait_for_timeout(500)
+        slug, profile_name = slug_name(url), _profile_name_of(ctx)
+        # Poll until decisive/stable: Follow often renders first
+        # and Add friend swaps in right after — the first reading
+        # must not become a permanent follow verdict.
+        kinds = _poll_kinds(page, slug, profile_name, max_polls=40)
         if "sent" in kinds:
             return "already", "A friend request was already sent to this person."
         if "friends" in kinds and "add" not in kinds:
@@ -457,28 +645,29 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         if "add" in kinds:
             # Either scan may have marked the button (data-lh-fr from
             # the geometry scan, data-lh-fr-any from the header scan).
-            # A click that does not land falls through to the overflow
-            # menu below instead of reporting "failed" for a button
-            # that is visibly there.
             pressed = _click_add_friend(page, worker)
+        if not pressed:
+            # No header button pressed: Add friend may live in the
+            # "..." menu next to a Follow button. Check there BEFORE
+            # any follow verdict — and before reporting not found.
+            pressed = _try_overflow_add(page, worker)
         if not pressed and "follow" in kinds and "add" not in kinds:
-            # Follow instead of Add friend: no request can be sent,
-            # and that is not a failure — skip it with no problem and
-            # let the approach (comment / Messenger) proceed.
+            # Follow instead of Add friend (and none in the menu):
+            # no request can be sent, and that is not a failure —
+            # skip it with no problem and let the approach proceed.
             return "follow", "Follow button"
-        if not pressed and not (
-            worker._click_first_visible(page, chat_open._MORE_BUTTONS)
-            and (page.wait_for_timeout(1200) or True)
-            and worker._click_first_visible(page, ('div[role="menuitem"]:has-text("Add friend")',))
-        ):
+        if not pressed:
             _snap(page, "friend-no-button", ctx)
             return "failed", (f"The agent did not find the \"Add friend\" button on this profile "
                               f"({_describe_header(page)}). Open the profile and check.")
         for _ in range(20):
             page.wait_for_timeout(500)
-            now = _scan(page, slug)
-            # Cancel / Request sent / Friends confirm it. A NEW Following
-            # (not there before the click) confirms it too.
+            # A Send/Confirm dialog is the actual send on some
+            # profiles: press it, then keep reading for proof.
+            _confirm_dialog(page)
+            now = _scan(page, slug, profile_name)
+            # Cancel request / Request sent / Friends confirm it. A
+            # NEW Following (not there before the click) does too.
             if "sent" in now or "friends" in now or ("following" in now and "following" not in kinds):
                 return "sent", "Friend request sent."
             if _sent_anywhere(page):
@@ -489,7 +678,7 @@ def press_add_friend(worker, page, profile_url: str, ctx) -> tuple[str, str]:
         try:
             if worker._goto(page, url, ctx, "friend_request"):
                 page.wait_for_timeout(1500)
-                again = _scan(page, slug)
+                again = _scan(page, slug, profile_name)
                 if "sent" in again or "friends" in again or _sent_anywhere(page):
                     return "sent", "Friend request sent."
         except Exception:

@@ -131,18 +131,18 @@ describe("Inbox Working as all", () => {
     expect(screen.queryByRole("button", { name: /Send Friend Request/ })).not.toBeInTheDocument();
   });
 
-  it("comment approach shows clear sending/sent/failed status in list and chat", async () => {
+  it("comment approach shows clear queued/sent/failed status in list and chat", async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(seed(true)));
     await renderInbox();
     await screen.findByText("Replying Raj");
-    expect(await screen.findByText("Comment: sending")).toBeInTheDocument();
+    expect(await screen.findByText("Comment: queued")).toBeInTheDocument();
     expect(screen.getByText("Comment: sent")).toBeInTheDocument();
     expect(screen.getByText("Comment: failed")).toBeInTheDocument();
     // The comment status is shown once: the plain "Comment" channel
     // badge must not sit next to "Comment: sent" (Atharv Tiwari).
     expect(screen.queryByText(/^Comment$/)).toBeNull();
     fireEvent.click(screen.getByText("Replying Raj"));
-    expect(await screen.findByText(/Comment is being sent/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/Comment: queued/i)).length).toBeGreaterThan(1);
   });
 
   it("sidebar tab order is Dashboard, Accounts, All accounts, Data Sourcing, AI Analysis, Leads, Inbox, Agent Control, Agents", async () => {

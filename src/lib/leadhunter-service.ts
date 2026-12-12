@@ -2067,6 +2067,7 @@ export interface LiveChatThread {
     postedText: string;
     review: boolean;
     commentUrl: string;
+    postedUrl?: string;
     postUrl: string;
     lastError: string;
     commentedAt: string | null;

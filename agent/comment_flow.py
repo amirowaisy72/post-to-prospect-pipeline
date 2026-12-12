@@ -41,6 +41,22 @@ MAX_ATTEMPTS = 3
 UNCONFIRMED = "sent but not confirmed"
 
 ACTIVE_STATES = ("posted", "followed-up", "replied")
+# "verifying": sent but not confirmed. It is NEVER re-posted blind
+# (that double-posts); monitor_pass re-checks it by permalink/target
+# until Facebook shows it published, pending, or declined.
+VERIFYING = "verifying"
+MONITOR_STATES = ACTIVE_STATES + ("pending", VERIFYING)
+MONITOR_TIME_BUDGET_SECONDS = 90
+DRAFT_TIME_BUDGET_SECONDS = 25
+# Executor priorities (browser.py): posting must not starve behind
+# monitoring. main.py integration: post job at POST_PRIORITY, monitor
+# at MONITOR_PRIORITY (both below chat sends). Imported lazily so
+# this module stays importable without the browser stack.
+try:  # pragma: no cover - values mirrored from browser.py
+    from browser import PRIORITY_BACKGROUND as _BG, PRIORITY_NORMAL as _NORM
+    POST_PRIORITY, MONITOR_PRIORITY = _NORM, _BG
+except Exception:  # noqa: BLE001
+    POST_PRIORITY, MONITOR_PRIORITY = 5, 10
 _LINK_RE = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|io|pk|co|me|ly)\b)", re.I)
 # Round 3 rule: the owner's chat script holds a link and a WhatsApp number. They may be used
 # ONLY in Messenger conversations - never in a public comment.
@@ -103,6 +119,10 @@ def _backoff_for_attempt(attempts: int) -> float:
     return float(min(selfheal.continuous_backoff(max(1, attempts)), RETRY_BACKOFF_CAP_SECONDS))
 
 
+def _is_unconfirmed(detail: str) -> bool:
+    return (detail or "").strip().lower().startswith(UNCONFIRMED)
+
+
 def revive_failed_actions() -> int:
     """Comments left "failed" by an earlier version (3 tries used up)
     are picked up again automatically: back to approved with the
@@ -115,6 +135,12 @@ def revive_failed_actions() -> int:
         tid = a["thread_id"]
         if (a.get("last_error") or "").startswith(DECLINED):
             continue
+        if _is_unconfirmed(a.get("last_error") or ""):
+            # It may already be on Facebook: verifying, never re-post.
+            db.upsert_comment_action(tid, state=VERIFYING,
+                                     posted_text=a.get("posted_text") or a.get("draft") or "")
+            n += 1
+            continue
         if not (a.get("draft") or ""):
             db.upsert_comment_action(tid, state="queued", draft="", attempts=0, last_error="")
         else:
@@ -123,6 +149,32 @@ def revive_failed_actions() -> int:
         db.add_chat_event(tid, "retry", "Comment failed earlier - trying again automatically")
         n += 1
     return n
+
+
+def posted_url_of(thread_id: str, action: dict | None = None) -> str:
+    """OUR comment's permalink, once extracted. Stored in settings
+    (comment_actions has no posted_url column yet — db integration);
+    an action dict carrying the field wins when the column lands."""
+    if action and (action.get("posted_url") or ""):
+        return action["posted_url"]
+    try:
+        return db.get_setting(f"commentPostedUrl:{thread_id}", "") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _store_posted_url(thread_id: str, url: str) -> str:
+    import comment_links
+
+    if not url or not comment_links.has_comment_id(url):
+        return posted_url_of(thread_id)
+    try:
+        db.set_setting(f"commentPostedUrl:{thread_id}", url)
+    except Exception:  # noqa: BLE001
+        pass
+    # Forward-compatible: silently filtered until db.py whitelists it.
+    db.upsert_comment_action(thread_id, posted_url=url)
+    return url
 
 
 def _words(text: str) -> set:
@@ -263,7 +315,9 @@ def draft_comment(action: dict, followup: bool = False, model="", ollama_url="",
     """(text, error). Up to 3 tries; every try is checked by acceptable_comment."""
     generate = generate or local_llm.generate
     previous = _previous_texts(action["thread_id"])
-    _st = (action.get("source_type") or "comment").strip().lower()
+    import comment_links
+
+    _st = effective_kind(action)
     # The source kind, not a bool: "member" must reach the prompt as
     # "member" (their profile matched — they wrote nothing), or the
     # scan reason gets quoted as their own comment.
@@ -305,13 +359,20 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
         # rejected for a re-sync instead of queuing a dead link.
         import comment_links
 
+        kind = comment_links.normalize_kind(it.get("sourceType") or it.get("quoteWhere"))
         comment_url = it.get("commentUrl") or ""
         post_url = it.get("postUrl") or ""
+        if kind in ("member", "reaction") and not comment_links.has_comment_id(comment_url):
+            # They wrote no comment: a commentUrl here is the post
+            # link in disguise. Keep it only as the post target so
+            # posting uses the post box, never a reply hunt.
+            post_url = post_url or comment_url
+            comment_url = ""
         if comment_links.is_profile_url(comment_url):
             comment_url = ""
         if comment_links.is_profile_url(post_url):
             post_url = ""
-        if (not comment_url or not comment_links.has_comment_id(comment_url)) and post_url:
+        if kind in ("comment", "reply") and (not comment_url or not comment_links.has_comment_id(comment_url)) and post_url:
             # Only a post URL was stored (the source was synced, so
             # the comment id is in the database): resolve the exact
             # comment permalink, so "Check it on Facebook" opens the
@@ -355,7 +416,7 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
             continue
         db.upsert_chat_thread(
             tid, it.get("accountId") or "", it.get("profileUrl") or "", it.get("profileName") or "",
-            it.get("sourceType") or "comment", it.get("sourceText") or "", status="commenting",
+            kind, it.get("sourceText") or "", status="commenting",
         )
         db.set_chat_thread(tid, channel="comment", topic=(it.get("topic") or "").strip(),
                            end_goal=(it.get("endGoal") or "").strip())
@@ -363,11 +424,12 @@ def enqueue(items: list[dict], review: bool = True) -> dict:
             tid, account_id=it.get("accountId") or "", comment_url=comment_url,
             post_url=post_url, profile_url=it.get("profileUrl") or "",
             profile_name=it.get("profileName") or "", their_text=it.get("sourceText") or "",
-            source_type=it.get("sourceType") or "comment", topic=(it.get("topic") or "").strip(),
+            source_type=kind, topic=(it.get("topic") or "").strip(),
             end_goal=(it.get("endGoal") or "").strip(), state="queued", review=1 if review else 0,
             attempts=0, last_error="", draft="",
         )
-        db.add_chat_event(tid, "comment", "Queued for a comment on their " + ("post" if it.get("sourceType") == "post" else "comment"))
+        db.add_chat_event(tid, "comment", "Queued for a comment on their " + (
+            "post" if comment_links.target_mode({"comment_url": comment_url, "source_type": kind}) == "post" else "comment"))
         queued += 1
     return {"queued": queued, "rejected": rejected}
 
@@ -419,16 +481,22 @@ def human_delay() -> float:
     return float(random.randint(*COMMENT_DELAY))
 
 
-def draft_pass(note=None, generate=None, limit: int = 3, account_id=None) -> int:
-    """Write drafts for queued items (local model, no browser)."""
+def draft_pass(note=None, generate=None, limit: int = 3, account_id=None,
+               time_budget: float = DRAFT_TIME_BUDGET_SECONDS) -> int:
+    """Write drafts for queued items (local model, no browser).
+    Time-sliced: one slow LLM draft must not starve posting/monitor
+    for minutes; remaining queued items draft next pass."""
     note = note or (lambda m: None)
     n = 0
+    started = time.monotonic()
     for a in db.list_comment_actions(("queued",)):
         if account_id is not None and (a.get("account_id") or "") != account_id:
             continue
         if retry_at(a["thread_id"]) > time.time():
             continue  # backoff window: tries again by itself later
         if n >= limit:
+            break
+        if n and time.monotonic() - started > time_budget:
             break
         text, err = draft_comment(a, generate=generate)
         if not text:
@@ -492,6 +560,19 @@ def _outreach_gate(thread_id: str) -> str:
     return step.get("reason") or step["action"]
 
 
+def effective_kind(action: dict) -> str:
+    """Kind, repairing stale rows: a member match stored as "comment"
+    (old frontend) still carries the scan-reason text — that text is
+    proof they wrote nothing, so treat it as member, never reply."""
+    import comment_links
+
+    kind = comment_links.normalize_kind(action.get("source_type"))
+    if kind == "comment" and re.match(r"\s*member scan match\b",
+                                      action.get("their_text") or "", re.I):
+        return "member"
+    return kind
+
+
 def _note_hold(action: dict, gate: str, note=None) -> None:
     """A held approved comment says WHY it waits, once per reason.
     The old code only wrote to the agent log, so the owner saw
@@ -503,14 +584,82 @@ def _note_hold(action: dict, gate: str, note=None) -> None:
     reason = f"waiting: {gate}"
     try:
         if db.get_setting(f"commentHeld:{tid}", "") == reason:
+            # Not indefinite silence: escalate once a day while held.
+            since = float(db.get_setting(f"commentHeldSince:{tid}", "0") or 0)
+            last = float(db.get_setting(f"commentHeldEscalated:{tid}", "0") or 0)
+            if since and time.time() - since > 86400 and time.time() - last > 86400:
+                db.set_setting(f"commentHeldEscalated:{tid}", str(time.time()))
+                db.add_chat_event(tid, "retry",
+                                  f"Comment still held after a day - {gate}. It posts by itself once this clears.")
+                if note:
+                    note(f"comment held >1d for {action.get('profile_name') or tid}: {gate}")
             return
         db.set_setting(f"commentHeld:{tid}", reason)
+        db.set_setting(f"commentHeldSince:{tid}", str(time.time()))
+        db.set_setting(f"commentHeldEscalated:{tid}", "0")
     except Exception:  # noqa: BLE001 - the event is a nicety, never a blocker
         pass
     db.upsert_comment_action(tid, last_error=reason)
     db.add_chat_event(tid, "retry", f"Comment approved but held - {gate}")
     if note:
         note(f"comment held for {action.get('profile_name') or tid}: {gate}")
+
+
+
+# ---- proof + result normalisation ------------------------------------
+#: Last post_pass outcomes: [{thread_id, ok, detail, posted_url,
+#: proof_shot, proof_link_shot, state}] for callers/UI that want the
+#: fields without changing post_pass's int return.
+LAST_POST_RESULTS: list[dict] = []
+
+
+def _normalise_result(res) -> tuple[bool, str, dict]:
+    """Worker post_comment may return (ok, detail) [legacy] or a dict
+    {ok, detail, posted_url/permalink, pending}. Accept both."""
+    if isinstance(res, dict):
+        detail = str(res.get("detail") or "")
+        if res.get("pending") and not detail:
+            detail = PENDING
+        return bool(res.get("ok")), detail, res
+    ok, detail = res
+    return bool(ok), str(detail or ""), {}
+
+
+def _proof(page, thread_id: str, text: str, base_url: str, label: str,
+           known_url: str = "") -> dict:
+    """Scroll OUR comment into view, extract its permalink, screenshot
+    it visible; then reopen the permalink and screenshot that too.
+    Returns {posted_url, proof_shot, proof_link_shot}. Best effort:
+    a fake/absent page yields empty fields, never an exception."""
+    import comment_links
+
+    out = {"posted_url": known_url or "", "proof_shot": "", "proof_link_shot": ""}
+    if out["posted_url"]:
+        _store_posted_url(thread_id, out["posted_url"])
+    if page is None:
+        return out
+    try:
+        got = comment_links.read_ours(page, text, base_url)
+        if got.get("posted_url"):
+            out["posted_url"] = got["posted_url"]
+    except Exception:  # noqa: BLE001
+        pass
+    if out["posted_url"]:
+        _store_posted_url(thread_id, out["posted_url"])
+    out["proof_shot"] = shots.save(page, thread_id, label)
+    url = out["posted_url"]
+    if url and hasattr(page, "goto"):
+        try:
+            page.goto(url)
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            comment_links.read_ours(page, text, url)  # expand + scroll into view
+            out["proof_link_shot"] = shots.save(page, thread_id, label + "-link")
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=None) -> int:
@@ -533,27 +682,42 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
         if posted:
             sleep(delay if delay is not None else human_delay())
         text = a.get("draft") or ""
-        # never duplicate: is our text already under that comment?
+        # Posting decision BY TARGET (deep-fix): a real comment_id ->
+        # reply under their comment; member/reaction/post, or a
+        # comment whose id was never captured -> the post's own
+        # comment box. The old is_post_author=(source_type=="post")
+        # sent member/reaction leads hunting an article they never
+        # wrote, 8 rounds, retrying forever, never reaching a box.
+        import comment_links
+
+        kind = effective_kind(a)
+        mode = comment_links.target_mode({**a, "source_type": kind})
+        target = comment_links.target_url(a)
         ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: sleep(2.0), "profile_name": a.get("profile_name") or "",
-               "their_text": a.get("their_text") or ""}
-        target = a.get("comment_url") or a.get("post_url")
+               "their_text": a.get("their_text") or "", "source_kind": kind,
+               "target_mode": mode, "article_search_rounds": comment_links.ARTICLE_SEARCH_ROUNDS,
+               "fallback_to_post_box": True}
+        # never duplicate: is our text already under that comment?
         found = None
         try:
-            found = worker.read_comment_activity(page, target, text, ctx)
+            found = worker.read_comment_activity(page, posted_url_of(a["thread_id"], a) or target, text, ctx)
         except Exception:
             found = None
+        extra: dict = {}
         if found and found.get("declined"):
             ok, detail = False, DECLINED
         elif found and found.get("ours_pending"):
             # Our text is on the page but Facebook is holding it for
             # approval: do NOT post it again, do NOT call it posted.
             ok, detail = False, PENDING
+            extra = {"posted_url": found.get("posted_url") or found.get("permalink") or ""}
         elif found and found.get("ours_found"):
             ok, detail = True, "already there"
+            extra = {"posted_url": found.get("posted_url") or found.get("permalink") or ""}
         else:
-            ok, detail = worker.post_comment(
-                page, target, text, a.get("profile_name") or "", a.get("source_type") == "post", ctx
-            )
+            ok, detail, extra = _normalise_result(worker.post_comment(
+                page, target, text, a.get("profile_name") or "", mode == "post", ctx
+            ))
         if ok:
             _clear_retry(a["thread_id"])
             db.set_setting(f"commentHeld:{a['thread_id']}", "")
@@ -561,10 +725,16 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
                                      followup_at=_iso(_now() + timedelta(hours=FOLLOWUP_AFTER_HOURS)),
                                      last_error="")
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
-            label = "Commented on their post" if a.get("source_type") == "post" else "Replied to their comment"
-            # Proof: the comment as Facebook shows it at this moment.
-            shot = shots.save(page, a["thread_id"], "comment-sent")
-            db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}", shot=shot)
+            label = "Commented on their post" if mode == "post" else "Replied to their comment"
+            # Proof: OUR comment scrolled into view + its permalink
+            # reopened, not whatever happened to be on screen.
+            proof = _proof(page, a["thread_id"], text, target, "comment-sent",
+                           extra.get("posted_url") or extra.get("permalink") or "")
+            link = f" {proof['posted_url']}" if proof["posted_url"] else ""
+            db.add_chat_event(a["thread_id"], "comment", f"{label} {_now().strftime('%H:%M')}{link}",
+                              shot=proof["proof_link_shot"] or proof["proof_shot"])
+            LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": True, "detail": detail,
+                                      "state": "posted", **proof})
             posted += 1
         elif _is_pending(detail):
             # Pending is a wait, not a failure and not a send: the comment
@@ -575,10 +745,29 @@ def post_pass(worker, page, note=None, sleep=time.sleep, delay=None, account_id=
             db.upsert_comment_action(a["thread_id"], state="pending", posted_text=text,
                                      commented_at=_iso(), last_error=detail)
             db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
-            shot = shots.save(page, a["thread_id"], "comment-pending")
+            proof = _proof(page, a["thread_id"], text, target, "comment-pending",
+                           extra.get("posted_url") or extra.get("permalink") or "")
             db.add_chat_event(a["thread_id"], "comment",
                               f"Comment is pending approval on Facebook {_now().strftime('%H:%M')} - will show as sent once Facebook publishes it",
-                              shot=shot)
+                              shot=proof["proof_shot"])
+            LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": False, "detail": detail,
+                                      "state": "pending", **proof})
+        elif _is_unconfirmed(detail):
+            # Sent but not confirmed: it may already be live. NEVER
+            # blind-repost (double post) — park in "verifying";
+            # monitor_pass re-checks by permalink/target only.
+            _clear_retry(a["thread_id"])
+            db.set_setting(f"commentHeld:{a['thread_id']}", "")
+            db.upsert_comment_action(a["thread_id"], state=VERIFYING, posted_text=text,
+                                     commented_at=_iso(), last_error=detail)
+            db.set_chat_thread(a["thread_id"], status="commenting", last_error="")
+            proof = _proof(page, a["thread_id"], text, target, "comment-verifying",
+                           extra.get("posted_url") or extra.get("permalink") or "")
+            db.add_chat_event(a["thread_id"], "comment",
+                              "Comment sent but not confirmed yet - checking Facebook before any retry, it will not be posted twice",
+                              shot=proof["proof_shot"])
+            LAST_POST_RESULTS.append({"thread_id": a["thread_id"], "ok": False, "detail": detail,
+                                      "state": VERIFYING, **proof})
         else:
             attempts = int(a.get("attempts") or 0) + 1
             # Continuous auto-retry (1.8.26): a transient failure is
@@ -632,30 +821,52 @@ def _ingest(thread_id: str, account_id: str, channel: str, text: str, url: str =
         return {}
 
 
-def monitor_pass(worker, page, note=None, now=None, generate=None, priority: bool = False, account_id=None) -> dict:
-    """Replies / reactions / messages (Inbox, Requests, Spam) / one
-    follow-up / 'No response'. Never duplicates a comment. With
-    priority=True every active action is checked NOW (no 30-minute due
-    wait, larger batch) and replies enter the immediate priority queue."""
+def monitor_batch(active: list, now=None, priority: bool = False,
+                  limit: int = MONITOR_BATCH) -> list:
+    """Due-based ROTATING batch (<=5): oldest last_checked first
+    (never-checked first), so the same first-50-by-created_at are not
+    re-checked forever while the rest starve. priority=True waives
+    the due wait but NOT the batch cap — rotation still applies."""
+    now = now or _now()
+    pool = list(active) if priority else [a for a in active if due_for_check(a, now)]
+    pool.sort(key=lambda a: (a.get("last_checked_at") or "", a.get("created_at") or ""))
+    return pool[:max(1, min(limit, MONITOR_BATCH))]
+
+
+def monitor_pass(worker, page, note=None, now=None, generate=None, priority: bool = False,
+                 account_id=None, tab: str | None = None, messenger_folders: bool | None = None,
+                 time_budget: float = MONITOR_TIME_BUDGET_SECONDS) -> dict:
+    """Replies / reactions / messages / one follow-up / 'No response'.
+    Never duplicates a comment. Batch is due-based rotating <=5 and
+    time-sliced. Messenger folder reads belong on the Messenger tab:
+    pass tab="home" (or messenger_folders=False) on the HOME tab and
+    no folder is read there — the watcher owns Inbox/Requests/Spam."""
     note = note or (lambda m: None)
     now = now or _now()
-    summary = {"checked": 0, "replies": 0, "messaged": 0, "followups": 0, "no_response": 0}
-    # "pending" actions ride along: a comment Facebook is holding for
-    # approval is re-checked here until it is published ("posted") or
-    # declined ("failed") — it is never re-posted and never called sent.
-    active = [a for a in db.list_comment_actions(ACTIVE_STATES + ("pending",))
+    summary = {"checked": 0, "replies": 0, "messaged": 0, "followups": 0, "no_response": 0,
+               "verifying": 0}
+    # "pending"/"verifying" ride along: re-checked until published
+    # ("posted") or declined ("failed") — never re-posted, never
+    # called sent while held/unconfirmed.
+    active = [a for a in db.list_comment_actions(MONITOR_STATES)
               if account_id is None or (a.get("account_id") or "") == account_id]
-    batch = active[:50] if priority else [a for a in active if due_for_check(a, now)][:MONITOR_BATCH]
+    batch = monitor_batch(active, now, priority)
     if not batch:
         return summary
-    ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(1.5)}
+    ctx = {"note": note, "should_stop": lambda: False, "pace": lambda: time.sleep(1.5),
+           "tab": tab or ""}
+    read_folders = messenger_folders if messenger_folders is not None else (tab != "home")
     folders = {}
-    for source in ("inbox", "message_requests", "spam"):
-        try:
-            folders[source] = worker.read_messenger_threads(page, ctx, source) or []
-        except Exception:
-            folders[source] = []
+    if read_folders:
+        for source in ("inbox", "message_requests", "spam"):
+            try:
+                folders[source] = worker.read_messenger_threads(page, ctx, source) or []
+            except Exception:
+                folders[source] = []
+    started = time.monotonic()
     for a in batch:
+        if summary["checked"] and time.monotonic() - started > time_budget:
+            break  # time slice: the rest rotate in next pass
         tid = a["thread_id"]
         summary["checked"] += 1
         ctx["profile_name"] = a.get("profile_name") or ""
@@ -692,29 +903,48 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             db.add_chat_event(tid, "reply", f"They messaged first ({where}) - normal chat started")
             summary["messaged"] += 1
             continue
-        if a["state"] == "pending":
-            # Re-check a comment Facebook is holding: published yet?
-            # Published (found, no pending marker) -> "posted" at last;
-            # declined -> "failed"; still held -> stays "pending".
-            # A read that finds nothing proves nothing (page may not
-            # have loaded), so it never flips the state by itself.
+        if a["state"] in ("pending", VERIFYING):
+            # Re-check by OUR permalink when known (else the target):
+            # published -> "posted"; held -> "pending"; declined ->
+            # "failed"; not found -> stays verifying/pending. A read
+            # that finds nothing proves nothing and NEVER triggers a
+            # re-post (that is how unconfirmed comments double-post).
+            import comment_links
+
+            check_url = posted_url_of(tid, a) or comment_links.target_url(a)
+            ctx["source_kind"] = comment_links.normalize_kind(a.get("source_type"))
+            ctx["target_mode"] = comment_links.target_mode(a)
             try:
-                act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"),
+                act = worker.read_comment_activity(page, check_url,
                                                    a.get("posted_text") or a.get("draft") or "", ctx) or {}
             except Exception:
                 act = {}
+            if act.get("posted_url") or act.get("permalink"):
+                _store_posted_url(tid, act.get("posted_url") or act.get("permalink"))
             if act.get("declined"):
                 db.upsert_comment_action(tid, state="failed", last_error=DECLINED)
                 shot = shots.save(page, tid, "comment-rejected")
                 db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
             elif act.get("ours_found") and not act.get("ours_pending"):
                 db.upsert_comment_action(tid, state="posted", last_error="",
-                                         commented_at=_iso(now),
+                                         commented_at=a.get("commented_at") or _iso(now),
                                          followup_at=_iso(now + timedelta(hours=FOLLOWUP_AFTER_HOURS)))
-                shot = shots.save(page, tid, "comment-sent")
-                db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}", shot=shot)
+                proof = _proof(page, tid, a.get("posted_text") or a.get("draft") or "",
+                               check_url, "comment-sent", posted_url_of(tid, a))
+                db.add_chat_event(tid, "comment", f"Comment published on Facebook {now.strftime('%H:%M')}",
+                                  shot=proof["proof_link_shot"] or proof["proof_shot"])
+            elif act.get("ours_pending"):
+                if a["state"] != "pending":
+                    db.upsert_comment_action(tid, state="pending", last_error=PENDING)
+                    shot = shots.save(page, tid, "comment-pending")
+                    db.add_chat_event(tid, "comment",
+                                      "Comment is pending approval on Facebook - will show as sent once Facebook publishes it",
+                                      shot=shot)
+            else:
+                summary["verifying"] += 1  # still unconfirmed: wait, never repost
             continue
-        db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing")
+        db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing" if read_folders
+                          else "Checked the comment on Facebook: nothing yet")
         # (a)(b) replies and reactions under the comment
         try:
             act = worker.read_comment_activity(page, a.get("comment_url") or a.get("post_url"), a.get("posted_text") or "", ctx) or {}
@@ -773,9 +1003,17 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             text, err = draft_comment(a, followup=True, generate=generate)
             if text:
                 ctx["their_text"] = a.get("their_text") or ""
-                ok, detail = worker.post_comment(page, a.get("comment_url") or a.get("post_url"), text,
-                                                 a.get("profile_name") or "", a.get("source_type") == "post", ctx)
-                if ok:
+                import comment_links
+
+                ctx["source_kind"] = comment_links.normalize_kind(a.get("source_type"))
+                ctx["target_mode"] = comment_links.target_mode(a)
+                ok, detail, _extra = _normalise_result(worker.post_comment(
+                    page, comment_links.target_url(a), text,
+                    a.get("profile_name") or "", ctx["target_mode"] == "post", ctx))
+                if _is_unconfirmed(detail):
+                    # Follow-up may be live: do not send another.
+                    db.upsert_comment_action(tid, state="followed-up", last_error=detail)
+                elif ok:
                     db.upsert_comment_action(tid, state="followed-up", posted_text=a.get("posted_text") or text)
                     shot = shots.save(page, tid, "comment-sent")
                     db.add_chat_event(tid, "comment", f"One polite follow-up comment posted {now.strftime('%H:%M')}", shot=shot)
