@@ -731,6 +731,10 @@ export const registerInboxClients = (
   items: { threadId: string; accountId: string; profileUrl: string; profileName: string; sourceType: string; sourceText: string }[],
 ) => call<{ registered: number }>(agentUrl, "/chat/inbox-clients", jsonPost({ accountId, items }), 15000);
 
+/** Tell the agent each account's names, so it never lets an account contact itself. */
+export const syncAccountNames = (agentUrl: string, accounts: { id: string; name: string; facebookName: string }[]) =>
+  call<{ saved: number }>(agentUrl, "/agent/account-names", jsonPost({ accounts }), 10000);
+
 /** Send a friend request to the person of one chat (only on your click). */
 export const friendRequest = (agentUrl: string, b: { threadId: string; profileUrl: string; profileName: string; accountId: string }) =>
   call<{ state: string; detail: string }>(agentUrl, "/chat/friend-request", jsonPost(b), 120000);

@@ -152,7 +152,7 @@ def kind_for_failure(text: str) -> str:
     """Which limit a Facebook / agent message is about (for the account status)."""
     low = (text or "").lower()
     if any(w in low for w in ("checkpoint", "confirm you're human", "confirm you are human", "verify your identity",
-                              "security check")):
+                              "security check", "confirm your identity", "unusual activity")):
         return "checkpoint"
     if "message request" in low or "message-request" in low:
         return "message-limit"

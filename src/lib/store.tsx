@@ -47,6 +47,7 @@ import {
   commentEligibility,
   duplicateReviewResolve,
   registerInboxClients,
+  syncAccountNames,
   chatHealth,
   chatMessagesPage,
   chatStart,
@@ -329,6 +330,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       window.clearInterval(every);
     };
   }, [hydrated, state.leads.length, syncAudit]);
+
+  // The agent must know who its own accounts are (an account never messages / friends itself).
+  const namesSent = useRef("");
+  useEffect(() => {
+    if (!hydrated) return;
+    const list = state.accounts.map((a) => ({ id: a.id, name: a.name, facebookName: a.facebookName }));
+    const key = JSON.stringify(list);
+    if (key === namesSent.current) return;
+    void syncAccountNames(stateRef.current.settings.agentUrl, list).then((r) => {
+      if (r.ok) namesSent.current = key;
+    });
+  }, [hydrated, state.accounts, state.settings.agentUrl]);
 
   // Every client in the Inbox gets an automatic friend request queued
   // by itself (own account's agent, daily cap + gap). No manual click.

@@ -80,6 +80,8 @@ __all__ = ["FacebookWorker"]
 BLOCK_MARKERS = [
     "checkpoint",
     "verify your identity",
+    "confirm your identity",
+    "restricted due to unusual",
     "suspicious activity",
     "unusual activity",
     "captcha",
@@ -1840,18 +1842,21 @@ class FacebookWorker:
     # credential - it only presses the button of a form that is already complete - and it never tries
     # again when Facebook answers with a security check.
     _LOGIN_PRESS_GAP_SECONDS = 20 * 60
-    _last_login_press = 0.0
+    _last_login_press: dict = {}  # per browser context: one account's press must not block another's
 
     _FILLED_LOGIN_JS = r"""() => {
       const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 8 &&
         (!e.checkVisibility || e.checkVisibility({visibilityProperty: true})); };
+      // Chrome hides an AUTOFILLED password from page scripts (value is '' until a user gesture), but the
+      // field still matches :-webkit-autofill - that is how a saved login looks (1.8.40 live test).
+      const filled = (e) => (e.value || '').length > 0 || (() => { try { return e.matches(':-webkit-autofill') || e.matches(':autofill'); } catch (x) { return false; } })();
       for (const pass of document.querySelectorAll('input[type="password"]')) {
-        if (!vis(pass) || !(pass.value || '').length) continue;
+        if (!vis(pass) || !filled(pass)) continue;
         let root = pass.closest('form') || pass.closest('[role="dialog"]') || pass.parentElement;
         for (let i = 0; i < 4 && root && !root.querySelector('input[type="text"], input[type="email"], input[name="email"]'); i++) root = root.parentElement;
         if (!root) continue;
         const user = Array.from(root.querySelectorAll('input[type="text"], input[type="email"], input[name="email"]'))
-          .find(e => vis(e) && (e.value || '').length);
+          .find(e => vis(e) && filled(e));
         if (!user) continue;
         const btn = Array.from(root.querySelectorAll('button, [role="button"], input[type="submit"]'))
           .find(b => vis(b) && /^log ?in$/i.test(((b.innerText || b.value || '')).trim()));
@@ -1869,11 +1874,12 @@ class FacebookWorker:
         import time as _t
 
         try:
-            if _t.time() - FacebookWorker._last_login_press < self._LOGIN_PRESS_GAP_SECONDS:
+            key = id(page.context)
+            if _t.time() - FacebookWorker._last_login_press.get(key, 0.0) < self._LOGIN_PRESS_GAP_SECONDS:
                 return False
             if not page.evaluate(self._FILLED_LOGIN_JS):
                 return False
-            FacebookWorker._last_login_press = _t.time()
+            FacebookWorker._last_login_press[key] = _t.time()
             _note(ctx, "Facebook showed its login wall with the saved login already filled in - pressing Log In")
             _pace(ctx)
             page.locator('[data-lh-login="1"]').first.click(timeout=5000)
@@ -4908,7 +4914,7 @@ class FacebookWorker:
             if "/checkpoint" in url or "checkpoint" in url:
                 return "checkpoint"
             try:
-                body = page.inner_text("body")[:6000].lower()
+                body = page.inner_text("body")[:20000].lower()
             except Exception:
                 body = ""
             for marker in BLOCK_MARKERS:

@@ -645,6 +645,7 @@ _ACCOUNT_ERROR_MARKERS = (
     # "page did not load", never handed to another account)
     "page did not load", "comment box not found", "must join the group", "session empty",
     "reply box under their comment did not open",
+    "own profile", "security check", "confirm your identity",
 )
 _PERSON_TERMINAL_MARKERS = (
     "cannot be messaged", "can't be messaged", "can not be messaged",
@@ -778,13 +779,22 @@ def next_fallback_account(rec: dict, available_accounts) -> str:
     """The next available account that has not been tried yet for
     this client, '' when every available account was tried (the
     caller then waits a cooldown and cycles again — until complete)."""
+    import own_accounts
+
     current = rec.get("account_id") or ""
     tried = {str(a) for a in (rec.get("fallback_tried_accounts") or [])}
     tried.add(current)
     for account_id in available_accounts or []:
         account_id = str(account_id or "").strip()
-        if account_id and account_id not in tried:
-            return account_id
+        if not account_id or account_id in tried:
+            continue
+        # An account never contacts itself (the client "Priya Sharma" WAS account BT 2), and an account
+        # that is resting (security check / limit) gets no new work.
+        if own_accounts.is_same(rec.get("profile_name") or "", account_id):
+            continue
+        if account_paused(account_id):
+            continue
+        return account_id
     return ""
 
 
@@ -1089,6 +1099,11 @@ def plan(thread_id: str, messenger_cap_remaining: int | None = None) -> dict:
         return {**base, "action": "skip", "reason": f"same person already handled in {rec.get('duplicate_of')}"}
     if rec.get("stage") in FRIEND_SKIP or rec.get("friend_status") in FRIEND_SKIP:
         return {**base, "action": "skip", "reason": f"profile {rec.get('friend_status') or rec.get('stage')}"}
+    import own_accounts
+
+    if own_accounts.is_same(rec.get("profile_name") or "", rec.get("account_id") or ""):
+        return {**base, "action": "wait",
+                "reason": f"{own_accounts.OWN_PROFILE_REASON} - another account will be used"}
     if account_paused(rec.get("account_id") or ""):
         return {**base, "action": "wait",
                 "reason": f"account paused ({account_pause_reason(rec.get('account_id') or '')}) - "

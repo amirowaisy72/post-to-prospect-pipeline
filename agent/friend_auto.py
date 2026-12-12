@@ -40,6 +40,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _resting(account_id: str) -> bool:
+    """The account is resting (security check / limit): no automatic profile or request-page visits."""
+    try:
+        import account_health
+
+        return account_health.resting(account_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def paused(now=None, account_id: str = "") -> bool:
     """Global pause, or this account's own pause. One account's
     block must never pause friend work for every account."""
@@ -759,7 +769,8 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                 stale = [r for r in stale
                          if time.time() - float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0) >= 600]
                 stale = [r for r in stale
-                         if time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)]
+                         if time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)
+                         and not _resting(r.get("account_id") or "")]
                 if stale:
                     run_on_account(stale[0].get("account_id") or "",
                                    lambda page, row=stale[0]: recheck_one(FacebookWorker(), page, row, note))
@@ -767,7 +778,8 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                         time.monotonic() + random.uniform(240, 540)
                 waiting = [r for r in _sent_waiting_recheck()
                            if (own is None or (r.get("account_id") or "") in own)
-                           and time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)]
+                           and time.monotonic() >= next_recheck.get(r.get("account_id") or "", 0.0)
+                           and not _resting(r.get("account_id") or "")]
                 if waiting:
                     run_on_account(waiting[0].get("account_id") or "",
                                    lambda page, row=waiting[0]: recheck_one(FacebookWorker(), page, row, note))
@@ -781,12 +793,14 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                     next_send[row.get("account_id") or ""] = \
                         time.monotonic() + random.uniform(*SEND_GAP)
                 if enabled("accept") and time.monotonic() >= next_accept:
-                    next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS
+                    next_accept = time.monotonic() + ACCEPT_EVERY_SECONDS * random.uniform(0.75, 1.35)  # never on the dot
                     # Every served account gets an accept pass even
                     # with no chats yet (incoming requests exist
                     # before any client does); single-agent = "".
                     accept_accts = sorted(own) if own else (accounts(served=own) or [""])
                     for acct in accept_accts:
+                        if acct and _resting(acct):
+                            continue  # Facebook flagged this account: no Friend-requests page visits now
                         try:
                             run_on_account(acct, lambda page, acct=acct: accept_pass(FacebookWorker(), page, acct, note))
                         except Exception as exc:  # noqa: BLE001 - one account must not starve the rest

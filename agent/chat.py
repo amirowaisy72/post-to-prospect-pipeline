@@ -1805,9 +1805,26 @@ def _send_ready(worker, page, ctx, cfg, note, summary):
                 if item.get("after_send") == "close":
                     _done_not_a_fit(thread_id, last_part, "polite goodbye sent, no pitch")
             elif fail_detail:
+                _report_send_block(thread_id, row, page, fail_detail, note)
                 _send_failed(thread_id, item, fail_detail, note)
         finally:
             set_activity("idle")
+
+
+def _report_send_block(thread_id, row, page, detail, note) -> bool:
+    """A reply could not be sent: if Facebook shows a security screen, say so with a screenshot and rest
+    the account (the owner saw only "Failed to send" with no reason, 13 Dec)."""
+    try:
+        import block_report
+
+        got = block_report.report(thread_id, (row or {}).get("account_id") or "", page,
+                                  "The reply was not sent.", label="reply-blocked")
+        if got:
+            note(f"chat: {got['text']}")
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
 def _send_failed(thread_id, item, detail, note):
@@ -2226,6 +2243,23 @@ def record_problem(thread_id, page, detail, message_id="", account_id=""):
     """A chat could not be opened / sent: remember WHAT is wrong and attach a
     screenshot of the browser at this moment to the chat's timeline."""
     shot = ""
+    # Facebook's own security screen ("Confirm your identity to send messages", checkpoint, captcha ...)
+    # is the real reason - say so, with the screenshot, and rest the account (one report for every path).
+    try:
+        import block_report
+
+        found = block_report.probe(page)
+        if found:
+            detail = block_report.explain(found, "Nothing was sent.")
+            account_id = account_id or (db.get_chat_thread(thread_id) or {}).get("account_id") or ""
+            if account_id:
+                import account_health
+
+                rec = account_health.rest(account_id, "checkpoint", detail=found["reason"])
+                detail = f"{detail} {rec.get('text', '')}".strip()
+            db.set_chat_thread(thread_id, last_error=detail[:400])
+    except Exception:
+        pass
     try:
         if page is not None:
             shot = shots.save(page, thread_id, "problem")
@@ -2252,6 +2286,20 @@ def start_chat(worker, page, payload: dict, note=None) -> dict:
         set_activity("idle")
 
 
+def fill_profile_url(thread_id: str, profile_url: str = "") -> str:
+    """A client who messaged first (inbound) has no profile link yet, only their Messenger thread
+    link. A reply to them must still go out (1.8.40 live fault: "threadId, profileUrl and
+    firstMessage are required"), so fall back to the stored profile or Messenger thread link."""
+    profile_url = (profile_url or "").strip()
+    if profile_url or not thread_id:
+        return profile_url
+    try:
+        t = db.get_chat_thread(thread_id) or {}
+    except Exception:  # noqa: BLE001
+        return ""
+    return (t.get("profile_url") or t.get("messenger_thread_url") or "").strip()
+
+
 def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     """Send the first message to a newly approved candidate.
 
@@ -2266,13 +2314,30 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     thread_id = payload.get("threadId") or ""
     message_id = payload.get("messageId") or ""
     account_id = payload.get("accountId") or ""
-    profile_url = (payload.get("profileUrl") or "").strip()
+    profile_url = fill_profile_url(thread_id, payload.get("profileUrl") or "")
+    payload["profileUrl"] = profile_url
     first_message = (payload.get("firstMessage") or "").strip()
     cap = int(payload.get("dailyCap") or 0)
     result = {"ok": False, "threadUrl": None, "inRequests": False, "detail": ""}
     if not thread_id or not profile_url or not first_message:
         result["detail"] = "threadId, profileUrl and firstMessage are required"
         set_send_stage(message_id, "failed", result["detail"])
+        return result
+    import own_accounts
+
+    if own_accounts.is_same(payload.get("profileName") or "", account_id):
+        # The client is this account itself (13 Dec: Priya Sharma = BT 2 tried to message herself).
+        result["detail"] = (f"{own_accounts.OWN_PROFILE_REASON} ({payload.get('profileName')}). "
+                            "Nothing was sent; another account will be used.")
+        set_send_stage(message_id, "failed", result["detail"])
+        try:
+            db.upsert_chat_thread(thread_id, account_id, profile_url, payload.get("profileName") or "",
+                                  payload.get("sourceType") or "comment", payload.get("sourceText") or "",
+                                  status="failed")
+            db.set_chat_thread(thread_id, status="failed", last_error=result["detail"])
+            db.add_chat_event(thread_id, "problem", result["detail"])
+        except Exception:  # noqa: BLE001
+            pass
         return result
     # The row exists from here on, so every failure path below is
     # visible to the app via GET /chat/threads.
@@ -2314,6 +2379,8 @@ def _start_chat_inner(worker, page, payload: dict, note=None) -> dict:
     # gate refuses. (In a chat that already runs, a message you type yourself is yours to send.)
     # The gate runs here, before the browser is touched, and again right before typing.
     started = any(m.get("role") == "agent" and m.get("delivery") == "sent" for m in db.list_chat_messages(thread_id))
+    if not started and (db.get_chat_thread(thread_id) or {}).get("source_type") == "inbound":
+        started = True  # they wrote first: our answer is a reply, not a cold first message
 
     def _held(reason: str) -> dict:
         """The pre-send gate said no: nothing is sent, the chat waits for the owner."""

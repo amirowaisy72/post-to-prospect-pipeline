@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import threading
 import time
 from collections import deque
@@ -1088,6 +1089,16 @@ def _clear_stale_chat_start_busy() -> bool:
 _watch_thread = None
 
 
+def _wait_note_once(thread_id: str, reason: str) -> None:
+    """One timeline line per (chat, reason): why nothing is happening on it right now."""
+    try:
+        if thread_id and db.get_setting(f"holdNote:{thread_id}", "") != reason:
+            db.set_setting(f"holdNote:{thread_id}", reason)
+            db.add_chat_event(thread_id, "info", f"Waiting: {reason}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _chat_watch_loop():
     """Background loop: one watch pass every WATCH_POLL_SECONDS
     while watching. Each pass runs on the browser thread
@@ -1115,6 +1126,22 @@ def _chat_watch_loop():
             # a new client who views the profile and messages first
             # must be adopted and engaged (owner rule 12 Dec 2026).
             account = _browser_account(chat.watch_account_id())
+            _rest_acct = chat.watch_account_id() or account
+            if account_health.resting(_rest_acct):
+                # Facebook flagged this account (security check / limit): the watcher does NOT open
+                # Messenger on it until it resumes (owner rule 13 Dec: stop at once, natural restart).
+                _why = account_health.view(_rest_acct).get("text") or "this account is resting"
+                try:
+                    for _t in db.list_chat_threads(_rest_acct or None):
+                        if _t.get("source_type") == "inbound" and _t.get("status") not in ("done", "completed"):
+                            _wait_note_once(_t["id"], f"{_why} Inbox is not read and no reply is sent until then.")
+                except Exception:  # noqa: BLE001
+                    pass
+                for _ in range(60):
+                    if not chat.is_watching() or chat.stop_requested():
+                        return
+                    time.sleep(1)
+                continue
 
             def _pass(page):
                 worker = FacebookWorker()
@@ -1244,8 +1271,9 @@ def _start_queue_loop():
             continue
         account_id = payload.get("accountId") or ""
         if outreach_orchestrator.account_paused(account_id):
-            chat.set_send_stage(message_id, "queued",
-                                "account paused (Facebook checkpoint) - another account will try")
+            _why = account_health.view(account_id).get("text") or "account paused (Facebook checkpoint)"
+            chat.set_send_stage(message_id, "queued", f"{_why} Another account will try.")
+            _wait_note_once(thread_id, f"{_why} The message is waiting; another account will try.")
             chat.schedule_retry(dict(payload, checkSent=True), 600)
             continue
         cap = int(payload.get("dailyCap") or 0) or 45
@@ -2993,6 +3021,12 @@ def _cross_account_fallback_once() -> int:
                 and rec.get("contact_state") != "sent":
             reason = (f"checkpoint - account paused "
                       f"({outreach_orchestrator.account_pause_reason(account_id)})")
+        # 4c. The client IS this account's own profile (Priya Sharma = BT 2): it must never contact itself.
+        if not reason and rec.get("contact_state") != "sent":
+            import own_accounts
+
+            if own_accounts.is_same(rec.get("profile_name") or "", account_id):
+                reason = own_accounts.OWN_PROFILE_REASON
         # 5. Daily caps plan() is waiting on (Messenger/comment).
         if not reason and rec.get("contact_state") not in ("started", "sent"):
             step = outreach_orchestrator.plan(tid)
@@ -3361,7 +3395,7 @@ async def chat_start_endpoint(request: Request):
         body = {}
     thread_id = (body.get("threadId") or "").strip()
     first_message = (body.get("firstMessage") or "").strip()
-    profile_url = (body.get("profileUrl") or "").strip()
+    profile_url = chat.fill_profile_url(thread_id, (body.get("profileUrl") or "").strip())
     if not thread_id or not first_message or not profile_url:
         return JSONResponse(
             status_code=400,
@@ -4211,7 +4245,8 @@ def _comment_pass_once() -> dict:
         return summary
     # 1) Post approved comments first.
     approved = [a for a in db.list_comment_actions(("approved",))
-                if _serves_account(a.get("account_id") or "")]
+                if _serves_account(a.get("account_id") or "")
+                and not account_health.resting(a.get("account_id") or "")]
     for acct in {a.get("account_id") or "" for a in approved}:
         def _post(page, acct=acct):
             return comment_flow.post_pass(
@@ -4227,7 +4262,8 @@ def _comment_pass_once() -> dict:
     # 2) Monitor active/pending/verifying, due-based, background.
     active = [a for a in db.list_comment_actions(
         comment_flow.ACTIVE_STATES + ("pending", "verifying"))
-        if _serves_account(a.get("account_id") or "")]
+        if _serves_account(a.get("account_id") or "")
+        and not account_health.resting(a.get("account_id") or "")]
     for acct in {a.get("account_id") or "" for a in active}:
         def _monitor(page, acct=acct):
             return comment_flow.monitor_pass(
@@ -4283,7 +4319,8 @@ def _comment_loop():
                 ("approved", "pending", "verifying", *comment_flow.ACTIVE_STATES)))
         except Exception:
             active = False
-        threading.Event().wait(5 if active else 15)
+        # Natural pace: never a fixed few-second beat (it looked like a robot to Facebook).
+        threading.Event().wait(random.uniform(15, 35) if active else random.uniform(40, 90))
 
 
 _friend_thread = None
@@ -6931,6 +6968,17 @@ async def agent_reload_endpoint(request: Request):
     return {"reloaded": loaded, "state": state, "at": record["at"], "detail": detail}
 
 
+@app.post("/agent/account-names")
+async def agent_account_names(request: Request):
+    """The app sends each account's names so the agent can tell when a client IS one of its own
+    accounts (an account must never message / friend itself)."""
+    body = await request.json() if request.headers.get("content-length") else {}
+    import own_accounts
+
+    items = body.get("accounts") if isinstance(body, dict) else None
+    return {"saved": own_accounts.save_names(items if isinstance(items, list) else [])}
+
+
 @app.post("/agent/signin")
 async def agent_signin_endpoint(request: Request):
     """Open a VISIBLE Chrome window for the account so the USER signs
@@ -6969,7 +7017,12 @@ async def agent_signin_endpoint(request: Request):
 def _resume_after_help() -> str:
     """The user helped: carry on with the message that was waiting."""
     global _chat_start_busy, _chat_start_thread_id
+    helped_account = help_requests.waiting_account()
     payload = help_requests.resolve()
+    # The owner fixed the Facebook check himself: the account may work again now (no waiting for the clock).
+    for acct in {helped_account, (payload or {}).get("accountId") or ""}:
+        if acct and account_health.view(acct).get("kind") == "checkpoint":
+            account_health.clear(acct)
     if not payload:
         return "OK — the agent will continue on the next check."
     if not _serves_account(payload.get("accountId") or ""):

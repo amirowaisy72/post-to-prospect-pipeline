@@ -223,7 +223,7 @@ def chromium():
 def _worker():
     import facebook
 
-    facebook.FacebookWorker._last_login_press = 0.0
+    facebook.FacebookWorker._last_login_press = {}
     w = facebook.FacebookWorker.__new__(facebook.FacebookWorker)
     w.detect_block = lambda page: None
     return w

@@ -640,6 +640,8 @@ function InboxPage() {
     const hold = holdBadgeFor(holdInputOf(th));
     const comment = commentBadgeFor(holdInputOf(th));
     if (!hold || (comment && hold.label === comment.label)) return null;
+    // A client who messaged first is already talking to us: a plain "queued" hold is meaningless there.
+    if (th.sourceType === "inbound" && hold.reason === "queued") return null;
     return withT(hold);
   };
   const friendStatusOf = (th: ChatThread) => {
@@ -1239,10 +1241,12 @@ function InboxPage() {
                             )}
                           </span>
                           <span className="mt-1 flex flex-wrap gap-1">
-                            <Badge variant="outline" className="gap-1" title={t(friendStatusOf(th))}>
-                              <UserPlus className="size-3" />
-                              {friendShortOf(th)}
-                            </Badge>
+                            {th.sourceType !== "inbound" && (
+                              <Badge variant="outline" className="gap-1" title={t(friendStatusOf(th))}>
+                                <UserPlus className="size-3" />
+                                {friendShortOf(th)}
+                              </Badge>
+                            )}
                             {commentStatusOf(th) && (
                               <Badge variant={commentStatusOf(th)!.variant} title={commentStatusOf(th)!.title}>{commentStatusOf(th)!.label}</Badge>
                             )}
@@ -1366,11 +1370,13 @@ function InboxPage() {
                     {holdStatusOf(selected)!.label}
                   </Badge>
                 )}
+                {selected.sourceType !== "inbound" && (
                 <Badge variant="outline" className="shrink-0 gap-1" title={t(friendStatusOf(selected))}>
                   <UserPlus className="size-3" />
                   <span>{friendShortOf(selected)}</span>
                 </Badge>
-                {!friendSent(selected) && (
+                )}
+                {selected.sourceType !== "inbound" && !friendSent(selected) && (
                   <Button
                     variant="ghost"
                     size="sm"

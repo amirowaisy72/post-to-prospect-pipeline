@@ -21,7 +21,7 @@ def _db(tmp_path):
 
 def test_rest_stops_the_account_and_says_which_limit_and_when(tmp_path):
     _db(tmp_path)
-    now = datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     rec = account_health.rest("acc-1", "message-limit", detail="limit", now=now)
     assert rec["kind"] == "message-limit"
     assert "message-request limit" in rec["text"] and "start again naturally" in rec["text"]

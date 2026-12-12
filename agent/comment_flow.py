@@ -654,6 +654,21 @@ def _note_hold(action: dict, gate: str, note=None) -> None:
 LAST_POST_RESULTS: list[dict] = []
 
 
+def _blocked_here(tid: str, a: dict, page) -> bool:
+    """The page we just read is a Facebook security screen: write the real reason + screenshot on the
+    timeline, rest the account (no more checks until it resumes) and tell the caller to stop."""
+    try:
+        import block_report
+
+        got = block_report.report(tid, a.get("account_id") or "", page,
+                                  "The comment could not be checked now; it was not changed and will be "
+                                  "checked again once the account is active.",
+                                  label="comment-blocked")
+        return bool(got)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _normalise_result(res) -> tuple[bool, str, dict]:
     """Worker post_comment may return (ok, detail) [legacy] or a dict
     {ok, detail, posted_url/permalink, pending}. Accept both."""
@@ -961,8 +976,13 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
     # "pending"/"verifying" ride along: re-checked until published
     # ("posted") or declined ("failed") — never re-posted, never
     # called sent while held/unconfirmed.
+    import account_health
+
+    # An account that is resting (security check / limit) is not touched at all: no re-check of its
+    # comments, no folder reads - Facebook already flagged it (owner rule, 13 Dec).
     active = [a for a in db.list_comment_actions(MONITOR_STATES)
-              if account_id is None or (a.get("account_id") or "") == account_id]
+              if (account_id is None or (a.get("account_id") or "") == account_id)
+              and not account_health.resting(a.get("account_id") or "")]
     batch = monitor_batch(active, now, priority)
     if not batch:
         return summary
@@ -1066,6 +1086,8 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
                                       "Comment is pending approval on Facebook - will show as sent once Facebook publishes it",
                                       shot=shot, url=_proof_url(a))
             else:
+                if _blocked_here(tid, a, page):
+                    break  # Facebook shows a security screen: this account rests, stop checking now
                 summary["verifying"] += 1  # still unconfirmed: wait, never repost
             continue
         db.add_chat_event(tid, "check", "Checked Inbox, Requests and Spam: nothing" if read_folders
@@ -1081,6 +1103,9 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             except Exception:
                 act = {}
         found_url = act.get("posted_url") or act.get("permalink") or ""
+        if check_url and not found_url and not act.get("ours_found") and not act.get("ours_failed") \
+                and not act.get("ours_pending") and _blocked_here(tid, a, page):
+            break  # security screen: the account rests, no more checks on it now
         if found_url and not posted_url_of(tid, a):
             _store_posted_url(tid, found_url)
             proof = _proof(page, tid, a.get("posted_text") or "", check_url,
