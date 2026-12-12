@@ -207,6 +207,28 @@ def _tried_no_known() -> list[dict]:
             and db.get_setting(f"friendAuto.tried:{r['id']}", "")]
 
 
+def _sent_waiting_recheck() -> list[dict]:
+    """Sent-but-unaccepted clients: re-read periodically so a later
+    acceptance is discovered (sent -> friends) and Messenger dispatch
+    unblocks. Without this, route=wait was forever (Nhlaka)."""
+    out = []
+    for r in db.list_chat_threads():
+        if not r.get("profile_url"):
+            continue
+        if friend_request.status_of(r["id"]) not in ("sent", "pending", "already"):
+            continue
+        if any(m.get("role") == "agent" and m.get("delivery") == "sent"
+               for m in db.list_chat_messages(r["id"])):
+            continue
+        try:
+            last = float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0)
+        except ValueError:
+            last = 0
+        if time.time() - last >= 1800:
+            out.append(r)
+    return out
+
+
 def recheck_one(worker, page, row: dict, note=None) -> str:
     """Re-read one tried client's profile. Returns the state found:
     sent/friends is recorded (and outreach unblocked), 'add' clears
@@ -215,6 +237,7 @@ def recheck_one(worker, page, row: dict, note=None) -> str:
     tid, acct = row["id"], row.get("account_id") or ""
     ctx = {"note": note, "should_stop": lambda: False, "profile_name": row.get("profile_name") or ""}
     state, detail = friend_request.recheck_status(worker, page, row["profile_url"], ctx)
+    db.set_setting(f"friendAuto.recheckedAt:{tid}", str(time.time()))
     if state in ("sent", "friends", "follow"):
         friend_request.record_with_proof(page, tid, acct, state, detail)
         try:
@@ -698,10 +721,10 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                     if own is not None and (row.get("account_id") or "") not in own:
                         continue
                     db.set_setting(f"friendAuto.recheckNow:{row['id']}", "")
-                    if friend_request.status_of(row["id"]):
-                        # The timed-out recheck already landed its
-                        # outcome by itself — nothing left to re-read.
+                    if friend_request.status_of(row["id"]) in ("friends", "follow", "blocked", "unavailable"):
                         continue
+                    # "sent" must still re-read: acceptance may have
+                    # landed since (that is the whole point).
                     run_on_account(row.get("account_id") or "",
                                    lambda page, row=row: recheck_one(FacebookWorker(), page, row, note))
                 # One stale 'failed' a pass: re-read the profile
@@ -716,6 +739,11 @@ def run_loop(run_on_account, stopped, note, wait=time.sleep, served=None) -> Non
                 if stale:
                     run_on_account(stale[0].get("account_id") or "",
                                    lambda page, row=stale[0]: recheck_one(FacebookWorker(), page, row, note))
+                waiting = [r for r in _sent_waiting_recheck()
+                           if own is None or (r.get("account_id") or "") in own]
+                if waiting:
+                    run_on_account(waiting[0].get("account_id") or "",
+                                   lambda page, row=waiting[0]: recheck_one(FacebookWorker(), page, row, note))
                 row = next_to_send(served=own) if enabled("send") else None
                 if row and not paused(account_id=row.get("account_id") or "") \
                         and time.monotonic() >= next_send.get(row.get("account_id") or "", 0.0):

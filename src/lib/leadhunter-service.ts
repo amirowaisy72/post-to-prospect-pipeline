@@ -2055,6 +2055,15 @@ export interface LiveChatThread {
   audit?: { reason: string } | null;
   /** Why a first message was not sent ('' = nothing held). */
   hold?: string;
+  holdReason?: string;
+  holdCode?: string;
+  route?: string;
+  strategy?: string;
+  contactState?: string;
+  lastContactError?: string;
+  nextAttemptAt?: string;
+  accountId?: string;
+  lastError?: string | null;
   /** Friend request sent from this chat: '' | 'sent' | 'friends'. */
   friend?: string;
   /** Automatic friend-request position: queued | trying | sent | friends | failed | capped | waiting | off | blocked | unavailable. */

@@ -455,6 +455,49 @@ def list_records(account_id: str | None = None) -> list[dict]:
     return out
 
 
+def mark_manual_messenger(thread_id: str, payload: dict) -> dict | None:
+    """Owner pressed Send in Inbox: Messenger is now the chosen
+    route even if contact was already 'started' (stuck) or the
+    strategy was comment/wait. Never resurrects a terminal record."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+            return rec
+        rec["strategy"] = "messenger"
+        rec["strategy_rationale"] = "Owner pressed Send in Inbox"
+        rec["strategy_source"] = "owner"
+        rec["contact_state"] = "started"
+        rec["pending_payload"] = dict(payload or {})
+        rec["next_attempt_at"] = ""
+        rec["last_contact_error"] = ""
+        if rec.get("stage") in ("friend_pending", "friend_failed",
+                                "friend_capped", "friend_done"):
+            rec["stage"] = "friend_done"
+        return _save(rec)
+
+
+def switch_to_messenger_on_acceptance(thread_id: str) -> dict | None:
+    """Friend request accepted after a comment-first approach:
+    Messenger starts now, even if the comment is pending/posted.
+    Contact resets to dispatchable; payload/message identity kept."""
+    with _LOCK:
+        rec = _load(thread_id)
+        if not rec or rec.get("opt_out") or rec.get("stage") in TERMINAL_STAGES:
+            return rec
+        rec["strategy"] = "messenger"
+        rec["strategy_rationale"] = (
+            "Friend request accepted - Messenger approach starts now, "
+            "even though the first approach was a comment")
+        rec["strategy_source"] = "rule"
+        rec["contact_state"] = ""
+        rec["stage"] = "friend_done"
+        rec["next_attempt_at"] = ""
+        rec["last_contact_error"] = ""
+        if not rec.get("pending_payload"):
+            rec["pending_payload"] = rebuild_payload(rec)
+        return _save(rec)
+
+
 def queue_contact(thread_id: str, intended_route: str, payload: dict) -> dict | None:
     """Durably queue the owner's intended contact for dispatch after
     the friend step. Never overwrites a started/sent contact."""
