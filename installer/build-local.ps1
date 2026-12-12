@@ -59,7 +59,11 @@ if (-not (Test-Path $ariaTmp)) { Expand-Archive $ariaZip $ariaTmp -Force }
 Copy-Item (Get-ChildItem $ariaTmp -Recurse -Filter aria2c.exe | Select-Object -First 1).FullName $inst
 
 # App payload (no .git, node_modules, venv, sessions, junk).
-foreach ($d in "src", "public", "extension", "agent") { Copy-Item (Join-Path $ws $d) $payload -Recurse -Force }
+foreach ($d in "src", "public", "extension") { Copy-Item (Join-Path $ws $d) $payload -Recurse -Force }
+# agent: skip live browser profiles / data / debug up front (they can be locked by a running agent
+# and must never ship anyway). robocopy exit codes 0-7 are success.
+& robocopy (Join-Path $ws "agent") (Join-Path $payload "agent") /E /XD profiles data debug smoke __pycache__ .pytest_cache .venv /XF "leadhunter.db*" /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy of agent failed ($LASTEXITCODE)" }
 foreach ($f in "package.json", "bun.lock", "bunfig.toml", "start.bat", "vite.config.ts", "tsconfig.json", "components.json") { Copy-Item (Join-Path $ws $f) $payload -Force }
 foreach ($j in "agent\__pycache__", "agent\.pytest_cache", "agent\.venv", "agent\profiles", "agent\leadhunter.db", "agent\tests\__pycache__", "agent\smoke", "agent\data", "agent\debug") {
     $p = Join-Path $payload $j; if (Test-Path $p) { Remove-Item $p -Recurse -Force }
