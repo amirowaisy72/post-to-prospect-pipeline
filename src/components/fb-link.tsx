@@ -2,6 +2,21 @@ import { ExternalLink } from "lucide-react";
 
 import { useT } from "@/lib/i18n";
 
+const POST_PATH = /\/(posts?|permalink|reel|watch|videos?|photo|stories)\//i;
+
+/** Legacy records stored the person's profile as the comment link
+ * (Priya Sharma: profile.php?id=...), so "Check it on Facebook"
+ * opened only the profile. A profile link is never a comment/post. */
+export function isProfileUrl(url: string | null | undefined): boolean {
+  const u = (url ?? "").trim();
+  if (!u || !/facebook\.com/i.test(u)) return false;
+  if (/[?&](reply_)?comment_id=\d+/.test(u)) return false;
+  return !POST_PATH.test(u.split(/[?#]/)[0] ?? "");
+}
+
+export const cleanFbLink = (url: string | null | undefined): string =>
+  isProfileUrl(url) ? "" : (url ?? "").trim();
+
 /**
  * "Open on Facebook" for ONE exact comment/reply (or the post itself).
  * Old records have no comment id yet: the link falls back to the post and a
@@ -23,8 +38,8 @@ export function FbLink({
   stop?: boolean;
 }) {
   const t = useT();
-  const exact = (url ?? "").trim();
-  const fallback = (fallbackUrl ?? "").trim();
+  const exact = cleanFbLink(url);
+  const fallback = cleanFbLink(fallbackUrl);
   const href = exact || fallback;
   if (!href) return null;
   return (

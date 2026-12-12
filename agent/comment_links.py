@@ -47,6 +47,14 @@ def is_profile_url(url: str) -> bool:
     return True
 
 
+def clean_link(url: str) -> str:
+    """A comment/post link safe to show or open, or "" for a legacy
+    profile-only link (Priya: stored comment_url was profile.php?id=
+    and "Check it on Facebook" opened only her profile)."""
+    u = (url or "").strip()
+    return "" if is_profile_url(u) else u
+
+
 def comment_id_of(url: str) -> str:
     """The comment's own id inside a permalink (the reply id for a reply)."""
     m = re.search(r"[?&]reply_comment_id=(\d+)", url or "") or re.search(r"[?&]comment_id=(\d+)", url or "")
@@ -237,9 +245,9 @@ def target_mode(action_or_item: dict) -> str:
 def target_url(action_or_item: dict) -> str:
     a = action_or_item or {}
     if target_mode(a) == "reply":
-        return a.get("comment_url") or a.get("commentUrl") or ""
-    return (a.get("post_url") or a.get("postUrl")
-            or a.get("comment_url") or a.get("commentUrl") or "")
+        return clean_link(a.get("comment_url") or a.get("commentUrl") or "")
+    return (clean_link(a.get("post_url") or a.get("postUrl") or "")
+            or clean_link(a.get("comment_url") or a.get("commentUrl") or ""))
 
 
 # -- pure label/text classifiers (unit-testable without a browser) ----

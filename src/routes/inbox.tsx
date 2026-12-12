@@ -25,7 +25,7 @@ import { AgentHelpCard } from "@/components/agent-help-card";
 import { ChatStoppedBanner } from "@/components/chat-stopped-banner";
 import { AgentQuestionsCard } from "@/components/agent-questions-card";
 import { AgentSchedulesCard } from "@/components/agent-schedules-card";
-import { FbLink } from "@/components/fb-link";
+import { cleanFbLink, FbLink } from "@/components/fb-link";
 import { assistCancel, assistConfirm, assistStart, chatRetry, commentEligibility, followUpSweep, friendRecheck, shotUrl } from "@/lib/chat-client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1703,6 +1703,9 @@ function InboxPage() {
                               ) : null;
                             })()}
                             <FbLink url={posted?.postedUrl || posted?.commentUrl} fallbackUrl={posted?.postUrl} label={t("Check it on Facebook")} stop={false} />
+                            {!cleanFbLink(posted?.postedUrl || posted?.commentUrl) && !cleanFbLink(posted?.postUrl) && (
+                              <p className="text-[11px] text-muted-foreground">{t("Re-sync to get the exact comment link")}</p>
+                            )}
                           </div>
                         </div>
                       </div>
