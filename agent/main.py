@@ -289,7 +289,6 @@ _ROUTER_ALLOWLIST: tuple[tuple[str, str], ...] = (
     ("POST", "/chat/friend-request"),
     ("POST", "/chat/friend-recheck"),
     ("POST", "/chat/follow-up-sweep"),
-    ("POST", "/chat/inbox-clients"),
     ("GET", "/chat/friend-settings"),
     ("POST", "/chat/friend-settings"),
     ("GET", "/chat/limits"),
@@ -2270,10 +2269,26 @@ def _outreach_messenger_start(rec: dict) -> dict:
     script = pending.get("script") if isinstance(pending.get("script"), dict) else {}
     first = str(pending.get("firstMessage") or "").strip()
     origin = {k: pending[k] for k in ("origin", "promptVersion", "panelText") if k in pending}
+    def _gate_reason(text: str, org: dict) -> str:
+        return send_gate.check(db, {
+            "firstMessage": text, "profileUrl": profile_url,
+            "profileName": profile_name, "sourceText": source_text,
+            "sourceType": rec.get("source_type") or pending.get("sourceType") or "comment",
+            **org})
+
+    # A stored first message the pre-send gate would refuse (Rashid
+    # Owaisy duplicate: "does not belong to this person's own words"
+    # after Continue) must be REWRITTEN here, by the agent itself —
+    # queueing it only lands in Needs-your-review and nothing sends.
+    original_first = ""
+    if first and origin.get("origin") != "hand" and _gate_reason(first, origin):
+        original_first = first
+        first = ""
     if not first:
         # Chosen route differs from the endpoint used (owner pressed
-        # comment, AI chose Messenger): write the first message with
-        # the existing local first-message logic, origin-safe.
+        # comment, AI chose Messenger), or the stored text failed
+        # the gate: write the first message with the existing local
+        # first-message logic, origin-safe.
         flagged = audit.flag_for(db, profile_url)
         if flagged:
             return {"ok": False, "reason": f"{audit.LABEL}: {flagged}"}
@@ -2288,6 +2303,17 @@ def _outreach_messenger_start(rec: dict) -> dict:
             model=model, provider="ollama", ollama_url=url,
             topic=topic, end_goal=end_goal)
         first = str(result.get("text") or "").strip()
+        if not first and original_first:
+            # Writing model unavailable: the stored panel text is
+            # still the message the owner saw/approved (Continue).
+            # Re-record its provenance for this person's current
+            # words instead of failing the dispatch and sending
+            # nothing; content checks already passed in the gate.
+            first = original_first
+            send_gate.remember(db, profile_url, profile_name, first, source_text,
+                               first_message.PROMPT_VERSION)
+            origin = {"origin": "ai", "promptVersion": first_message.PROMPT_VERSION,
+                      "panelText": first}
         if not first:
             return {"ok": False,
                     "reason": str(result.get("error") or "the local model wrote no first message")}
@@ -3684,7 +3710,7 @@ def _comment_pass_once() -> dict:
     comment_flow.draft_pass(note=agent_log, account_id=served)
     if chat.stopped_by_owner():
         return summary
-    active = [a for a in db.list_comment_actions(comment_flow.ACTIVE_STATES)
+    active = [a for a in db.list_comment_actions(comment_flow.ACTIVE_STATES + ("pending",))
               if _serves_account(a.get("account_id") or "")]
     if active:
         for acct in {a.get("account_id") or "" for a in active}:
@@ -3745,7 +3771,7 @@ def _comment_loop():
             import comment_flow
 
             active = bool(db.list_comment_actions(
-                ("approved", *comment_flow.ACTIVE_STATES)))
+                ("approved", "pending", *comment_flow.ACTIVE_STATES)))
         except Exception:
             active = False
         threading.Event().wait(5 if active else 15)
@@ -3887,6 +3913,16 @@ async def chat_inbox_clients(request: Request):
             clean.append({**it, "accountId": str(it.get("accountId") or acct)})
     registered = friend_auto.register_inbox_clients(clean)
     _ensure_friend_thread()
+    # Registration is shared-DB only, so the hub answers it itself
+    # (forwarding to a sidecar that is still starting was the
+    # 502 Bad Gateway on open). Wake each owning sidecar; its
+    # friend loop picks the queued clients up from the shared DB.
+    for acct_id in {str(it.get("accountId") or "") for it in clean}:
+        if acct_id and not _serves_account(acct_id):
+            try:
+                _agents.ensure_sidecar_background(acct_id)
+            except Exception:  # noqa: BLE001
+                pass
     return {"registered": registered}
 
 

@@ -26,7 +26,7 @@ export function FriendSettings({ agentUrl }: { agentUrl: string }) {
   };
   const rows: [keyof FriendAuto, string][] = [
     ["send", t("Send a friend request to every client we contacted")],
-    ["accept", t("Accept friend requests from people in our chats")],
+    ["accept", t("Accept incoming friend requests")],
   ];
 
   return (

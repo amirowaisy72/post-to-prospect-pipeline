@@ -725,6 +725,20 @@ def monitor_pass(worker, page, note=None, now=None, generate=None, priority: boo
             shot = shots.save(page, tid, "comment-rejected")
             db.add_chat_event(tid, "error", f"Comment not posted ({DECLINED})", shot=shot)
             continue
+        if act.get("ours_pending"):
+            # Legacy truth repair (Atharv): an action marked "posted"
+            # by an older version while Facebook still holds the
+            # comment as Pending is NOT sent. Downgrade it to
+            # "pending" so the badge tells the truth and the monitor
+            # keeps re-checking until Facebook publishes it. Never
+            # re-posted, never counted delivered while held.
+            if a["state"] != "pending":
+                db.upsert_comment_action(tid, state="pending", last_error=PENDING)
+                shot = shots.save(page, tid, "comment-pending")
+                db.add_chat_event(tid, "comment",
+                                  "Comment is pending approval on Facebook - will show as sent once Facebook publishes it",
+                                  shot=shot)
+            continue
         replies = act.get("replies") or []
         if len(replies) > int(a.get("seen_replies") or 0):
             new = replies[int(a.get("seen_replies") or 0):]

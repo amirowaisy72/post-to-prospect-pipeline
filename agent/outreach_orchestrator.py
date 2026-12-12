@@ -141,7 +141,11 @@ def register_client(item: dict) -> dict:
                     "end_goal": str(item.get("endGoal") or item.get("end_goal") or ""),
                 }
                 for key, value in merged.items():
-                    if value and not existing.get(key):
+                    # Content fields follow the newest start payload
+                    # (a stale quote here vs the payload the message
+                    # was written from tripped the send gate forever);
+                    # account ownership stays fill-only.
+                    if value and (key != "account_id" or not existing.get(key)):
                         existing[key] = value
                 joined = item.get("groupJoined", item.get(
                     "group_joined", item.get("sourceJoined", item.get("source_joined"))))
