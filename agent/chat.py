@@ -2018,12 +2018,50 @@ def adopt_inbound(worker, page, ctx, cfg, note, rows, known_urls):
         cfg.setdefault("threads", []).append({
             "threadId": tid, "profileName": name, "sourceType": "inbound",
             "sourceText": text, "topic": topic, "endGoal": end_goal})
+        # Their first message is saved and its reply queued RIGHT HERE: a client who wrote first must never
+        # wait for a later read pass to be noticed (live fault 13 Dec: no reply for 15-38 minutes).
+        try:
+            if text and not any(m.get("role") == "candidate" and m.get("text") == text
+                                for m in db.list_chat_messages(tid)):
+                db.save_chat_message(_new_id("msg"), tid, "candidate", text, "received",
+                                     sent_at=_now_iso(), created_at=_now_iso())
+            db.set_chat_thread(tid, last_seen_text=text)
+            if db.enqueue_reply(tid, [text], text, ""):
+                _WAKE.set()
+        except Exception as exc:  # noqa: BLE001 - the normal read pass still handles it
+            note(f"chat: could not queue the first reply for {name}: {exc}")
         row = db.get_chat_thread(tid) or {}
         adopted.append((url, tid, row, r))
         known_urls.add(url)
         note(f"chat: new inbound client {name} adopted - engaging per pattern")
     return adopted
 
+
+
+def _add_own_started_threads(cfg: dict) -> int:
+    """Chats this account has already messaged are watched even when the app's watch list does not name them.
+    A client the agent MOVED to this account (fallback) was missing from its list: Abhijit, Nhlaka and Jenix
+    answered on BT 4 and nobody read it (live fault 13 Dec)."""
+    account_id = cfg.get("account_id") or ""
+    if not account_id:
+        return 0
+    have = {t.get("threadId") for t in cfg.get("threads") or []}
+    added = 0
+    try:
+        rows = db.list_chat_threads(account_id)
+    except Exception:  # noqa: BLE001
+        return 0
+    for t in rows:
+        if t["id"] in have or not t.get("first_sent_at") or not t.get("messenger_thread_url"):
+            continue
+        if t.get("status") in ("done", "completed") or thread_forgotten(t["id"]):
+            continue
+        cfg.setdefault("threads", []).append({
+            "threadId": t["id"], "profileUrl": t.get("profile_url") or "", "profileName": t.get("profile_name") or "",
+            "sourceType": t.get("source_type") or "comment", "sourceText": t.get("source_text") or "",
+            "topic": t.get("topic") or "", "endGoal": t.get("end_goal") or ""})
+        added += 1
+    return added
 
 
 def watch_once(worker, page, note=None) -> dict:
@@ -2041,6 +2079,7 @@ def watch_once(worker, page, note=None) -> dict:
     if not cfg["active"] or stop_requested():
         return summary
     note = note or (lambda msg: None)
+    _add_own_started_threads(cfg)
     ctx = {
         "should_stop": lambda: stop_requested(),
         "pace": lambda: time.sleep(random.uniform(1.8, 4.2)),

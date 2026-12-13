@@ -97,3 +97,38 @@ def test_watcher_reads_the_spam_folder_too(fresh_db, monkeypatch):
     monkeypatch.setattr(chat, "_send_ready", lambda *a, **k: None)
     chat.watch_once(W(), object(), note=lambda m: None)
     assert seen == ["inbox", "message_requests", "spam"]
+
+
+def test_friend_limit_rest_does_not_stop_replies_but_a_security_check_does(fresh_db):
+    import account_health
+
+    account_health.rest("acc-1", "friend-limit", "x")
+    assert account_health.resting("acc-1") is True
+    assert account_health.resting("acc-1", "reply") is False
+    account_health.rest("acc-2", "checkpoint", "x")
+    assert account_health.resting("acc-2", "reply") is True
+
+
+def test_adopted_inbound_client_gets_its_reply_queued_at_once(fresh_db):
+    class W:
+        def read_thread_messages(self, page, url, ctx):
+            return [{"text": "Hello", "side": "them"}]
+
+    cfg = {"account_id": "acc-1", "threads": [], "script": {}}
+    rows = [{"thread_url": "https://www.facebook.com/messages/t/555", "name": "New Person",
+             "last_text": "Hello", "unread": True, "source": "inbox"}]
+    out = chat.adopt_inbound(W(), object(), {}, cfg, lambda m: None, rows, set())
+    assert len(out) == 1
+    tid = out[0][1]
+    assert db.get_reply(tid) is not None
+    assert [m["text"] for m in db.list_chat_messages(tid) if m["role"] == "candidate"] == ["Hello"]
+
+
+def test_watcher_also_watches_chats_it_already_messaged_that_the_app_list_forgot(fresh_db):
+    tid = _client("moved", account="acc-4", name="Abhijit Salunkhe")
+    db.set_chat_thread(tid, first_sent_at="2026-12-13T09:06:33+00:00",
+                       messenger_thread_url="https://www.facebook.com/messages/t/1621292446353532")
+    cfg = {"account_id": "acc-4", "threads": []}
+    assert chat._add_own_started_threads(cfg) == 1
+    assert cfg["threads"][0]["threadId"] == "moved"
+    assert chat._add_own_started_threads(cfg) == 0

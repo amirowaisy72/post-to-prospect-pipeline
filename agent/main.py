@@ -720,7 +720,27 @@ def agent_log(message: str) -> None:
     line = f"{_now_iso()} {message}"
     with _LOG_LOCK:
         _LOG_LINES.append(line)
+        _write_log_file(line)
     print(f"[leadhunter] {message}", flush=True)
+
+
+def _write_log_file(line: str) -> None:
+    """Keep the log on disk (agent/debug/agent.log, 2 MB x 3) so a debug zip shows what the agent did and
+    why - the in-memory ring is gone after a restart."""
+    try:
+        path = Path(__file__).resolve().parent / "debug" / "agent.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > 2_000_000:
+            old = path.with_name("agent.log.1")
+            older = path.with_name("agent.log.2")
+            if old.exists():
+                older.unlink(missing_ok=True)
+                old.replace(older)
+            path.replace(old)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line[:1500] + "\n")
+    except Exception:  # noqa: BLE001 - logging must never break the agent
+        pass
 
 
 # ----------------------------------------------------------------------
@@ -1127,7 +1147,7 @@ def _chat_watch_loop():
             # must be adopted and engaged (owner rule 12 Dec 2026).
             account = _browser_account(chat.watch_account_id())
             _rest_acct = chat.watch_account_id() or account
-            if account_health.resting(_rest_acct):
+            if account_health.resting(_rest_acct, "reply"):
                 # Facebook flagged this account (security check / limit): the watcher does NOT open
                 # Messenger on it until it resumes (owner rule 13 Dec: stop at once, natural restart).
                 _why = account_health.view(_rest_acct).get("text") or "this account is resting"

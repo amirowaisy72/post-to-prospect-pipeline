@@ -136,8 +136,19 @@ def view(account_id: str, now: datetime | None = None) -> dict:
     return {"resting": False}
 
 
-def resting(account_id: str) -> bool:
-    return bool(view(account_id).get("resting"))
+# A friend-request or comment limit says nothing about Messenger: people who are already talking with us must
+# still be read and answered (live fault 13 Dec: a friend-limit rest left a client's "Hello" unanswered for
+# 17 hours). Only a security check, a block or an unknown limit stops replies too.
+_REPLY_SAFE_KINDS = ("friend-limit", "comment-limit")
+
+
+def resting(account_id: str, activity: str = "") -> bool:
+    v = view(account_id)
+    if not v.get("resting"):
+        return False
+    if activity == "reply" and v.get("kind") in _REPLY_SAFE_KINDS:
+        return False
+    return True
 
 
 def clear(account_id: str) -> None:
