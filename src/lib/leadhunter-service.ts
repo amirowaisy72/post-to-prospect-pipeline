@@ -2267,6 +2267,14 @@ export function mergeLiveThreads(state: AppState, live: LiveChatThread[]): AppSt
   // The agent declares a chat Completed when the person did what your
   // end goal asks: the chat and its lead become Completed here too.
   let result: AppState = changed ? { ...state, chatMessages: [...next.values()] } : state;
+  // The agent moved this client to another account (cross-account fallback): the Inbox must show the
+  // account that now owns the chat, and the chat must appear under that account's filter.
+  for (const thread of live) {
+    const t = result.threads.find((x) => x.id === thread.threadId);
+    if (t && thread.accountId && t.accountId !== thread.accountId && result.accounts.some((a) => a.id === thread.accountId)) {
+      result = { ...result, threads: result.threads.map((x) => (x.id === t.id ? { ...x, accountId: thread.accountId as string } : x)) };
+    }
+  }
   // How the person is reached (a comment can turn into a Messenger chat when they write first).
   for (const thread of live) {
     const t = result.threads.find((x) => x.id === thread.threadId);

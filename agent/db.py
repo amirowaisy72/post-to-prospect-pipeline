@@ -996,6 +996,19 @@ def list_chat_messages(thread_id):
     return [dict(r) for r in rows]
 
 
+def count_recent_candidate_messages(account_id, since_iso: str) -> int:
+    """How many live chats of this account (''=all) got a message from the person since ``since_iso``:
+    the people who are talking with us right now."""
+    sql = ("SELECT COUNT(DISTINCT m.thread_id) FROM chat_messages m JOIN chat_threads t ON t.id=m.thread_id "
+           "WHERE m.role='candidate' AND m.created_at>=? AND t.status NOT IN ('done','completed')")
+    args = [since_iso]
+    if account_id:
+        sql += " AND t.account_id=?"
+        args.append(account_id)
+    with _connect() as conn:
+        return int(conn.execute(sql, args).fetchone()[0] or 0)
+
+
 def add_chat_event(thread_id, kind, text, created_at=None, shot="", url=""):
     """One timeline line of a chat (system line, not a message).
     ``shot`` = file name of a screenshot taken at that moment (Round 3);

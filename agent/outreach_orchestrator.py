@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 
 import db
 import friend_request
+import own_accounts
 import local_llm
 
 _LOCK = threading.Lock()
@@ -770,8 +771,8 @@ def transfer_to_account(thread_id: str, new_account_id: str,
     except Exception:  # noqa: BLE001
         pass
     _event(thread_id, "retry",
-           f"Account {old_account or '?'} could not send ({(reason or 'account error')[:120]}) - "
-           f"trying account {new_account_id} instead, until the sending completes")
+           f"Account {own_accounts.label(old_account)} could not send ({(reason or 'account error')[:120]}) - "
+           f"trying account {own_accounts.label(new_account_id)} instead, until the sending completes")
     return _load(thread_id)
 
 

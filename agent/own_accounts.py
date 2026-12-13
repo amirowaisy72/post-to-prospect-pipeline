@@ -31,13 +31,17 @@ def save_names(accounts: list[dict]) -> int:
     """The app tells the agent each account's names ([{id, name, facebookName}]): the agent's own accounts
     table is never filled, so this is where the agent learns who its accounts are."""
     table: dict[str, list[str]] = {}
+    labels: dict[str, str] = {}
     for a in accounts or []:
         aid = str((a or {}).get("id") or "").strip()
         if not aid:
             continue
         names = [str(a.get("facebookName") or "").strip(), str(a.get("name") or "").strip()]
         table[aid] = [n for n in names if n]
+        if names[1]:
+            labels[aid] = names[1]
     db.set_setting(_SETTING, json.dumps(table))
+    db.set_setting("accountLabels", json.dumps(labels))
     return len(table)
 
 
@@ -67,3 +71,17 @@ def is_same(client_name: str, account_id: str) -> bool:
     """True when the client's name is this account's own name."""
     want = _norm(client_name)
     return bool(want) and want in account_names(account_id)
+
+
+def label(account_id: str) -> str:
+    """The account's plain number/name for the owner ("BT 2"), never the internal id ("acc-45a97009")."""
+    aid = (account_id or "").strip()
+    if not aid:
+        return "?"
+    try:
+        found = json.loads(db.get_setting("accountLabels", "") or "{}").get(aid)
+        if found:
+            return str(found)
+    except Exception:  # noqa: BLE001
+        pass
+    return aid

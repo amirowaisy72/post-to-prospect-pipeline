@@ -34,7 +34,7 @@ def _fresh(tmp_path):
 
 
 def _client(tid="t-1", account="acc-1", strategy="messenger",
-            contact_state="failed", error="daily limit reached"):
+            contact_state="failed", error="daily limit reached", friend=""):
     db.upsert_chat_thread(tid, account, URL, "Some Client", "comment",
                           "how do i start with stocks", status="failed")
     oo.register_client({
@@ -49,7 +49,7 @@ def _client(tid="t-1", account="acc-1", strategy="messenger",
     rec = oo.status(tid)
     rec["strategy"] = strategy
     rec["contact_state"] = contact_state
-    rec["friend_status"] = "sent"
+    rec["friend_status"] = friend
     rec["last_contact_error"] = error
     rec["stage"] = "contact_failed" if contact_state == "failed" else "contacting"
     oo._save(rec)
@@ -189,7 +189,7 @@ def test_acceptance_after_comment_starts_messenger_immediately(tmp_path):
 
 def test_stale_sent_record_plus_friends_store_starts_messenger(tmp_path):
     _fresh(tmp_path)
-    rec = _client(strategy="comment", contact_state="started", error="")
+    rec = _client(strategy="comment", contact_state="started", error="", friend="sent")
     assert rec["friend_status"] == "sent"
     db.upsert_comment_action("t-1", account_id="acc-1", state="pending",
                              last_error="pending approval")

@@ -1154,9 +1154,15 @@ def _chat_watch_loop():
             BROWSER.run_on_watch_page(account, _pass, priority=PRIORITY_CHAT)
         except Exception as exc:  # noqa: BLE001 - pass failed, loop retries
             agent_log(f"chat watch pass failed: {exc}")
-        for _ in range(int(chat.next_watch_delay())):
+        # Overall check about every 3 min; sooner while somebody is talking with us; and a reply that the
+        # drafter just finished is sent at once (after a short human gap), not at the next beat.
+        _delay = int(chat.next_watch_delay(account_id=chat.watch_account_id() or ""))
+        chat.READY_WAKE.clear()
+        for _i in range(_delay):
             if not chat.is_watching() or chat.stop_requested():
                 return
+            if _i >= chat.MIN_EARLY_PASS_SECONDS and chat.READY_WAKE.is_set():
+                break
             time.sleep(1)
 
 
@@ -1321,7 +1327,8 @@ def _start_queue_loop():
             continue
         if chat.thread_forgotten(thread_id) or chat.cancelled(thread_id):
             continue
-        if not first and not waited and not _sleep_interruptible(chat.start_gap_seconds()):
+        if not first and not waited and not _sleep_interruptible(
+                random.uniform(8, 30) if payload.get("afterAccept") else chat.start_gap_seconds()):
             chat.fail_start(payload, "stopped - nothing was sent")
             continue
         # The browser is shared: wait until no other chat start has it.
@@ -2461,6 +2468,9 @@ def _outreach_messenger_start(rec: dict) -> dict:
         "endGoal": end_goal,
         "dailyCap": daily_cap,
         "newChatCap": _int(pending.get("newChatCap")),
+        # They just accepted our friend request: the first message goes within ~3 minutes (owner rule 13 Dec),
+        # so the long pause between two new chats is skipped for this one.
+        "afterAccept": str(rec.get("friend_status") or "").lower() in ("friends", "accepted"),
     }
     # Chosen route is Messenger: no comment action may also post.
     action = db.get_comment_action(tid)
@@ -2977,6 +2987,16 @@ def _cross_account_fallback_once() -> int:
             continue
         account_id = rec.get("account_id") or ""
         if account_id not in available:
+            continue
+        # Locked: this account's friend request to the client is out (or accepted). Another account must never
+        # approach the same person (owner rule 13 Dec): the client waits for its own account, however long.
+        if str(rec.get("friend_status") or "").lower() in ("sent", "pending", "already", "friends") \
+                and rec.get("contact_state") != "sent":
+            import own_accounts as _oa
+
+            _wait_note_once(tid, f"Locked to {_oa.label(account_id)}: its friend request is "
+                                 f"{'accepted' if str(rec.get('friend_status')).lower() == 'friends' else 'waiting'}, "
+                                 f"so no other account will approach this client.")
             continue
         reason = ""
         # 1. Dispatch/contact failure recorded on the record.
@@ -5139,6 +5159,16 @@ async def agent_bitbrowser_set(request: Request):
     # back to Chromium stops every sidecar; BitBrowser with 2+
     # mapped accounts reconciles (spawns the missing sidecars) in
     # the background — never inside this request.
+    # A different BitBrowser profile on an account is a fresh Facebook login: the old profile's security
+    # check / limit rest does not belong to it, so the account starts working again at once.
+    profiles_now = _bb.get_profiles()
+    for acc, pid in profiles_now.items():
+        if pid and profiles_before.get(acc) and profiles_before.get(acc) != pid:
+            try:
+                account_health.clear(acc)
+                agent_log(f"account {acc}: BitBrowser profile changed - rest cleared")
+            except Exception as exc:  # noqa: BLE001
+                agent_log(f"account {acc}: could not clear rest after profile change: {exc}")
     if _bb.get_backend() != backend_before or _bb.get_profiles() != profiles_before:
         if _bb.get_backend() == _bb.BACKEND_CHROMIUM:
             threading.Thread(target=_agents.stop_all, daemon=True).start()

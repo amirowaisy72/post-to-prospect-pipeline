@@ -159,7 +159,7 @@ def test_old_posted_comment_without_any_link_is_downgraded_not_sent(fresh_db):
 # ---- natural pacing ------------------------------------------------------------------------------
 def test_watcher_delay_is_random_and_not_every_10_seconds():
     delays = [chat.next_watch_delay(random.Random(i)) for i in range(30)]
-    assert min(delays) >= 75 and max(delays) <= 170 and len(set(delays)) > 20
+    assert min(delays) >= 150 and max(delays) <= 210 and len(set(delays)) > 20
 
 
 def test_message_requests_folder_is_read_rarely():

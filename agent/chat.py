@@ -96,18 +96,74 @@ __all__ = [
 
 DEFAULT_MODEL = local_llm.DEFAULT_CHAT_MODEL
 WATCH_POLL_SECONDS = 10  # legacy name; the real wait is next_watch_delay()
-# Natural pacing (owner, 12 Dec 2026: a pass every 10 s, two page loads each, looked like a robot to
-# Facebook): the watcher looks at Messenger every 75-170 s (random), and the Message Requests folder
-# only every ~6 minutes. A person does not refresh Messenger six times a minute.
-WATCH_POLL_RANGE = (75, 170)
-REQUESTS_EVERY_SECONDS = 360
+# Natural pacing + owner rule 13 Dec 2026: an overall Messenger check about every 3 minutes (jittered, never
+# a fixed beat); while somebody is talking with us right now the check comes sooner and a drafted reply is
+# sent at once (no waiting for the next beat). The Message Requests folder (You may know AND Spam) is read
+# on every beat, so a stranger's first message in Spam is seen within one cycle.
+WATCH_POLL_RANGE = (150, 210)
+WATCH_POLL_ENGAGED_RANGE = (40, 75)
+ENGAGED_WINDOW_SECONDS = 600
+MIN_EARLY_PASS_SECONDS = 20
+REQUESTS_EVERY_SECONDS = 150
 _LAST_REQUESTS_READ: dict = {}
 
 
-def next_watch_delay(rng=None) -> float:
+def engaged_now(account_id: str = "") -> bool:
+    """Is somebody talking with us right now (they wrote in the last 10 minutes, chat still open)?"""
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(seconds=ENGAGED_WINDOW_SECONDS)).isoformat()
+        return db.count_recent_candidate_messages(account_id or "", since) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def next_watch_delay(rng=None, account_id: str = "") -> float:
     import random as _random
 
-    return (rng or _random).uniform(*WATCH_POLL_RANGE)
+    span = WATCH_POLL_ENGAGED_RANGE if engaged_now(account_id) else WATCH_POLL_RANGE
+    return (rng or _random).uniform(*span)
+
+
+_NOW_FRIENDS = re.compile(r"you(?:'|\u2019)?re now friends with|you are now friends with", re.I)
+
+
+def notice_new_friends(page, rows: list, account_id: str, note=None) -> int:
+    """Messenger shows "You're now friends with <Name>" in the chat list the moment a request is accepted:
+    that is read on every watcher beat, so an acceptance is noticed within ~3 minutes with no extra page
+    visit. The client is marked friends (with a screenshot as proof) and the first message goes out at once."""
+    import friend_request
+
+    note = note or (lambda m: None)
+    marked = 0
+    try:
+        mine = [t for t in db.list_chat_threads(account_id or None) if t.get("profile_name")]
+    except Exception:  # noqa: BLE001
+        return 0
+    for r in rows or []:
+        if not _NOW_FRIENDS.search(r.get("last_text") or ""):
+            continue
+        low = (r.get("name") or "").strip().lower()
+        if not low:
+            continue
+        hits = [t for t in mine
+                if (t.get("profile_name") or "").strip().lower() == low
+                and friend_request.status_of(t["id"]) in ("sent", "pending", "already", "")
+                and t.get("status") not in ("done", "completed")]
+        if len(hits) != 1:
+            continue  # unknown or ambiguous name: the slower profile recheck decides
+        t = hits[0]
+        try:
+            friend_request.record_with_proof(page, t["id"], t.get("account_id") or account_id, "friends",
+                                             "Friend request accepted (seen in Messenger)")
+            import outreach_orchestrator
+
+            outreach_orchestrator.record_friend_result(t["id"], "friends", "accepted (seen in Messenger)",
+                                                       t.get("account_id") or account_id)
+            note(f"chat: {t.get('profile_name')} accepted the friend request - first message next")
+            marked += 1
+        except Exception as exc:  # noqa: BLE001
+            note(f"chat: could not record acceptance for {t.get('profile_name')}: {exc}")
+    return marked
 
 
 def requests_folder_due(account_id: str, now: float | None = None) -> bool:
@@ -471,6 +527,7 @@ _WATCH: dict = {
 }
 _STOP = threading.Event()
 _WAKE = threading.Event()  # new work for the drafter
+READY_WAKE = threading.Event()  # a reply is drafted and ready: send it now, not at the next beat
 
 
 def _watch_setting(account_id: str) -> str:
@@ -1633,6 +1690,8 @@ def _draft_one(note=None) -> str:
         _priority_ack(thread_id)
         if reasons:
             note(f"chat: the reply to {name} waits for your review ({reasons[-1]})")
+        else:
+            READY_WAKE.set()
         return "drafted"
     finally:
         set_activity("idle")
@@ -1661,6 +1720,8 @@ def _close_draft(thread_id, version, name, batch, intent, history, cfg, last_tex
         return "handled"
     _priority_ack(thread_id)
     note(f"chat: {name}: {reply_brain.LABELS[intent]} - polite goodbye, no pitch")
+    if not review:
+        READY_WAKE.set()
     return "drafted"
 
 
@@ -2013,8 +2074,14 @@ def watch_once(worker, page, note=None) -> dict:
         ):
             stored[row["messenger_thread_url"]] = (thread_id, row)
     rows = worker.read_messenger_threads(page, ctx, "inbox") or []
-    request_rows = (worker.read_messenger_threads(page, ctx, "message_requests") or []
-                    if requests_folder_due(cfg.get("account_id") or "") else [])
+    request_rows = []
+    if requests_folder_due(cfg.get("account_id") or ""):
+        request_rows = list(worker.read_messenger_threads(page, ctx, "message_requests") or [])
+        # Facebook often files a stranger's first message under Requests > Spam: look there too.
+        seen_urls = {r.get("thread_url") for r in request_rows}
+        request_rows += [r for r in (worker.read_messenger_threads(page, ctx, "spam") or [])
+                         if r.get("thread_url") not in seen_urls]
+    notice_new_friends(page, rows, cfg.get("account_id") or "", note)
     rows_by_url = {r.get("thread_url"): r for r in rows if r.get("thread_url")}
     for r in request_rows:
         if r.get("thread_url") in stored:

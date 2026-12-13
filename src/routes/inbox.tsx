@@ -1360,8 +1360,9 @@ function InboxPage() {
                     </span>
                   </div>
                 </div>
+                <div className="flex min-w-0 max-w-[55%] flex-wrap items-center justify-end gap-1.5">
                 {commentStatusOf(selected) && (
-                  <Badge variant={commentStatusOf(selected)!.variant} className="hidden shrink-0 sm:inline-flex" title={commentStatusOf(selected)!.title}>
+                  <Badge variant={commentStatusOf(selected)!.variant} className="hidden max-w-full shrink-0 sm:inline-flex" title={commentStatusOf(selected)!.title}>
                     {commentStatusOf(selected)!.label}
                   </Badge>
                 )}
@@ -1388,6 +1389,7 @@ function InboxPage() {
                     {recheckBusy ? t("Rechecking…") : t("Recheck friend")}
                   </Button>
                 )}
+                </div>
                 <Button
                   variant="ghost"
                   size="icon"

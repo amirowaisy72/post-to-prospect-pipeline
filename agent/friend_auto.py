@@ -241,7 +241,7 @@ def _sent_waiting_recheck() -> list[dict]:
             last = float(db.get_setting(f"friendAuto.recheckedAt:{r['id']}", "0") or 0)
         except ValueError:
             last = 0
-        if time.time() - last >= 900:  # acceptance is noticed within ~15 min (was 30)
+        if time.time() - last >= 420:  # backup check; the watcher also sees "You are now friends" in Messenger
             out.append(r)
     return out
 

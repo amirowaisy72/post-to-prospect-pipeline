@@ -95,7 +95,7 @@ def test_checkpoint_pauses_account_and_plan_waits(tmp_path):
     assert step["action"] == "wait" and "paused" in step["reason"]
 
 
-def test_checkpoint_client_moves_account_messenger_owed(tmp_path, monkeypatch):
+def test_checkpoint_client_with_accepted_friend_stays_locked_to_its_account(tmp_path, monkeypatch):
     _fresh(tmp_path)
     _jenix()
     oo.record_friend_result("jenix", "friends", "", "acc-3")
@@ -105,15 +105,12 @@ def test_checkpoint_client_moves_account_messenger_owed(tmp_path, monkeypatch):
     monkeypatch.setattr(main._agents, "is_sidecar", lambda: False)
     monkeypatch.setattr(main._agents, "ensure_sidecar_background",
                         lambda acct: True)
-    assert main._cross_account_fallback_once() == 1
+    # Owner rule 13 Dec: the friend request went out from acc-3 and was accepted, so NO other account may
+    # approach this client; it waits for acc-3 to resume.
+    assert main._cross_account_fallback_once() == 0
     rec = oo.status("jenix")
-    assert rec["account_id"] == "acc-1"
-    assert rec["comment_delivered"] is True
-    # No second comment from the new account: Messenger continues.
-    rec["friend_status"] = "sent"
-    oo._save(rec)
-    route, _ = oo.route_for(rec)
-    assert route == "messenger"
+    assert rec["account_id"] == "acc-3"
+
 
 
 def test_natural_pacing_values():
